@@ -1,0 +1,111 @@
+// foto example configuration in KDL (feature: config-kdl, included in full).
+// Discovery order: config.toml, then config.kdl, then built-in defaults.
+// theme_rasi additionally requires the rasi feature (full includes both).
+
+general {
+    default_mode "drun"
+    terminal "foot"
+    // modes "drun" "run" "images" "filebrowser" "window" "ssh" "combi"
+    // mode_switcher true
+    // theme_rasi "~/themes/nord.rasi"
+}
+
+layout {
+    width "50%"
+    lines 8
+    anchor "center"
+    preset "list"
+    font "JetBrainsMono Nerd Font"
+    font_size 16.0
+    padding 12.0
+    border_width 1.0
+    border_radius 8.0
+    background_opacity 0.95
+    // height 320
+    // output "DP-1"
+    // margins {
+    //     top 0
+    //     right 0
+    //     bottom 0
+    //     left 0
+    // }
+}
+
+colors {
+    background "#1e1e2e"
+    foreground "#cdd6f4"
+    selection_background "#45475a"
+    selection_foreground "#cdd6f4"
+    border "#45475a"
+    highlight "#f9e2af"
+}
+
+matching {
+    mode "fuzzy"
+    case "smart"
+}
+
+images {
+    // favorites "~/Pictures/Wallpapers" "~/Pictures/Screenshots"
+    recursive true
+    max_depth 8
+    columns 4
+    aspect "1:1"
+    show_captions true
+    sort "name"
+    cache_size_mb 512
+    cache_ttl_days 90
+    bucket 512
+    preview_bucket 2048
+}
+
+wallpaper {
+    // Backends: auto, awww, swww, swaybg, wally, hyprpaper, wbg, mpvpaper, custom.
+    backend "auto"
+    // transition_type "grow"
+    // transition_step 90
+    // outputs "DP-1"
+    // mode "fill"
+    // wait_ms 120
+    // command "awww img {path}"
+}
+
+combi {
+    modes "drun" "run" "images"
+    badges true
+}
+
+// script {
+//     command "~/bin/modi-demo.sh"
+//     prompt "Demo"
+// }
+
+// custom {
+//     custom-1 "wl-copy {path}"
+// }
+
+// modes {
+//     images {
+//         preset "grid-split"
+//         lines 4
+//     }
+// }
+
+keybindings {
+    up "Up" "ctrl+p" "ctrl+k"
+    down "Down" "ctrl+n" "ctrl+j"
+    left "Left"
+    right "Right"
+    page-up "PageUp"
+    page-down "PageDown"
+    home "Home"
+    end "End"
+    accept "Enter"
+    cancel "Escape"
+    mode-next "Tab" "ctrl+Tab"
+    mode-prev "shift+Tab" "ctrl+shift+Tab"
+    inspect "Space"
+    sort-next "ctrl+s"
+    toggle-hidden "ctrl+h"
+    // custom-1 "ctrl+o"
+}

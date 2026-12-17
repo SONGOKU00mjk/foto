@@ -1,0 +1,41 @@
+# Maintainer: foto contributors
+# Build from a source tarball (use scripts/package-arch.sh to create it):
+#   scripts/package-arch.sh [--features full|core]
+pkgname=foto
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Keyboard-driven Wayland launcher, dmenu replacement, and image/wallpaper browser"
+arch=('x86_64' 'aarch64')
+license=('GPL-3.0-or-later')
+packager='foto contributors'
+depends=('libxkbcommon' 'dav1d')
+makedepends=('cargo' 'pkg-config')
+optdepends=('xdg-utils: filebrowser xdg-open integration' 'foot: default terminal launcher' 'awww: wallpaper backend' 'swaybg: wallpaper backend' 'wally: wallpaper backend (swaybg-style Rust setter)' 'wbg: wallpaper backend' 'mpvpaper: wallpaper backend')
+options=('!debug')
+source=("$pkgname-$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+build() {
+    cd "$srcdir/$pkgname-$pkgver"
+    export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
+    # Full build includes rasi themes, KDL config, SVG text and AVIF/JXL codecs.
+    cargo build --release --locked --features full --bin foto
+}
+
+package() {
+    cd "$srcdir/$pkgname-$pkgver"
+    install -Dm755 target/release/foto "$pkgdir/usr/bin/foto"
+    install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+    install -Dm644 assets/fonts/JetBrainsMonoNerdFont-OFL.txt \
+        "$pkgdir/usr/share/licenses/$pkgname/JetBrainsMonoNerdFont-OFL.txt"
+    install -Dm644 config.example.toml "$pkgdir/usr/share/doc/$pkgname/config.example.toml"
+    install -Dm644 config.example.kdl "$pkgdir/usr/share/doc/$pkgname/config.example.kdl"
+    install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+    install -Dm644 docs/COMPATIBILITY.md "$pkgdir/usr/share/doc/$pkgname/COMPATIBILITY.md"
+    install -Dm644 docs/PACKAGING.md "$pkgdir/usr/share/doc/$pkgname/PACKAGING.md"
+    install -Dm644 examples/themes/nord.rasi "$pkgdir/usr/share/doc/$pkgname/examples/nord.rasi"
+    install -Dm644 examples/rofi/config.rasi "$pkgdir/usr/share/doc/$pkgname/examples/rofi/config.rasi"
+    install -Dm644 examples/rofi/themes/nord.rasi "$pkgdir/usr/share/doc/$pkgname/examples/rofi/themes/nord.rasi"
+    install -Dm755 scripts/modi-demo.sh "$pkgdir/usr/share/doc/$pkgname/examples/modi-demo.sh"
+    install -Dm755 scripts/install.sh "$pkgdir/usr/share/doc/$pkgname/install.sh"
+}

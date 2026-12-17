@@ -1,0 +1,816 @@
+//! Runtime media session: coordinates thumbnail requests for the visible
+//! viewport and keeps decoded pixmaps for rendering.
+
+use crate::app::App;
+use crate::config::{ImagesConfig, Preset};
+use crate::entry::MediaInfo;
+use crate::media::cache::{ThumbCache, ThumbKey};
+use crate::media::decode::{decode_animation, decode_file_fit, DecodedImage};
+use crate::media::icons::IconLoader;
+use crate::media::scheduler::{Priority, ThumbId, ThumbResult, ThumbScheduler};
+use crate::ui::MediaView;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tiny_skia::{IntSize, Pixmap};
+
+fn scaled_bucket(base: u32, scale: f32, max: u32) -> u32 {
+    let target = (base as f32 * scale.max(0.5)).ceil() as u32;
+    let mut bucket = 64u32;
+    while bucket < target && bucket < max {
+        bucket = bucket.saturating_mul(2);
+    }
+    bucket.clamp(64, max)
+}
+
+fn image_to_pixmap(image: DecodedImage) -> Option<Arc<Pixmap>> {
+    let size = IntSize::from_wh(image.width, image.height)?;
+    let pixmap = Pixmap::from_vec(image.rgba, size)?;
+    Some(Arc::new(pixmap))
+}
+
+fn icon_pixmap(cache: &ThumbCache, path: &Path, bucket: u32) -> Option<Arc<Pixmap>> {
+    let key = ThumbKey::for_path(path, bucket).ok()?;
+    if let Some(image) = cache.load(&key) {
+        return image_to_pixmap(image);
+    }
+    let image = decode_file_fit(path, bucket, bucket).ok()?;
+    let _ = cache.store(&key, &image);
+    image_to_pixmap(image)
+}
+
+struct AnimationFrame {
+    pixmap: Arc<Pixmap>,
+    delay: Duration,
+}
+
+type AnimationResult = (PathBuf, Result<Vec<AnimationFrame>, String>);
+
+struct AnimationState {
+    path: PathBuf,
+    frames: Vec<AnimationFrame>,
+    index: usize,
+    next_due: Instant,
+}
+
+impl AnimationState {
+    fn new(path: PathBuf, frames: Vec<AnimationFrame>, now: Instant) -> Self {
+        let delay = frames[0].delay;
+        AnimationState {
+            path,
+            frames,
+            index: 0,
+            next_due: now + delay,
+        }
+    }
+
+    fn current(&self) -> &Arc<Pixmap> {
+        &self.frames[self.index].pixmap
+    }
+
+    fn advance_if_due(&mut self, now: Instant) -> bool {
+        if now < self.next_due {
+            return false;
+        }
+        self.index = (self.index + 1) % self.frames.len();
+        self.next_due = now + self.frames[self.index].delay;
+        true
+    }
+}
+
+fn is_animated_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("gif") || ext.eq_ignore_ascii_case("webp"))
+}
+
+fn hash_bytes(hash: &mut u64, bytes: &[u8]) {
+    for byte in bytes {
+        *hash ^= *byte as u64;
+        *hash = hash.wrapping_mul(0x100000001b3);
+    }
+}
+
+pub struct MediaSession {
+    pub scheduler: ThumbScheduler,
+    pub config: ImagesConfig,
+    cache: Arc<ThumbCache>,
+    grid_thumbs: HashMap<PathBuf, Arc<Pixmap>>,
+    preview_thumb: Option<Arc<Pixmap>>,
+    preview_path: Option<PathBuf>,
+    icons: HashMap<String, Arc<Pixmap>>,
+    icon_tx: Option<mpsc::Sender<String>>,
+    icon_rx: Option<mpsc::Receiver<(String, Option<Arc<Pixmap>>)>>,
+    icon_requested: HashSet<String>,
+    icon_pending: HashSet<String>,
+    icon_missing: HashSet<String>,
+    animation: Option<AnimationState>,
+    animation_loading: Option<PathBuf>,
+    animation_rx: Option<mpsc::Receiver<AnimationResult>>,
+    animation_static: HashSet<PathBuf>,
+    dimensions: HashMap<PathBuf, (u32, u32)>,
+    in_flight: HashSet<ThumbId>,
+    failed: HashSet<ThumbId>,
+    grid_bucket: u32,
+    preview_bucket: u32,
+    icon_bucket: u32,
+    generation: u64,
+    signature: u64,
+}
+
+impl MediaSession {
+    pub fn new(config: ImagesConfig, scheduler: ThumbScheduler) -> Self {
+        let cache = scheduler.cache();
+        MediaSession {
+            scheduler,
+            config,
+            cache,
+            grid_thumbs: HashMap::new(),
+            preview_thumb: None,
+            preview_path: None,
+            icons: HashMap::new(),
+            icon_tx: None,
+            icon_rx: None,
+            icon_requested: HashSet::new(),
+            icon_pending: HashSet::new(),
+            icon_missing: HashSet::new(),
+            animation: None,
+            animation_loading: None,
+            animation_rx: None,
+            animation_static: HashSet::new(),
+            dimensions: HashMap::new(),
+            in_flight: HashSet::new(),
+            failed: HashSet::new(),
+            grid_bucket: 0,
+            preview_bucket: 0,
+            icon_bucket: 0,
+            generation: 0,
+            signature: 0,
+        }
+    }
+
+    pub fn view(&self) -> MediaView<'_> {
+        MediaView {
+            grid: &self.grid_thumbs,
+            preview: self
+                .animation
+                .as_ref()
+                .map(|animation| animation.current())
+                .or(self.preview_thumb.as_ref()),
+            dimensions: &self.dimensions,
+            icons: &self.icons,
+        }
+    }
+
+    fn selected_image_path(app: &App) -> Option<PathBuf> {
+        app.selected_entry().and_then(|entry| {
+            entry.media.as_ref().and_then(|media| {
+                if media.is_dir || media.format.is_none() {
+                    None
+                } else {
+                    Some(media.path.clone())
+                }
+            })
+        })
+    }
+
+    /// Prepare thumbnails for the current viewport. Called before each render;
+    /// only queues work for entries that are not already available/queued.
+    pub fn prepare(&mut self, app: &App, scale: f32, preset: Preset) {
+        let grid_bucket = scaled_bucket(self.config.bucket, scale, 4096);
+        let preview_bucket = scaled_bucket(self.config.preview_bucket, scale, 8192);
+        let icon_bucket = scaled_bucket(48, scale, 512);
+        if grid_bucket != self.grid_bucket
+            || preview_bucket != self.preview_bucket
+            || icon_bucket != self.icon_bucket
+        {
+            self.grid_bucket = grid_bucket;
+            self.preview_bucket = preview_bucket;
+            self.icon_bucket = icon_bucket;
+            self.grid_thumbs.clear();
+            self.preview_thumb = None;
+            self.preview_path = None;
+            self.icons.clear();
+            self.icon_tx = None;
+            self.icon_rx = None;
+            self.icon_requested.clear();
+            self.icon_pending.clear();
+            self.icon_missing.clear();
+            self.animation = None;
+            self.animation_loading = None;
+            self.animation_rx = None;
+            self.dimensions.clear();
+            self.in_flight.clear();
+            self.failed.clear();
+        }
+        let inspect = app.inspect_active();
+        let selected_path = Self::selected_image_path(app);
+        if std::env::var_os("FOTO_DEBUG_MEDIA").is_some() {
+            eprintln!(
+                "prepare: selected={:?} preview_path={:?} has_preview={} buckets={}/{} inspect={}",
+                selected_path,
+                self.preview_path,
+                self.preview_thumb.is_some(),
+                self.grid_bucket,
+                self.preview_bucket,
+                inspect,
+            );
+        }
+        let selected_media_path = app
+            .selected_entry()
+            .and_then(|entry| entry.media.as_ref())
+            .map(|media| media.path.clone());
+        if self.preview_path != selected_path {
+            self.preview_thumb = None;
+            self.preview_path = None;
+        }
+
+        // Identify the current visible window (plus a small lookahead).
+        let (start, end) = app.window();
+        let wants_grid = !inspect && matches!(preset, Preset::Grid | Preset::GridSplit);
+        let capacity = app.viewport_rows.max(1);
+        let lookahead_end = if wants_grid {
+            (end + capacity).min(app.rows.len())
+        } else {
+            end
+        };
+        let mut signature: u64 = 0xcbf29ce484222325;
+        hash_bytes(&mut signature, app.mode.as_str().as_bytes());
+        hash_bytes(
+            &mut signature,
+            &[match preset {
+                Preset::List => 0,
+                Preset::Grid => 1,
+                Preset::ListSplit => 2,
+                Preset::GridSplit => 3,
+            }],
+        );
+        hash_bytes(&mut signature, &[inspect as u8]);
+        hash_bytes(&mut signature, &grid_bucket.to_le_bytes());
+        hash_bytes(&mut signature, &preview_bucket.to_le_bytes());
+        if let Some(path) = &selected_media_path {
+            hash_bytes(&mut signature, path.to_string_lossy().as_bytes());
+        }
+        let mut keep: HashSet<PathBuf> = HashSet::new();
+        for row_index in start..end {
+            if let Some(row) = app.rows.get(row_index) {
+                if let Some(entry) = app.entries.get(row.entry) {
+                    if let Some(media) = &entry.media {
+                        hash_bytes(&mut signature, media.path.to_string_lossy().as_bytes());
+                        keep.insert(media.path.clone());
+                    }
+                }
+            }
+        }
+        if let Some(path) = &selected_media_path {
+            keep.insert(path.clone());
+        }
+        if wants_grid {
+            // Keep the lookahead thumbnails in memory. Otherwise pruning would
+            // forget them and the next prepare would re-request them forever.
+            for row_index in end..lookahead_end {
+                if let Some(row) = app.rows.get(row_index) {
+                    if let Some(entry) = app.entries.get(row.entry) {
+                        if let Some(media) = &entry.media {
+                            keep.insert(media.path.clone());
+                        }
+                    }
+                }
+            }
+        }
+        if signature != self.signature {
+            self.signature = signature;
+            self.generation = self.scheduler.advance_generation();
+            // Queued jobs from the previous generation are dropped by workers,
+            // so allow those ids to be requested again.
+            self.in_flight.clear();
+        }
+        self.grid_thumbs.retain(|path, _| keep.contains(path));
+        self.dimensions.retain(|path, _| keep.contains(path));
+        self.failed.retain(|id| keep.contains(&id.path));
+
+        if wants_grid {
+            for (row_index, priority) in (start..end)
+                .map(|row| (row, Priority::Visible))
+                .chain((end..lookahead_end).map(|row| (row, Priority::Lookahead)))
+            {
+                if let Some(row) = app.rows.get(row_index) {
+                    if let Some(entry) = app.entries.get(row.entry) {
+                        if let Some(media) = &entry.media {
+                            if !media.is_dir && media.format.is_some() {
+                                // Lookahead thumbnails are not visible yet; let the
+                                // scheduler load them off the main thread so they
+                                // never delay the first frame.
+                                let sync_cache = matches!(priority, Priority::Visible);
+                                self.request(&media.path, grid_bucket, false, priority, sync_cache);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let wants_preview = inspect || matches!(preset, Preset::GridSplit | Preset::ListSplit);
+        if wants_preview {
+            if let Some(path) = selected_path.as_ref() {
+                self.request(path, preview_bucket, true, Priority::Preview, true);
+            }
+        } else {
+            self.preview_thumb = None;
+            self.preview_path = None;
+        }
+        self.prepare_animation(if wants_preview {
+            selected_path.as_deref()
+        } else {
+            None
+        });
+
+        // Icons for visible rows: app icons in drun/dmenu and folder/file icons
+        // in the filebrowser. Image entries use thumbnails instead.
+        for row_index in start..end {
+            if let Some(row) = app.rows.get(row_index) {
+                if let Some(entry) = app.entries.get(row.entry) {
+                    if let Some(icon) = &entry.icon {
+                        self.request_icon(icon);
+                    }
+                }
+            }
+        }
+    }
+
+    fn request_icon(&mut self, name: &str) {
+        if self.icons.contains_key(name)
+            || self.icon_requested.contains(name)
+            || self.icon_missing.contains(name)
+        {
+            return;
+        }
+        self.ensure_icon_worker();
+        let Some(tx) = &self.icon_tx else {
+            return;
+        };
+        if tx.send(name.to_string()).is_ok() {
+            self.icon_requested.insert(name.to_string());
+            self.icon_pending.insert(name.to_string());
+        }
+    }
+
+    fn ensure_icon_worker(&mut self) {
+        if self.icon_tx.is_some() {
+            return;
+        }
+        let (name_tx, name_rx) = mpsc::channel::<String>();
+        let (result_tx, result_rx) = mpsc::channel::<(String, Option<Arc<Pixmap>>)>();
+        let cache = self.cache.clone();
+        let bucket = self.icon_bucket;
+        let spawned = std::thread::Builder::new()
+            .name("foto-icons".to_string())
+            .spawn(move || {
+                let mut loader = IconLoader::new();
+                while let Ok(name) = name_rx.recv() {
+                    let fallback: &[&str] =
+                        if name.contains("x-") || name == "folder" || name == "inode-directory" {
+                            &["text-x-generic", "application-x-generic", "folder"]
+                        } else {
+                            &[
+                                "application-x-executable",
+                                "application-x-generic",
+                                "text-x-generic",
+                            ]
+                        };
+                    let path = loader
+                        .resolve(&name)
+                        .or_else(|| loader.resolve_any(fallback));
+                    let result = path.and_then(|path| icon_pixmap(&cache, &path, bucket));
+                    if result_tx.send((name, result)).is_err() {
+                        break;
+                    }
+                }
+            });
+        if spawned.is_ok() {
+            self.icon_tx = Some(name_tx);
+            self.icon_rx = Some(result_rx);
+        }
+    }
+
+    /// Pick up icon lookups completed by the background icon worker. Returns
+    /// true when at least one new icon became available.
+    pub fn poll_icons(&mut self) -> bool {
+        let mut results = Vec::new();
+        if let Some(rx) = self.icon_rx.as_ref() {
+            while let Ok(item) = rx.try_recv() {
+                results.push(item);
+            }
+        }
+        let mut changed = false;
+        for (name, result) in results {
+            self.icon_pending.remove(&name);
+            match result {
+                Some(pixmap) => {
+                    self.icons.insert(name, pixmap);
+                    changed = true;
+                }
+                None => {
+                    self.icon_missing.insert(name);
+                }
+            }
+        }
+        changed
+    }
+
+    /// True while background icon lookups are outstanding; the event loop
+    /// uses this to wake up and poll results.
+    pub fn has_pending_icons(&self) -> bool {
+        !self.icon_pending.is_empty()
+    }
+
+    /// Start or stop animated playback for the active preview item.
+    fn prepare_animation(&mut self, path: Option<&Path>) {
+        let Some(path) = path else {
+            self.stop_animation();
+            return;
+        };
+        if self.animation.as_ref().is_some_and(|a| a.path == path)
+            || self.animation_loading.as_deref() == Some(path)
+            || self.animation_static.contains(path)
+        {
+            return;
+        }
+        self.stop_animation();
+        if !is_animated_extension(path) {
+            return;
+        }
+        let path_buf = path.to_path_buf();
+        let bucket = self.preview_bucket;
+        let (tx, rx) = mpsc::channel::<AnimationResult>();
+        let decode_path = path_buf.clone();
+        let spawned = std::thread::Builder::new()
+            .name("foto-animation".to_string())
+            .spawn(move || {
+                let result = decode_animation(&decode_path, bucket, bucket).map(|frames| {
+                    frames
+                        .into_iter()
+                        .filter_map(|(image, delay_ms)| {
+                            image_to_pixmap(image).map(|pixmap| AnimationFrame {
+                                pixmap,
+                                delay: Duration::from_millis(u64::from(delay_ms.max(10))),
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                });
+                let _ = tx.send((decode_path, result));
+            });
+        if spawned.is_ok() {
+            self.animation_loading = Some(path_buf);
+            self.animation_rx = Some(rx);
+        } else {
+            self.animation_static.insert(path.to_path_buf());
+        }
+    }
+
+    fn stop_animation(&mut self) {
+        self.animation = None;
+        self.animation_loading = None;
+        self.animation_rx = None;
+    }
+
+    /// Called from the event loop (and frame callbacks) to pick up decoded
+    /// animation frames and advance playback when the next frame is due.
+    pub fn poll_animation(&mut self, now: Instant) -> bool {
+        let mut results = Vec::new();
+        if let Some(rx) = self.animation_rx.as_ref() {
+            while let Ok(item) = rx.try_recv() {
+                results.push(item);
+            }
+        }
+        let mut changed = false;
+        for (path, result) in results {
+            if self.animation_loading.as_deref() != Some(path.as_path()) {
+                continue;
+            }
+            self.animation_loading = None;
+            self.animation_rx = None;
+            match result {
+                Ok(frames) if frames.len() > 1 => {
+                    self.animation = Some(AnimationState::new(path, frames, now));
+                    changed = true;
+                }
+                _ => {
+                    // Single-frame or failed animations fall back to the
+                    // static preview thumbnail and are not retried.
+                    self.animation_static.insert(path);
+                }
+            }
+        }
+        if let Some(animation) = self.animation.as_mut() {
+            if animation.advance_if_due(now) {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Next instant at which the active animation needs to advance.
+    pub fn animation_deadline(&self) -> Option<Instant> {
+        self.animation.as_ref().map(|animation| animation.next_due)
+    }
+
+    fn load_from_cache(&mut self, id: &ThumbId, preview: bool) -> bool {
+        let Ok(key) = ThumbKey::for_path(&id.path, id.bucket) else {
+            return false;
+        };
+        let Some(image) = self.cache.load(&key) else {
+            return false;
+        };
+        self.dimensions
+            .insert(id.path.clone(), (image.source_width, image.source_height));
+        let Some(pixmap) = image_to_pixmap(image) else {
+            return false;
+        };
+        if preview {
+            if id.bucket == self.preview_bucket {
+                self.preview_thumb = Some(pixmap);
+                self.preview_path = Some(id.path.clone());
+            }
+        } else if id.bucket == self.grid_bucket {
+            self.grid_thumbs.insert(id.path.clone(), pixmap);
+        }
+        true
+    }
+
+    fn request(
+        &mut self,
+        path: &Path,
+        bucket: u32,
+        preview: bool,
+        priority: Priority,
+        sync_cache: bool,
+    ) {
+        let id = ThumbId {
+            path: path.to_path_buf(),
+            bucket,
+        };
+        if preview {
+            if self.preview_path.as_deref() == Some(path) && self.preview_thumb.is_some() {
+                return;
+            }
+        } else if self.grid_thumbs.contains_key(path) {
+            return;
+        }
+        if self.failed.contains(&id) || self.in_flight.contains(&id) {
+            return;
+        }
+        if sync_cache && self.load_from_cache(&id, preview) {
+            return;
+        }
+        self.in_flight.insert(id.clone());
+        self.scheduler.request(
+            id,
+            if preview { u64::MAX } else { self.generation },
+            priority,
+        );
+    }
+
+    /// Receive a decoded thumbnail. Results for old selections are kept only
+    /// for grid thumbnails; the preview is updated only for the selected item.
+    pub fn on_result(&mut self, result: ThumbResult, selected_path: Option<&Path>) {
+        self.in_flight.remove(&result.id);
+        if std::env::var_os("FOTO_DEBUG_MEDIA").is_some() {
+            eprintln!(
+                "result: {} bucket={} ok={} selected={:?}",
+                result.id.path.display(),
+                result.id.bucket,
+                result.result.is_ok(),
+                selected_path.map(|p| p.display().to_string()),
+            );
+        }
+        match result.result {
+            Ok(image) => {
+                self.dimensions.insert(
+                    result.id.path.clone(),
+                    (image.source_width, image.source_height),
+                );
+                if let Some(pixmap) = image_to_pixmap(image) {
+                    if result.id.bucket == self.grid_bucket {
+                        self.grid_thumbs
+                            .insert(result.id.path.clone(), pixmap.clone());
+                    }
+                    if result.id.bucket == self.preview_bucket
+                        && selected_path == Some(result.id.path.as_path())
+                    {
+                        self.preview_thumb = Some(pixmap);
+                        self.preview_path = Some(result.id.path.clone());
+                    }
+                }
+            }
+            Err(_) => {
+                // Failed decodes show a placeholder and are not retried every
+                // frame. The entry is dropped from the set on viewport change.
+                self.failed.insert(result.id);
+            }
+        }
+    }
+
+    /// Natural dimensions for an entry, if known.
+    pub fn dimensions_for(&self, media: &MediaInfo) -> Option<(u32, u32)> {
+        self.dimensions.get(&media.path).copied()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ImagesConfig;
+    use crate::entry::{Action, Entry, MediaInfo, ModeId};
+    use crate::media::cache::ThumbCache;
+    use std::time::Duration;
+
+    #[test]
+    fn scaled_bucket_rounds_up_to_power_of_two() {
+        assert_eq!(scaled_bucket(256, 1.0, 4096), 256);
+        assert_eq!(scaled_bucket(256, 1.5, 4096), 512);
+        assert_eq!(scaled_bucket(1024, 2.0, 8192), 2048);
+        assert_eq!(scaled_bucket(4096, 10.0, 4096), 4096);
+    }
+
+    #[test]
+    fn prepare_requests_and_accepts_thumbnails() {
+        let dir = crate::test_root().join(format!("foto-session-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = Arc::new(ThumbCache::new(
+            dir.join("thumbs"),
+            1024 * 1024,
+            Duration::from_secs(60),
+        ));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let scheduler = ThumbScheduler::new(
+            cache,
+            Arc::new(move |result| {
+                let _ = tx.send(result);
+            }),
+            1,
+        );
+        let mut session = MediaSession::new(ImagesConfig::default(), scheduler);
+        let entry = Entry {
+            text: "a.png".to_string(),
+            extra: None,
+            info: None,
+            icon: None,
+            selectable: true,
+            source_index: 0,
+            action: Action::None,
+            bias: 0,
+            frecency_key: None,
+            origin: ModeId::Images,
+            media: Some(MediaInfo {
+                path: PathBuf::from("/tmp/does-not-exist.png"),
+                is_dir: false,
+                file_size: 1,
+                modified_secs: None,
+                format: Some("PNG".to_string()),
+                width: None,
+                height: None,
+                random_rank: 0,
+            }),
+        };
+        let mut app = App::new(ModeId::Images, vec![entry], Default::default());
+        app.set_sort(Some(crate::entry::SortMode::Name));
+        session.prepare(&app, 1.0, Preset::Grid);
+        // Missing source file still produces a result (an error) without panicking.
+        let result = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("scheduler result");
+        assert!(result.result.is_err());
+        session.on_result(result, None);
+        session.prepare(&app, 1.0, Preset::Grid);
+        // The failed item is not retried endlessly.
+        assert!(rx.try_recv().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn animation_frames_advance_with_delays_and_wrap() {
+        let frame = |delay_ms: u64| AnimationFrame {
+            pixmap: Arc::new(Pixmap::new(2, 2).unwrap()),
+            delay: Duration::from_millis(delay_ms),
+        };
+        let start = Instant::now();
+        let mut state = AnimationState::new(
+            PathBuf::from("anim.gif"),
+            vec![frame(100), frame(200), frame(50)],
+            start,
+        );
+        assert_eq!(state.index, 0);
+        // Not due yet: the frame stays put.
+        assert!(!state.advance_if_due(start + Duration::from_millis(99)));
+        assert_eq!(state.index, 0);
+        assert!(state.advance_if_due(start + Duration::from_millis(100)));
+        assert_eq!(state.index, 1);
+        assert!(state.advance_if_due(start + Duration::from_millis(300)));
+        assert_eq!(state.index, 2);
+        assert!(state.advance_if_due(start + Duration::from_millis(350)));
+        assert_eq!(state.index, 0);
+        // Extension detection drives animation requests.
+        assert!(is_animated_extension(Path::new("a.GIF")));
+        assert!(is_animated_extension(Path::new("a.webp")));
+        assert!(!is_animated_extension(Path::new("a.png")));
+    }
+
+    #[test]
+    fn lookahead_cache_hits_are_loaded_asynchronously() {
+        let dir = crate::test_root().join(format!("foto-session-lookahead-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = Arc::new(ThumbCache::new(
+            dir.join("thumbs"),
+            1024 * 1024,
+            Duration::from_secs(60),
+        ));
+        // Visible row 0 is missing (so it goes to the scheduler), row 1 is a
+        // lookahead row whose thumbnail is already in the disk cache.
+        let look = dir.join("look.png");
+        std::fs::write(&look, b"cached").unwrap();
+        let key = ThumbKey::for_path(&look, 512).unwrap();
+        cache
+            .store(
+                &key,
+                &crate::media::decode::DecodedImage {
+                    width: 2,
+                    height: 2,
+                    rgba: vec![255; 16],
+                    source_width: 2,
+                    source_height: 2,
+                },
+            )
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let scheduler = ThumbScheduler::new(
+            cache,
+            Arc::new(move |result| {
+                let _ = tx.send(result);
+            }),
+            1,
+        );
+        let mut session = MediaSession::new(ImagesConfig::default(), scheduler);
+        let make_entry = |path: PathBuf, index: usize| Entry {
+            text: path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            extra: None,
+            info: None,
+            icon: None,
+            selectable: true,
+            source_index: index,
+            action: Action::None,
+            bias: 0,
+            frecency_key: None,
+            origin: ModeId::Images,
+            media: Some(MediaInfo {
+                path,
+                is_dir: false,
+                file_size: 1,
+                modified_secs: None,
+                format: Some("PNG".to_string()),
+                width: None,
+                height: None,
+                random_rank: 0,
+            }),
+        };
+        let mut app = App::new(
+            ModeId::Images,
+            vec![
+                make_entry(PathBuf::from("/tmp/foto-missing-visible.png"), 0),
+                make_entry(look.clone(), 1),
+            ],
+            Default::default(),
+        );
+        app.set_sort(Some(crate::entry::SortMode::Name));
+        app.set_viewport_rows(1);
+        session.prepare(&app, 1.0, Preset::Grid);
+        // The lookahead cache entry must not block the first prepare call.
+        assert!(!session.grid_thumbs.contains_key(&look));
+        let mut saw_look = false;
+        for _ in 0..4 {
+            let Ok(result) = rx.recv_timeout(Duration::from_secs(5)) else {
+                break;
+            };
+            if result.id.path == look {
+                saw_look = true;
+            }
+            session.on_result(result, None);
+            if saw_look {
+                break;
+            }
+        }
+        assert!(
+            saw_look,
+            "lookahead thumbnail should be requested asynchronously"
+        );
+        assert!(session.grid_thumbs.contains_key(&look));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

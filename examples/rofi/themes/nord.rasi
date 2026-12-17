@@ -1,0 +1,42 @@
+/* Representative Rofi .rasi theme for foto compatibility testing. */
+@define-color bg      #2e3440;
+@define-color fg      #eceff4;
+@define-color sel     #5e81ac;
+@define-color sel_fg  #eceff4;
+@define-color accent  #ebcb8b;
+@define-color border  #88c0d0;
+
+* {
+    background-color: @bg;
+    text-color: @fg;
+    font: "JetBrainsMono Nerd Font 15";
+}
+
+window {
+    background-color: @bg;
+    text-color: @fg;
+    border: 2px solid @border;
+    border-color: @border;
+    border-radius: 10px;
+    padding: 14px;
+    width: 760px;
+    height: 380px;
+}
+
+mainbox { spacing: 6px; }
+inputbar { padding: 4px; }
+prompt { text-color: @accent; }
+entry { text-color: @fg; }
+listview { lines: 5; spacing: 4px; }
+element { padding: 5px; }
+element selected {
+    background-color: @sel;
+    text-color: @sel_fg;
+}
+element-text { text-color: @fg; }
+element-text selected { text-color: @accent; }
+mode-switcher { background-color: @bg; }
+textbox { text-color: @fg; }
+icon-current-entry { padding: 2px; }
+/* Unsupported legacy properties should warn, not crash. */
+window { background-image: url("wallpaper.png"); }

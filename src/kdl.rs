@@ -1,0 +1,740 @@
+//! KDL configuration fallback (feature `config-kdl`).
+//!
+//! A compact subset of KDL is parsed into the same `ConfigFile` schema as
+//! TOML so both formats produce equivalent behaviour.
+
+use crate::config::{
+    ChordList, Color, ColorsFile, CombiFile, CommandTemplate, ConfigFile, GeneralFile, ImagesFile,
+    LayoutFile, Margins, MatchingFile, ScriptFile, WallpaperFile,
+};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq)]
+enum Value {
+    String(String),
+    Bare(String),
+    Number(f64),
+    Bool(bool),
+    Null,
+    Array(Vec<Value>),
+}
+
+#[derive(Debug, Clone)]
+struct Node {
+    name: String,
+    args: Vec<Value>,
+    props: BTreeMap<String, Value>,
+    children: Vec<Node>,
+}
+
+impl Node {
+    fn arg(&self, index: usize) -> Option<&Value> {
+        self.args.get(index)
+    }
+
+    fn child(&self, name: &str) -> Option<&Node> {
+        self.children.iter().rev().find(|node| node.name == name)
+    }
+}
+
+struct Parser {
+    chars: Vec<char>,
+    pos: usize,
+}
+
+impl Parser {
+    fn new(input: &str) -> Self {
+        Parser {
+            chars: input.chars().collect(),
+            pos: 0,
+        }
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    fn peek_at(&self, offset: usize) -> Option<char> {
+        self.chars.get(self.pos + offset).copied()
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let ch = self.peek()?;
+        self.pos += 1;
+        Some(ch)
+    }
+
+    fn skip_ws_and_comments(&mut self) {
+        loop {
+            while self.peek().is_some_and(char::is_whitespace) {
+                self.pos += 1;
+            }
+            if self.peek() == Some('/') && self.peek_at(1) == Some('/') {
+                while let Some(ch) = self.bump() {
+                    if ch == '\n' {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if self.peek() == Some('/') && self.peek_at(1) == Some('*') {
+                self.pos += 2;
+                while self.pos < self.chars.len() {
+                    if self.peek() == Some('*') && self.peek_at(1) == Some('/') {
+                        self.pos += 2;
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                continue;
+            }
+            break;
+        }
+    }
+
+    fn skip_horizontal(&mut self) {
+        while self.peek() == Some(' ') || self.peek() == Some('\t') {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        let quote = self.bump().ok_or("unexpected end of input")?;
+        let mut out = String::new();
+        while let Some(ch) = self.bump() {
+            if ch == quote {
+                return Ok(out);
+            }
+            if ch == '\\' {
+                let escaped = self.bump().ok_or("unterminated escape")?;
+                match escaped {
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    'r' => out.push('\r'),
+                    '\\' => out.push('\\'),
+                    '"' => out.push('"'),
+                    '\'' => out.push('\''),
+                    other => out.push(other),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        Err("unterminated string in KDL".to_string())
+    }
+
+    fn parse_bare_token(&mut self) -> String {
+        let mut out = String::new();
+        while let Some(ch) = self.peek() {
+            if ch.is_whitespace()
+                || matches!(ch, ';' | '{' | '}' | '=' | ',' | '[' | ']' | '(' | ')')
+            {
+                break;
+            }
+            out.push(ch);
+            self.pos += 1;
+        }
+        out
+    }
+
+    fn parse_value(&mut self) -> Result<Value, String> {
+        self.skip_horizontal();
+        match self.peek() {
+            Some('"') | Some('\'') => Ok(Value::String(self.parse_string()?)),
+            Some('[') => {
+                self.pos += 1;
+                let mut values = Vec::new();
+                loop {
+                    self.skip_ws_and_comments();
+                    if self.peek() == Some(']') {
+                        self.pos += 1;
+                        break;
+                    }
+                    if self.peek().is_none() {
+                        return Err("unterminated array in KDL".to_string());
+                    }
+                    values.push(self.parse_value()?);
+                    self.skip_ws_and_comments();
+                    if self.peek() == Some(',') {
+                        self.pos += 1;
+                    }
+                }
+                Ok(Value::Array(values))
+            }
+            Some('#') => {
+                let token = self.parse_bare_token();
+                match token.as_str() {
+                    "#true" => Ok(Value::Bool(true)),
+                    "#false" => Ok(Value::Bool(false)),
+                    "#null" => Ok(Value::Null),
+                    other => Err(format!("invalid KDL keyword '{other}'")),
+                }
+            }
+            Some(_) => {
+                let token = self.parse_bare_token();
+                match token.as_str() {
+                    "true" => Ok(Value::Bool(true)),
+                    "false" => Ok(Value::Bool(false)),
+                    "null" => Ok(Value::Null),
+                    _ => {
+                        let cleaned = token.replace('_', "");
+                        if let Ok(number) = cleaned.parse::<f64>() {
+                            Ok(Value::Number(number))
+                        } else {
+                            Ok(Value::Bare(token))
+                        }
+                    }
+                }
+            }
+            None => Err("unexpected end of KDL value".to_string()),
+        }
+    }
+
+    fn parse_nodes(&mut self, in_block: bool) -> Result<Vec<Node>, String> {
+        let mut nodes = Vec::new();
+        loop {
+            self.skip_ws_and_comments();
+            if self.peek().is_none() {
+                if in_block {
+                    return Err("unterminated KDL block".to_string());
+                }
+                break;
+            }
+            if self.peek() == Some('}') {
+                if in_block {
+                    self.pos += 1;
+                    break;
+                }
+                return Err("unexpected '}' in KDL".to_string());
+            }
+            if self.peek() == Some(';') {
+                self.pos += 1;
+                continue;
+            }
+            nodes.push(self.parse_node()?);
+        }
+        Ok(nodes)
+    }
+
+    fn parse_node(&mut self) -> Result<Node, String> {
+        let name = if self.peek() == Some('"') || self.peek() == Some('\'') {
+            self.parse_string()?
+        } else {
+            let name = self.parse_bare_token();
+            if name.is_empty() {
+                return Err(format!(
+                    "expected KDL node name near character {}",
+                    self.pos
+                ));
+            }
+            name
+        };
+        let mut args = Vec::new();
+        let mut props = BTreeMap::new();
+        let mut children = Vec::new();
+        loop {
+            self.skip_horizontal();
+            match self.peek() {
+                None | Some('\n') | Some('\r') | Some(';') | Some('}') => {
+                    if self.peek() == Some(';') {
+                        self.pos += 1;
+                    }
+                    break;
+                }
+                Some('{') => {
+                    self.pos += 1;
+                    children = self.parse_nodes(true)?;
+                    break;
+                }
+                Some('=') => {
+                    self.pos += 1;
+                    let value = self.parse_value()?;
+                    if let Some(Value::Bare(key)) = args.pop() {
+                        props.insert(key, value);
+                    } else {
+                        return Err("KDL property without a name".to_string());
+                    }
+                }
+                Some(',') => {
+                    self.pos += 1;
+                }
+                Some(_) => {
+                    let value = self.parse_value()?;
+                    args.push(value);
+                }
+            }
+        }
+        Ok(Node {
+            name,
+            args,
+            props,
+            children,
+        })
+    }
+}
+
+fn value_string(value: &Value) -> Result<String, String> {
+    match value {
+        Value::String(value) | Value::Bare(value) => Ok(value.clone()),
+        Value::Number(value) => {
+            if value.fract() == 0.0 {
+                Ok(format!("{value:.0}"))
+            } else {
+                Ok(value.to_string())
+            }
+        }
+        Value::Bool(value) => Ok(value.to_string()),
+        other => Err(format!("expected a string value, got {other:?}")),
+    }
+}
+
+fn value_bool(value: &Value) -> Result<bool, String> {
+    match value {
+        Value::Bool(value) => Ok(*value),
+        Value::Bare(value) => match value.as_str() {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            other => Err(format!("expected a boolean, got '{other}'")),
+        },
+        other => Err(format!("expected a boolean, got {other:?}")),
+    }
+}
+
+fn value_number(value: &Value) -> Result<f64, String> {
+    match value {
+        Value::Number(value) => Ok(*value),
+        Value::Bare(value) => value
+            .replace('_', "")
+            .parse::<f64>()
+            .map_err(|_| format!("expected a number, got '{value}'")),
+        other => Err(format!("expected a number, got {other:?}")),
+    }
+}
+
+fn node_strings(node: &Node) -> Result<Vec<String>, String> {
+    let mut values = Vec::new();
+    for arg in &node.args {
+        match arg {
+            Value::Array(items) => {
+                for item in items {
+                    values.push(value_string(item)?);
+                }
+            }
+            other => values.push(value_string(other)?),
+        }
+    }
+    Ok(values)
+}
+
+fn opt_string(node: &Node, name: &str) -> Result<Option<String>, String> {
+    if let Some(value) = node.props.get(name) {
+        return Ok(Some(value_string(value)?));
+    }
+    match node.child(name) {
+        Some(child) => match child.arg(0) {
+            Some(value) => Ok(Some(value_string(value)?)),
+            None => Ok(None),
+        },
+        None => Ok(None),
+    }
+}
+
+fn opt_bool(node: &Node, name: &str) -> Result<Option<bool>, String> {
+    if let Some(value) = node.props.get(name) {
+        return Ok(Some(value_bool(value)?));
+    }
+    match node.child(name) {
+        Some(child) => match child.arg(0) {
+            Some(value) => Ok(Some(value_bool(value)?)),
+            None => Ok(None),
+        },
+        None => Ok(None),
+    }
+}
+
+fn opt_number(node: &Node, name: &str) -> Result<Option<f64>, String> {
+    if let Some(value) = node.props.get(name) {
+        return Ok(Some(value_number(value)?));
+    }
+    match node.child(name) {
+        Some(child) => match child.arg(0) {
+            Some(value) => Ok(Some(value_number(value)?)),
+            None => Ok(None),
+        },
+        None => Ok(None),
+    }
+}
+
+fn parse_layout(node: Option<&Node>) -> Result<LayoutFile, String> {
+    let mut layout = LayoutFile::default();
+    let Some(node) = node else {
+        return Ok(layout);
+    };
+    layout.preset = opt_string(node, "preset")?.and_then(|value| match value.as_str() {
+        "list" => Some(crate::config::Preset::List),
+        "grid" => Some(crate::config::Preset::Grid),
+        "list-split" => Some(crate::config::Preset::ListSplit),
+        "grid-split" => Some(crate::config::Preset::GridSplit),
+        _ => None,
+    });
+    if let Some(value) = opt_string(node, "width")? {
+        layout.width = Some(
+            crate::config::Dimension::parse(&value)
+                .map_err(|err| format!("layout.width: {err}"))?,
+        );
+    }
+    if let Some(value) = opt_string(node, "height")? {
+        layout.height = Some(
+            crate::config::Dimension::parse(&value)
+                .map_err(|err| format!("layout.height: {err}"))?,
+        );
+    }
+    if let Some(value) = opt_number(node, "lines")? {
+        layout.lines = Some(value as usize);
+    }
+    if let Some(value) = opt_string(node, "anchor")? {
+        layout.anchor = Some(
+            value
+                .parse()
+                .map_err(|err| format!("layout.anchor: {err}"))?,
+        );
+    }
+    layout.font = opt_string(node, "font")?;
+    layout.font_size = opt_number(node, "font_size")?.map(|value| value as f32);
+    layout.padding = opt_number(node, "padding")?.map(|value| value as f32);
+    layout.border_width = opt_number(node, "border_width")?.map(|value| value as f32);
+    layout.border_radius = opt_number(node, "border_radius")?.map(|value| value as f32);
+    layout.background_opacity = opt_number(node, "background_opacity")?.map(|value| value as f32);
+    layout.row_height = opt_number(node, "row_height")?.map(|value| value as f32);
+    layout.output = opt_string(node, "output")?;
+    layout.prompt = opt_string(node, "prompt")?;
+    if let Some(margins) = node.child("margins") {
+        layout.margins = Some(Margins {
+            top: opt_number(margins, "top")?.unwrap_or(0.0) as f32,
+            right: opt_number(margins, "right")?.unwrap_or(0.0) as f32,
+            bottom: opt_number(margins, "bottom")?.unwrap_or(0.0) as f32,
+            left: opt_number(margins, "left")?.unwrap_or(0.0) as f32,
+        });
+    }
+    Ok(layout)
+}
+
+fn parse_color_opt(node: &Node, name: &str) -> Result<Option<Color>, String> {
+    match opt_string(node, name)? {
+        Some(value) => Color::parse(&value)
+            .map(Some)
+            .map_err(|err| format!("colors.{name}: {err}")),
+        None => Ok(None),
+    }
+}
+
+fn parse_command(node: &Node) -> Result<CommandTemplate, String> {
+    let strings = node_strings(node)?;
+    if strings.is_empty() {
+        return Err(format!("{} command must not be empty", node.name));
+    }
+    if strings.len() == 1 && !matches!(node.arg(0), Some(Value::Array(_))) {
+        Ok(CommandTemplate::Shell(strings[0].clone()))
+    } else {
+        Ok(CommandTemplate::Args(strings))
+    }
+}
+
+/// Parse KDL text into the shared `ConfigFile` schema.
+pub fn parse_config(input: &str) -> Result<ConfigFile, String> {
+    let mut parser = Parser::new(input);
+    let nodes = parser.parse_nodes(false)?;
+    let mut file = ConfigFile::default();
+    for node in &nodes {
+        match node.name.as_str() {
+            "general" => {
+                file.general = GeneralFile {
+                    default_mode: opt_string(node, "default_mode")?,
+                    terminal: opt_string(node, "terminal")?,
+                    modes: {
+                        let values = node
+                            .child("modes")
+                            .map(node_strings)
+                            .transpose()?
+                            .unwrap_or_default();
+                        if values.is_empty() {
+                            None
+                        } else {
+                            Some(values)
+                        }
+                    },
+                    mode_switcher: opt_bool(node, "mode_switcher")?,
+                    theme_rasi: opt_string(node, "theme_rasi")?,
+                };
+            }
+            "layout" => file.layout = parse_layout(Some(node))?,
+            "colors" => {
+                file.colors = ColorsFile {
+                    background: parse_color_opt(node, "background")?,
+                    foreground: parse_color_opt(node, "foreground")?,
+                    selection_background: parse_color_opt(node, "selection_background")?,
+                    selection_foreground: parse_color_opt(node, "selection_foreground")?,
+                    border: parse_color_opt(node, "border")?,
+                    highlight: parse_color_opt(node, "highlight")?,
+                };
+            }
+            "matching" => {
+                file.matching = MatchingFile {
+                    mode: opt_string(node, "mode")?
+                        .and_then(|value| crate::matcher::MatchMode::parse(&value)),
+                    case: opt_string(node, "case")?.and_then(|value| match value.as_str() {
+                        "smart" => Some(crate::matcher::CaseMode::Smart),
+                        "sensitive" => Some(crate::matcher::CaseMode::Sensitive),
+                        "insensitive" => Some(crate::matcher::CaseMode::Insensitive),
+                        _ => None,
+                    }),
+                };
+            }
+            "images" => {
+                let mut images = ImagesFile::default();
+                if let Some(child) = node.child("favorites") {
+                    images.favorites = node_strings(child)?;
+                }
+                images.root = opt_string(node, "root")?;
+                images.recursive = opt_bool(node, "recursive")?;
+                images.max_depth = opt_number(node, "max_depth")?.map(|value| value as usize);
+                images.columns = opt_number(node, "columns")?.map(|value| value as usize);
+                images.cell_width = opt_number(node, "cell_width")?.map(|value| value as f32);
+                images.aspect = opt_string(node, "aspect")?;
+                images.show_captions = opt_bool(node, "show_captions")?;
+                images.sort = opt_string(node, "sort")?;
+                images.cache_size_mb = opt_number(node, "cache_size_mb")?.map(|value| value as u64);
+                images.cache_ttl_days =
+                    opt_number(node, "cache_ttl_days")?.map(|value| value as u64);
+                images.bucket = opt_number(node, "bucket")?.map(|value| value as u32);
+                images.preview_bucket =
+                    opt_number(node, "preview_bucket")?.map(|value| value as u32);
+                file.images = images;
+            }
+            "wallpaper" => {
+                let wallpaper = WallpaperFile {
+                    backend: opt_string(node, "backend")?,
+                    command: node.child("command").map(parse_command).transpose()?,
+                    output: opt_string(node, "output")?,
+                    transition_type: opt_string(node, "transition_type")?,
+                    transition_step: opt_number(node, "transition_step")?.map(|value| value as u32),
+                    transition_fps: opt_number(node, "transition_fps")?.map(|value| value as u32),
+                    transition_duration: opt_number(node, "transition_duration")?
+                        .map(|value| value as f32),
+                    transition_bezier: opt_string(node, "transition_bezier")?,
+                    resize_mode: opt_string(node, "resize_mode")?,
+                    outputs: node.child("outputs").map(node_strings).transpose()?,
+                    mode: opt_string(node, "mode")?,
+                    color: opt_string(node, "color")?,
+                    wait_ms: opt_number(node, "wait_ms")?.map(|value| value as u64),
+                    hyprpaper_mode: opt_string(node, "hyprpaper_mode")?,
+                    wbg_args: node.child("wbg_args").map(node_strings).transpose()?,
+                    mpvpaper_args: node.child("mpvpaper_args").map(node_strings).transpose()?,
+                };
+                file.wallpaper = wallpaper;
+            }
+            "combi" => {
+                file.combi = CombiFile {
+                    modes: {
+                        let values = node
+                            .child("modes")
+                            .map(node_strings)
+                            .transpose()?
+                            .unwrap_or_default();
+                        if values.is_empty() {
+                            None
+                        } else {
+                            Some(values)
+                        }
+                    },
+                    badges: opt_bool(node, "badges")?,
+                };
+            }
+            "script" => {
+                file.script = ScriptFile {
+                    command: node.child("command").map(parse_command).transpose()?,
+                    prompt: opt_string(node, "prompt")?,
+                };
+            }
+            "custom" => {
+                for child in &node.children {
+                    file.custom
+                        .insert(child.name.clone(), parse_command(child)?);
+                }
+            }
+            "modes" => {
+                for child in &node.children {
+                    file.modes
+                        .insert(child.name.clone(), parse_layout(Some(child))?);
+                }
+            }
+            "keybindings" => {
+                for child in &node.children {
+                    let chords = node_strings(child)?;
+                    let chords = if chords.len() == 1 {
+                        ChordList::One(chords[0].clone())
+                    } else {
+                        ChordList::Many(chords)
+                    };
+                    file.keybindings.insert(child.name.clone(), chords);
+                }
+            }
+            other => {
+                return Err(format!("unknown KDL configuration section '{other}'"));
+            }
+        }
+    }
+    Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    const SAMPLE_KDL: &str = r##"
+        // foto KDL configuration sample
+        general {
+            default_mode "images"
+            terminal "foot --hold"
+            modes "drun" "run" "images"
+            mode_switcher true
+        }
+        layout {
+            preset "list"
+            width "60%"
+            lines 7
+            font "JetBrainsMono Nerd Font"
+            font_size 15.0
+            padding 10
+            border_width 2
+            border_radius 6
+            margins {
+                top 4
+                bottom 4
+            }
+        }
+        colors {
+            background "#101010"
+            foreground "#eeeeee"
+            selection_background "#334455"
+            selection_foreground "#ffffff"
+            border "#556677"
+            highlight "#ffcc00"
+        }
+        images {
+            favorites "~/Pictures" "/tmp/walls"
+            columns 5
+            aspect "16:9"
+            sort "newest"
+            cache_size_mb 64
+            bucket 256
+            preview_bucket 1024
+        }
+        wallpaper {
+            backend "awww"
+            transition_type "grow"
+            transition_step 90
+            outputs "DP-1" "HDMI-A-1"
+            command "awww img {path}"
+        }
+        combi {
+            modes "drun" "run"
+            badges false
+        }
+        script {
+            command "scripts/modi-demo.sh"
+            prompt "Demo"
+        }
+        custom {
+            custom-1 "true {path}"
+        }
+        modes {
+            images {
+                preset "grid-split"
+                lines 4
+            }
+        }
+        keybindings {
+            accept "Enter"
+            custom-1 "ctrl+o" "alt+o"
+        }
+    "##;
+
+    #[test]
+    fn parses_kdl_into_equivalent_config() {
+        let kdl = parse_config(SAMPLE_KDL).unwrap();
+        let cfg = Config::from_file(kdl).unwrap();
+        assert_eq!(cfg.default_mode, "images");
+        assert_eq!(cfg.terminal, vec!["foot", "--hold"]);
+        assert_eq!(cfg.mode_order.len(), 3);
+        assert!(cfg.mode_switcher);
+        assert_eq!(cfg.colors.background, Color::parse("#101010").unwrap());
+        assert_eq!(
+            cfg.colors.selection_background,
+            Color::parse("#334455").unwrap()
+        );
+        assert_eq!(cfg.images.columns, 5);
+        assert_eq!(cfg.images.sort, crate::entry::SortMode::Newest);
+        assert_eq!(cfg.images.cache_size_bytes, 64 * 1024 * 1024);
+        assert_eq!(cfg.images.bucket, 256);
+        assert_eq!(cfg.wallpaper.backend, crate::config::WallpaperBackend::Awww);
+        assert_eq!(cfg.wallpaper.transition_type.as_deref(), Some("grow"));
+        assert_eq!(
+            cfg.wallpaper.command,
+            Some(CommandTemplate::Shell("awww img {path}".to_string()))
+        );
+        assert_eq!(cfg.combi.modes.len(), 2);
+        assert!(!cfg.combi.badges);
+        assert_eq!(cfg.script.prompt.as_deref(), Some("Demo"));
+        assert!(cfg.custom_actions.contains_key(&1));
+        let layout = cfg.layout_for("drun").unwrap();
+        assert_eq!(layout.font, "JetBrainsMono Nerd Font");
+        assert_eq!(layout.lines, 7);
+        assert_eq!(layout.margins.top, 4.0);
+        assert_eq!(layout.width, crate::config::Dimension::Percent(60.0));
+        let images_layout = cfg.layout_for("images").unwrap();
+        assert_eq!(images_layout.lines, 4);
+        assert_eq!(images_layout.preset, crate::config::Preset::GridSplit);
+        assert_eq!(
+            cfg.keymap
+                .action_for(&crate::keybind::Chord::parse("alt+o").unwrap()),
+            Some(crate::keybind::Action::Custom(1))
+        );
+    }
+
+    #[test]
+    fn malformed_kdl_is_rejected_without_panicking() {
+        assert!(parse_config("window { \"unterminated").is_err());
+        assert!(parse_config("unknown_section { foo 1 }").is_err());
+        assert!(parse_config("layout { lines \"many\" }").is_err());
+    }
+
+    #[test]
+    fn example_kdl_config_is_valid_and_matches_defaults() {
+        let kdl = parse_config(include_str!("../config.example.kdl")).unwrap();
+        let cfg = Config::from_file(kdl).unwrap();
+        assert_eq!(cfg.default_mode, "drun");
+        assert_eq!(
+            cfg.layout_for("drun").unwrap().font,
+            "JetBrainsMono Nerd Font"
+        );
+        assert_eq!(cfg.colors.background, Color::parse("#1e1e2e").unwrap());
+        assert_eq!(cfg.images.bucket, 512);
+        assert_eq!(cfg.images.preview_bucket, 2048);
+        assert_eq!(
+            cfg.combi.modes,
+            vec![
+                crate::entry::ModeId::Drun,
+                crate::entry::ModeId::Run,
+                crate::entry::ModeId::Images
+            ]
+        );
+        assert_eq!(cfg.wallpaper.backend, crate::config::WallpaperBackend::Auto);
+        assert_eq!(
+            cfg.keymap
+                .action_for(&crate::keybind::Chord::parse("ctrl+s").unwrap()),
+            Some(crate::keybind::Action::SortNext)
+        );
+    }
+}

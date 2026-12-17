@@ -1,0 +1,463 @@
+//! Command line parsing.
+//!
+//! Accepts both Fuzzel-style `--long` flags and Rofi-style `-single` flags.
+//! Unknown flags are rejected with a clear message.
+
+use crate::entry::SortMode;
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Command {
+    #[default]
+    Launcher,
+    Images {
+        paths: Vec<PathBuf>,
+    },
+    Wallpaper {
+        paths: Vec<PathBuf>,
+    },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Cli {
+    pub dmenu: bool,
+    pub show: Option<String>,
+    pub prompt: Option<String>,
+    pub config: Option<PathBuf>,
+    pub theme: Option<PathBuf>,
+    pub lines: Option<usize>,
+    pub width: Option<String>,
+    pub anchor: Option<String>,
+    pub ignore_case: bool,
+    pub multi_select: bool,
+    pub index: bool,
+    pub password: bool,
+    pub only_match: bool,
+    pub accept_nth: Option<usize>,
+    /// Treat stdin as newline-delimited image paths (`--dmenu --image-preview`).
+    pub image_preview: bool,
+    /// Sort mode override for image/filebrowser modes.
+    pub sort: Option<String>,
+    pub command: Command,
+    pub help: bool,
+    pub version: bool,
+}
+
+pub const HELP: &str = "\
+foto — keyboard-driven Wayland launcher and browser
+
+USAGE:
+    foto [OPTIONS]
+    foto images [PATH...]
+    foto wallpaper [PATH...]
+
+MODES:
+    --show <mode>, -show <mode>    Open a specific mode (drun, dmenu, images,
+                                 filebrowser, wallpaper)
+    --dmenu, -dmenu               Run in stdin dmenu mode
+
+OPTIONS:
+    --prompt <str>, -p <str>      Prompt label
+    --config <path>, -config      Use a specific config file
+    --theme <path>, -theme        Use a Rofi .rasi theme
+    --lines <n>, -lines <n>       Visible rows
+    --width <px|%>, -width        Width
+    --anchor <pos>, --location <pos>, -location <0-8|name>
+                                 Anchor position
+    --ignore-case, -i             Force case-insensitive matching
+    --multi-select, -multi-select Multi-select mode
+    --index, -index, --format i, -format i
+                                 Print the selected index
+    --password, -password         Mask typed input
+    --only-match, -no-custom      Only accept an actual matching entry
+    --accept-nth <n>              Print the n-th whitespace-separated field
+    --image-preview, -image-preview
+                                 Treat stdin as image paths and show thumbnails
+    --sort <mode>, -sort <mode>   Sort images/files (name, name-desc, newest,
+                                 oldest, largest, smallest, random)
+    -h, --help                    Show this help
+    -v, --version                 Show version
+";
+
+impl Cli {
+    pub fn parse() -> Result<Cli, String> {
+        Self::parse_from(std::env::args_os().skip(1))
+    }
+
+    pub fn parse_from<I, S>(args: I) -> Result<Cli, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<OsString>,
+    {
+        let args: Vec<String> = args
+            .into_iter()
+            .map(|a| a.into().to_string_lossy().into_owned())
+            .collect();
+        let mut cli = Cli::default();
+        let mut positional: Vec<String> = Vec::new();
+        let mut i = 0usize;
+        while i < args.len() {
+            let arg = args[i].clone();
+            if arg == "--" {
+                positional.extend(args[i + 1..].iter().cloned());
+                break;
+            }
+            if !arg.starts_with('-') || arg == "-" {
+                positional.push(arg);
+                i += 1;
+                continue;
+            }
+
+            // Split --flag=value / -flag=value.
+            let (flag, inline_value) = match arg.split_once('=') {
+                Some((f, v)) => (f.to_string(), Some(v.to_string())),
+                None => (arg.clone(), None),
+            };
+
+            // Options that take a value.
+            let value_flag = matches!(
+                flag.as_str(),
+                "--config"
+                    | "-config"
+                    | "--theme"
+                    | "-theme"
+                    | "--show"
+                    | "-show"
+                    | "--prompt"
+                    | "-p"
+                    | "-prompt"
+                    | "--lines"
+                    | "-lines"
+                    | "--width"
+                    | "-width"
+                    | "--anchor"
+                    | "--location"
+                    | "-location"
+                    | "-anchor"
+                    | "--accept-nth"
+                    | "-accept-nth"
+                    | "--sort"
+                    | "-sort"
+                    | "--format"
+                    | "-format"
+            );
+            if value_flag {
+                let value = match inline_value {
+                    Some(v) => v,
+                    None => {
+                        i += 1;
+                        if i >= args.len() {
+                            return Err(format!("option '{flag}' requires a value"));
+                        }
+                        args[i].clone()
+                    }
+                };
+                match flag.as_str() {
+                    "--config" | "-config" => cli.config = Some(PathBuf::from(value)),
+                    "--theme" | "-theme" => cli.theme = Some(PathBuf::from(value)),
+                    "--show" | "-show" => cli.show = Some(value),
+                    "--prompt" | "-p" | "-prompt" => cli.prompt = Some(value),
+                    "--lines" | "-lines" => {
+                        let n: usize = value
+                            .parse()
+                            .map_err(|_| format!("invalid value for '{flag}': {value}"))?;
+                        if n == 0 {
+                            return Err("option '--lines' must be at least 1".to_string());
+                        }
+                        cli.lines = Some(n);
+                    }
+                    "--width" | "-width" => cli.width = Some(value),
+                    "--anchor" | "--location" | "-location" | "-anchor" => cli.anchor = Some(value),
+                    "--accept-nth" | "-accept-nth" => {
+                        let n: usize = value
+                            .parse()
+                            .map_err(|_| format!("invalid value for '{flag}': {value}"))?;
+                        if n == 0 {
+                            return Err("option '--accept-nth' must be at least 1".to_string());
+                        }
+                        cli.accept_nth = Some(n);
+                    }
+                    "--sort" | "-sort" => {
+                        if SortMode::parse(&value).is_none() {
+                            return Err(format!("unknown sort mode '{value}'"));
+                        }
+                        cli.sort = Some(value);
+                    }
+                    "--format" | "-format" => match value.as_str() {
+                        "i" => cli.index = true,
+                        "s" => cli.index = false,
+                        other => {
+                            return Err(format!(
+                                "unsupported output format '{other}' (supported: i, s)"
+                            ));
+                        }
+                    },
+                    _ => unreachable!(),
+                }
+                i += 1;
+                continue;
+            }
+
+            // Boolean options.
+            if inline_value.is_some() {
+                return Err(format!("option '{flag}' does not take a value"));
+            }
+            match flag.as_str() {
+                "--dmenu" | "-dmenu" => cli.dmenu = true,
+                "--ignore-case" | "-i" => cli.ignore_case = true,
+                "--multi-select" | "-multi-select" => cli.multi_select = true,
+                "--index" | "-index" => cli.index = true,
+                "--password" | "-password" => cli.password = true,
+                "--image-preview" | "-image-preview" => cli.image_preview = true,
+                "--only-match" | "-only-match" | "-no-custom" | "--no-custom" => {
+                    cli.only_match = true;
+                }
+                "--help" | "-h" => cli.help = true,
+                "--version" | "-v" => cli.version = true,
+                _ => return Err(format!("unknown option '{flag}'")),
+            }
+            i += 1;
+        }
+
+        if cli.dmenu && cli.show.as_deref().is_some_and(|m| m != "dmenu") {
+            return Err("--dmenu cannot be combined with --show for a different mode".to_string());
+        }
+        if cli.image_preview && cli.show.as_deref().is_some_and(|m| m != "images") {
+            return Err(
+                "--image-preview cannot be combined with --show for a different mode".to_string(),
+            );
+        }
+
+        if !positional.is_empty() {
+            match positional[0].as_str() {
+                "images" => {
+                    cli.command = Command::Images {
+                        paths: positional[1..].iter().map(PathBuf::from).collect(),
+                    };
+                }
+                "wallpaper" => {
+                    cli.command = Command::Wallpaper {
+                        paths: positional[1..].iter().map(PathBuf::from).collect(),
+                    };
+                }
+                other => {
+                    return Err(format!("unexpected argument '{other}'; try --help"));
+                }
+            }
+        }
+        Ok(cli)
+    }
+
+    /// Effective requested mode, if any.
+    pub fn mode(&self) -> Option<&str> {
+        if self.image_preview {
+            Some("images")
+        } else if self.dmenu {
+            Some("dmenu")
+        } else {
+            match &self.command {
+                Command::Launcher => self.show.as_deref(),
+                Command::Images { .. } => Some("images"),
+                Command::Wallpaper { .. } => Some("images"),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_to_launcher() {
+        let cli = Cli::parse_from(Vec::<String>::new()).unwrap();
+        assert_eq!(cli.command, Command::Launcher);
+        assert_eq!(cli.mode(), None);
+        assert!(!cli.dmenu);
+    }
+
+    #[test]
+    fn parses_dmenu_flags_both_styles() {
+        let cli = Cli::parse_from(
+            [
+                "--dmenu",
+                "-p",
+                "Pick",
+                "-i",
+                "--index",
+                "-multi-select",
+                "--password",
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        )
+        .unwrap();
+        assert!(cli.dmenu);
+        assert_eq!(cli.prompt.as_deref(), Some("Pick"));
+        assert!(cli.ignore_case);
+        assert!(cli.index);
+        assert!(cli.multi_select);
+        assert!(cli.password);
+        assert_eq!(cli.mode(), Some("dmenu"));
+
+        let cli =
+            Cli::parse_from(["-dmenu", "-format", "i"].iter().map(|s| s.to_string())).unwrap();
+        assert!(cli.dmenu);
+        assert!(cli.index);
+    }
+
+    #[test]
+    fn parses_show_and_width_inline() {
+        let cli = Cli::parse_from(
+            [
+                "--show=images",
+                "--width=50%",
+                "-location",
+                "5",
+                "--config",
+                "/tmp/c.toml",
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        )
+        .unwrap();
+        assert_eq!(cli.show.as_deref(), Some("images"));
+        assert_eq!(cli.width.as_deref(), Some("50%"));
+        assert_eq!(cli.anchor.as_deref(), Some("5"));
+        assert_eq!(cli.config, Some(PathBuf::from("/tmp/c.toml")));
+    }
+
+    #[test]
+    fn fuzzel_and_rofi_flag_styles_are_equivalent() {
+        let fuzzel = Cli::parse_from(
+            [
+                "--dmenu",
+                "--prompt",
+                "Pick",
+                "--config",
+                "/tmp/c.toml",
+                "--theme",
+                "/tmp/t.rasi",
+                "--lines",
+                "5",
+                "--width",
+                "50%",
+                "--anchor",
+                "top",
+                "--ignore-case",
+                "--multi-select",
+                "--index",
+                "--password",
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        )
+        .unwrap();
+        let rofi = Cli::parse_from(
+            [
+                "-dmenu",
+                "-p",
+                "Pick",
+                "-config",
+                "/tmp/c.toml",
+                "-theme",
+                "/tmp/t.rasi",
+                "-lines",
+                "5",
+                "-width",
+                "50%",
+                "-location",
+                "top",
+                "-i",
+                "-multi-select",
+                "-format",
+                "i",
+                "-index",
+                "-password",
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        )
+        .unwrap();
+        assert_eq!(fuzzel, rofi);
+        assert!(rofi.dmenu && rofi.ignore_case && rofi.multi_select);
+        assert!(rofi.index && rofi.password);
+        assert_eq!(rofi.prompt.as_deref(), Some("Pick"));
+        assert_eq!(rofi.lines, Some(5));
+        assert_eq!(rofi.width.as_deref(), Some("50%"));
+        assert_eq!(rofi.anchor.as_deref(), Some("top"));
+
+        // `--show` and `--format i` also accept their single-dash forms.
+        let show = Cli::parse_from(["-show", "images"].iter().map(|s| s.to_string())).unwrap();
+        assert_eq!(show.show.as_deref(), Some("images"));
+        let fmt = Cli::parse_from(["--format", "i"].iter().map(|s| s.to_string())).unwrap();
+        assert!(fmt.index);
+        let fmt_short = Cli::parse_from(["-format=i"].iter().map(|s| s.to_string())).unwrap();
+        assert!(fmt_short.index);
+    }
+
+    #[test]
+    fn conflicting_output_flags_resolve_by_last_one_wins() {
+        let off =
+            Cli::parse_from(["--index", "-format", "s"].iter().map(|s| s.to_string())).unwrap();
+        assert!(!off.index);
+        let on =
+            Cli::parse_from(["-format", "s", "--index"].iter().map(|s| s.to_string())).unwrap();
+        assert!(on.index);
+    }
+
+    #[test]
+    fn parses_subcommands_and_flags_after_paths() {
+        let cli = Cli::parse_from(
+            ["images", "/tmp/a.png", "--lines", "4", "/tmp/b"]
+                .iter()
+                .map(|s| s.to_string()),
+        )
+        .unwrap();
+        assert_eq!(
+            cli.command,
+            Command::Images {
+                paths: vec![PathBuf::from("/tmp/a.png"), PathBuf::from("/tmp/b")]
+            }
+        );
+        assert_eq!(cli.lines, Some(4));
+        assert_eq!(cli.mode(), Some("images"));
+    }
+
+    #[test]
+    fn aliases_and_errors() {
+        let cli = Cli::parse_from(
+            ["-no-custom", "--accept-nth", "2"]
+                .iter()
+                .map(|s| s.to_string()),
+        )
+        .unwrap();
+        assert!(cli.only_match);
+        assert_eq!(cli.accept_nth, Some(2));
+
+        assert!(Cli::parse_from(["--nope"].iter().map(|s| s.to_string())).is_err());
+        assert!(Cli::parse_from(["--width"].iter().map(|s| s.to_string())).is_err());
+        assert!(Cli::parse_from(["--lines", "0"].iter().map(|s| s.to_string())).is_err());
+        assert!(
+            Cli::parse_from(["--dmenu", "--show", "drun"].iter().map(|s| s.to_string())).is_err()
+        );
+        assert!(Cli::parse_from(["wat"].iter().map(|s| s.to_string())).is_err());
+    }
+
+    #[test]
+    fn double_dash_stops_option_parsing() {
+        let cli = Cli::parse_from(
+            ["images", "--", "--weird-name"]
+                .iter()
+                .map(|s| s.to_string()),
+        )
+        .unwrap();
+        assert_eq!(
+            cli.command,
+            Command::Images {
+                paths: vec![PathBuf::from("--weird-name")]
+            }
+        );
+    }
+}

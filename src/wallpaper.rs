@@ -1,0 +1,1209 @@
+//! Wallpaper action framework: backend auto-detection, adapters, and custom
+//! command templates.
+
+use crate::config::{CommandTemplate, HyprpaperMode, WallpaperBackend, WallpaperConfig};
+use crate::media::decode;
+use crate::xdg;
+use std::fs;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// Values available to custom command placeholders.
+#[derive(Debug, Clone)]
+pub struct PlaceholderContext {
+    pub path: PathBuf,
+    pub output: Option<String>,
+    pub dimensions: Option<(u32, u32)>,
+    pub dimension_error: Option<String>,
+}
+
+impl PlaceholderContext {
+    fn filename(&self) -> String {
+        self.path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.path.to_string_lossy().into_owned())
+    }
+
+    fn dir(&self) -> String {
+        self.path
+            .parent()
+            .map(|parent| parent.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
+    fn require_output(&self) -> Result<&str, String> {
+        self.output.as_deref().ok_or_else(|| {
+            "wallpaper placeholder {output} requires a focused Wayland output (or [wallpaper] output)"
+                .to_string()
+        })
+    }
+
+    fn require_dimensions(&self) -> Result<(u32, u32), String> {
+        self.dimensions.ok_or_else(|| {
+            format!(
+                "wallpaper placeholder {{width}}/{{height}} requires readable image dimensions: {}",
+                self.dimension_error
+                    .as_deref()
+                    .unwrap_or("dimensions are unavailable")
+            )
+        })
+    }
+}
+
+/// POSIX shell quoting for a single argument.
+pub fn shell_quote(value: &str) -> String {
+    if value.is_empty() {
+        return "''".to_string();
+    }
+    if value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c))
+    {
+        return value.to_string();
+    }
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn expand_shell_placeholders(template: &str, ctx: &PlaceholderContext) -> Result<String, String> {
+    let mut out = template.to_string();
+    if out.contains("{raw_path}") {
+        out = out.replace("{raw_path}", &ctx.path.to_string_lossy());
+    }
+    if out.contains("{path}") {
+        out = out.replace("{path}", &shell_quote(&ctx.path.to_string_lossy()));
+    }
+    if out.contains("{filename}") {
+        out = out.replace("{filename}", &shell_quote(&ctx.filename()));
+    }
+    if out.contains("{dir}") {
+        out = out.replace("{dir}", &shell_quote(&ctx.dir()));
+    }
+    if out.contains("{output}") {
+        let output = ctx.require_output()?;
+        out = out.replace("{output}", &shell_quote(output));
+    }
+    if out.contains("{width}") || out.contains("{height}") {
+        let (width, height) = ctx.require_dimensions()?;
+        out = out.replace("{width}", &width.to_string());
+        out = out.replace("{height}", &height.to_string());
+    }
+    Ok(out)
+}
+
+fn expand_argv_placeholders(
+    args: &[String],
+    ctx: &PlaceholderContext,
+) -> Result<Vec<String>, String> {
+    let mut out = Vec::with_capacity(args.len());
+    for arg in args {
+        let mut value = arg.clone();
+        if value.contains("{output}") {
+            let output = ctx.require_output()?;
+            value = value.replace("{output}", output);
+        }
+        if value.contains("{width}") || value.contains("{height}") {
+            let (width, height) = ctx.require_dimensions()?;
+            value = value.replace("{width}", &width.to_string());
+            value = value.replace("{height}", &height.to_string());
+        }
+        let raw_path = ctx.path.to_string_lossy().into_owned();
+        value = value.replace("{raw_path}", &raw_path);
+        value = value.replace("{path}", &raw_path);
+        value = value.replace("{filename}", &ctx.filename());
+        value = value.replace("{dir}", &ctx.dir());
+        out.push(value);
+    }
+    Ok(out)
+}
+
+/// Expand a shell command template. `{path}`, `{filename}`, `{dir}` and
+/// `{output}` are shell-quoted; `{raw_path}`, `{width}`, `{height}` are raw.
+pub fn expand_shell_template(template: &str, ctx: &PlaceholderContext) -> Result<String, String> {
+    expand_shell_placeholders(template, ctx)
+}
+
+/// Expand an argv command template (no shell quoting).
+pub fn expand_argv_template(
+    args: &[String],
+    ctx: &PlaceholderContext,
+) -> Result<Vec<String>, String> {
+    expand_argv_placeholders(args, ctx)
+}
+
+fn build_context(path: &Path, focused_output: Option<&str>) -> Result<PlaceholderContext, String> {
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if !canonical.is_file() {
+        return Err(format!(
+            "wallpaper image is not a readable file: {}",
+            path.display()
+        ));
+    }
+    let dimensions = decode::image_dimensions(&canonical);
+    Ok(PlaceholderContext {
+        path: canonical,
+        output: focused_output
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
+        dimensions: dimensions.as_ref().ok().copied(),
+        dimension_error: dimensions.err(),
+    })
+}
+
+/// Run a custom action template for a selected image without consuming it as
+/// a wallpaper config change. Used by images-mode custom action slots.
+pub fn run_custom_action(
+    template: &CommandTemplate,
+    path: &Path,
+    focused_output: Option<&str>,
+) -> Result<(), String> {
+    let ctx = build_context(path, focused_output)?;
+    run_custom(template, &ctx)
+}
+
+/// Apply the configured wallpaper action to `path`.
+///
+/// `focused_output` is the name of the focused Wayland output reported by the
+/// UI; `[wallpaper] output` overrides it when set.
+pub fn apply(
+    config: &WallpaperConfig,
+    path: &Path,
+    focused_output: Option<&str>,
+) -> Result<(), String> {
+    let ctx = build_context(path, config.output.as_deref().or(focused_output))?;
+
+    if let Some(command) = &config.command {
+        return run_custom(command, &ctx);
+    }
+    let backend = match config.backend {
+        WallpaperBackend::Auto => detect_auto()?,
+        other => other,
+    };
+    match backend {
+        WallpaperBackend::Awww | WallpaperBackend::Swww => {
+            let preferred: &[&str] = if backend == WallpaperBackend::Awww {
+                &["awww", "swww"]
+            } else {
+                &["swww", "awww"]
+            };
+            let binary = resolve_binary(preferred)
+                .map_err(|err| format!("wallpaper backend '{}': {err}", backend.as_str()))?;
+            run_checked(&binary, &awww_args(config, &ctx.path))
+        }
+        WallpaperBackend::Swaybg => {
+            let binary = resolve_binary(&["swaybg"])
+                .map_err(|err| format!("wallpaper backend 'swaybg': {err}"))?;
+            let args = swaybg_args(config, &ctx);
+            spawn_and_replace(
+                &binary,
+                &args,
+                "swaybg",
+                ctx.output.as_deref(),
+                config.wait_ms,
+            )
+        }
+        WallpaperBackend::Wally => {
+            let binary = resolve_binary(&["wally"])
+                .map_err(|err| format!("wallpaper backend 'wally': {err}"))?;
+            let args = wally_args(config, &ctx);
+            spawn_and_replace(
+                &binary,
+                &args,
+                "wally",
+                ctx.output.as_deref(),
+                config.wait_ms,
+            )
+        }
+        WallpaperBackend::Hyprpaper => {
+            let binary = resolve_binary(&["hyprctl"]).map_err(|err| {
+                format!("wallpaper backend 'hyprpaper': {err} (hyprctl is required)")
+            })?;
+            apply_hyprpaper(&binary, config, &ctx)
+        }
+        WallpaperBackend::Wbg => {
+            let binary = resolve_binary(&["wbg"])
+                .map_err(|err| format!("wallpaper backend 'wbg': {err}"))?;
+            let args = wbg_args(config, &ctx)?;
+            spawn_and_replace(&binary, &args, "wbg", ctx.output.as_deref(), config.wait_ms)
+        }
+        WallpaperBackend::Mpvpaper => {
+            let binary = resolve_binary(&["mpvpaper"])
+                .map_err(|err| format!("wallpaper backend 'mpvpaper': {err}"))?;
+            let args = mpvpaper_args(config, &ctx)?;
+            spawn_and_replace(
+                &binary,
+                &args,
+                "mpvpaper",
+                ctx.output.as_deref(),
+                config.wait_ms,
+            )
+        }
+        WallpaperBackend::Auto => unreachable!("auto was resolved above"),
+        WallpaperBackend::Custom => Err(
+            "wallpaper backend is 'custom' but no [wallpaper] command is configured".to_string(),
+        ),
+    }
+}
+
+fn detect_auto() -> Result<WallpaperBackend, String> {
+    let processes = scan_processes();
+    let mut names = Vec::new();
+    for process in &processes {
+        names.push(process.comm.clone());
+        for arg in &process.argv {
+            names.push(basename(arg).to_string());
+        }
+    }
+    let sockets = find_daemon_sockets();
+    detect_backend(&names, &sockets).ok_or_else(|| {
+        "no supported wallpaper daemon detected (looked for awww/swww-daemon, hyprpaper, wally, swaybg, wbg, mpvpaper); set [wallpaper] backend explicitly or configure [wallpaper] command".to_string()
+    })
+}
+
+/// Detect a backend from process names and socket names in priority order.
+pub fn detect_backend(process_names: &[String], sockets: &[String]) -> Option<WallpaperBackend> {
+    let has_process = |wanted: &str| {
+        process_names
+            .iter()
+            .any(|name| name == wanted || basename(name) == wanted)
+    };
+    let has_socket = |needle: &str| {
+        sockets.iter().any(|socket| {
+            let lower = socket.to_ascii_lowercase();
+            lower.contains(needle)
+        })
+    };
+    if has_process("awww-daemon") || has_socket("awww") {
+        return Some(WallpaperBackend::Awww);
+    }
+    if has_process("swww-daemon") || has_socket("swww") {
+        return Some(WallpaperBackend::Swww);
+    }
+    if has_process("hyprpaper") {
+        return Some(WallpaperBackend::Hyprpaper);
+    }
+    if has_process("wally") {
+        return Some(WallpaperBackend::Wally);
+    }
+    if has_process("swaybg") {
+        return Some(WallpaperBackend::Swaybg);
+    }
+    if has_process("wbg") {
+        return Some(WallpaperBackend::Wbg);
+    }
+    if has_process("mpvpaper") {
+        return Some(WallpaperBackend::Mpvpaper);
+    }
+    None
+}
+
+fn basename(value: &str) -> &str {
+    value.rsplit('/').next().unwrap_or(value)
+}
+
+fn find_daemon_sockets() -> Vec<String> {
+    let mut roots = Vec::new();
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+        roots.push(PathBuf::from(runtime));
+    }
+    roots.push(PathBuf::from("/tmp"));
+    let mut found = Vec::new();
+    for root in roots {
+        let Ok(read) = fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in read.filter_map(Result::ok) {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.contains("awww") && !name.contains("swww") {
+                continue;
+            }
+            let path = entry.path();
+            let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+            if is_dir {
+                if let Ok(inner) = fs::read_dir(&path) {
+                    for child in inner.filter_map(Result::ok) {
+                        found.push(child.file_name().to_string_lossy().into_owned());
+                    }
+                }
+            } else {
+                found.push(name);
+            }
+        }
+    }
+    found
+}
+
+#[derive(Debug, Clone)]
+struct ProcInfo {
+    pid: u32,
+    comm: String,
+    argv: Vec<String>,
+    wayland_display: Option<String>,
+    runtime_dir: Option<String>,
+}
+
+fn read_proc(pid: u32) -> Option<ProcInfo> {
+    let comm = fs::read_to_string(format!("/proc/{pid}/comm"))
+        .ok()?
+        .trim()
+        .to_string();
+    let raw = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    if raw.is_empty() {
+        return None;
+    }
+    let argv: Vec<String> = raw
+        .split(|byte| *byte == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| String::from_utf8_lossy(part).into_owned())
+        .collect();
+    let env_raw = fs::read(format!("/proc/{pid}/environ")).unwrap_or_default();
+    let mut wayland_display = None;
+    let mut runtime_dir = None;
+    for item in env_raw.split(|byte| *byte == 0) {
+        let item = String::from_utf8_lossy(item);
+        if let Some(value) = item.strip_prefix("WAYLAND_DISPLAY=") {
+            wayland_display = Some(value.to_string());
+        } else if let Some(value) = item.strip_prefix("XDG_RUNTIME_DIR=") {
+            runtime_dir = Some(value.to_string());
+        }
+    }
+    Some(ProcInfo {
+        pid,
+        comm,
+        argv,
+        wayland_display,
+        runtime_dir,
+    })
+}
+
+fn scan_processes() -> Vec<ProcInfo> {
+    let Ok(read) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    read.filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().to_string_lossy().parse::<u32>().ok())
+        .filter_map(read_proc)
+        .collect()
+}
+
+fn current_session() -> (Option<String>, Option<String>) {
+    let display = std::env::var("WAYLAND_DISPLAY")
+        .ok()
+        .filter(|value| !value.is_empty());
+    let runtime = std::env::var("XDG_RUNTIME_DIR")
+        .ok()
+        .filter(|value| !value.is_empty());
+    (display, runtime)
+}
+
+fn same_session(process: &ProcInfo, display: Option<&str>, runtime: Option<&str>) -> bool {
+    if let Some(display) = display {
+        if process.wayland_display.as_deref() != Some(display) {
+            return false;
+        }
+    }
+    if let (Some(runtime), Some(old_runtime)) = (runtime, process.runtime_dir.as_deref()) {
+        if runtime != old_runtime {
+            return false;
+        }
+    }
+    true
+}
+
+fn process_is_program(process: &ProcInfo, program: &str) -> bool {
+    if process.comm == program {
+        return true;
+    }
+    process.argv.iter().any(|arg| basename(arg) == program)
+}
+
+fn parse_output_args(argv: &[String]) -> Option<Vec<String>> {
+    let mut index = 0usize;
+    while index < argv.len() {
+        let arg = &argv[index];
+        let value = if arg == "-o" || arg == "--output" {
+            let next = argv.get(index + 1)?;
+            Some(next.clone())
+        } else if let Some(rest) = arg.strip_prefix("--output=") {
+            Some(rest.to_string())
+        } else if arg.starts_with("-o") && arg.len() > 2 {
+            Some(arg[2..].to_string())
+        } else {
+            None
+        };
+        if let Some(value) = value {
+            return Some(
+                value
+                    .split(',')
+                    .map(|part| part.trim().to_string())
+                    .filter(|part| !part.is_empty())
+                    .collect(),
+            );
+        }
+        index += 1;
+    }
+    None
+}
+
+fn process_matches_output(program: &str, argv: &[String], target_output: Option<&str>) -> bool {
+    let Some(target) = target_output else {
+        return true;
+    };
+    if program == "mpvpaper" {
+        return argv
+            .iter()
+            .any(|arg| arg == "all" || arg.split(',').any(|part| part.trim() == target));
+    }
+    match parse_output_args(argv) {
+        None => true,
+        Some(outputs) => outputs
+            .iter()
+            .any(|output| output == "all" || output == target),
+    }
+}
+
+fn pid_alive(pid: u32) -> bool {
+    // SAFETY: kill(pid, 0) performs only an existence/permission check.
+    let result = unsafe { libc::kill(pid as i32, 0) };
+    if result == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+fn wait_for_exit(pids: &[u32], timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if pids.iter().all(|pid| !pid_alive(*pid)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Send SIGTERM to older matching processes in the current Wayland session.
+fn terminate_matching(
+    program: &str,
+    target_output: Option<&str>,
+    exclude_pid: Option<u32>,
+) -> Vec<u32> {
+    let (display, runtime) = current_session();
+    let self_pid = std::process::id();
+    let mut killed = Vec::new();
+    for process in scan_processes() {
+        if process.pid == self_pid || Some(process.pid) == exclude_pid {
+            continue;
+        }
+        if !same_session(&process, display.as_deref(), runtime.as_deref())
+            || !process_is_program(&process, program)
+            || !process_matches_output(program, &process.argv, target_output)
+        {
+            continue;
+        }
+        // SAFETY: SIGTERM is sent only to a process that matched the target
+        // program, output, and Wayland session checks above.
+        if unsafe { libc::kill(process.pid as i32, libc::SIGTERM) } == 0 {
+            killed.push(process.pid);
+        }
+    }
+    killed
+}
+
+fn spawn_and_replace(
+    binary: &str,
+    args: &[String],
+    program: &str,
+    target_output: Option<&str>,
+    wait_ms: u64,
+) -> Result<(), String> {
+    let new_pid = spawn_detached(binary, args)?;
+    if wait_ms > 0 {
+        std::thread::sleep(Duration::from_millis(wait_ms));
+    }
+    let old = terminate_matching(program, target_output, Some(new_pid));
+    if !old.is_empty() {
+        // Give the old instances a brief grace period to exit so the
+        // replacement does not leave duplicate processes behind.
+        wait_for_exit(&old, Duration::from_millis(400));
+    }
+    Ok(())
+}
+
+fn spawn_detached(program: &str, args: &[String]) -> Result<u32, String> {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: setsid is async-signal-safe and the closure performs no allocation.
+    unsafe {
+        command.pre_exec(|| {
+            let _ = libc::setsid();
+            Ok(())
+        });
+    }
+    let child = command
+        .spawn()
+        .map_err(|err| format!("cannot start '{program}': {err}"))?;
+    let pid = child.id();
+    // Dropping the handle leaves the detached child running in its own session.
+    drop(child);
+    Ok(pid)
+}
+
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path)
+        .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+fn resolve_binary(candidates: &[&str]) -> Result<String, String> {
+    if let Some(path) = std::env::var_os("PATH") {
+        for candidate in candidates {
+            for dir in std::env::split_paths(&path) {
+                if is_executable(&dir.join(candidate)) {
+                    return Ok((*candidate).to_string());
+                }
+            }
+        }
+    }
+    Err(format!(
+        "no executable found in PATH (tried: {})",
+        candidates.join(", ")
+    ))
+}
+
+fn run_checked(program: &str, args: &[String]) -> Result<(), String> {
+    let output = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|err| format!("cannot run '{program}': {err}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let detail = if !stderr.is_empty() { stderr } else { stdout };
+    if detail.is_empty() {
+        Err(format!("'{program}' failed with {}", output.status))
+    } else {
+        Err(format!(
+            "'{program}' failed with {}: {detail}",
+            output.status
+        ))
+    }
+}
+
+fn run_custom(template: &CommandTemplate, ctx: &PlaceholderContext) -> Result<(), String> {
+    match template {
+        CommandTemplate::Shell(template) => {
+            let expanded = expand_shell_template(template, ctx)?;
+            spawn_detached("sh", &["-c".to_string(), expanded]).map(|_| ())
+        }
+        CommandTemplate::Args(args) => {
+            let expanded = expand_argv_template(args, ctx)?;
+            let Some((program, rest)) = expanded.split_first() else {
+                return Err("wallpaper.command argv must not be empty".to_string());
+            };
+            spawn_detached(program, rest).map(|_| ())
+        }
+    }
+}
+
+fn push_option(args: &mut Vec<String>, flag: &str, value: Option<&str>) {
+    if let Some(value) = value {
+        args.push(flag.to_string());
+        args.push(value.to_string());
+    }
+}
+
+fn awww_args(config: &WallpaperConfig, path: &Path) -> Vec<String> {
+    let mut args = vec!["img".to_string()];
+    push_option(
+        &mut args,
+        "--transition-type",
+        config.transition_type.as_deref(),
+    );
+    if let Some(step) = config.transition_step {
+        args.push("--transition-step".to_string());
+        args.push(step.to_string());
+    }
+    if let Some(fps) = config.transition_fps {
+        args.push("--transition-fps".to_string());
+        args.push(fps.to_string());
+    }
+    if let Some(duration) = config.transition_duration {
+        args.push("--transition-duration".to_string());
+        args.push(duration.to_string());
+    }
+    push_option(
+        &mut args,
+        "--transition-bezier",
+        config.transition_bezier.as_deref(),
+    );
+    push_option(&mut args, "--resize-mode", config.resize_mode.as_deref());
+    if !config.outputs.is_empty() {
+        args.push("--outputs".to_string());
+        args.push(config.outputs.join(","));
+    }
+    args.push(path.to_string_lossy().into_owned());
+    args
+}
+
+fn swaybg_args(config: &WallpaperConfig, ctx: &PlaceholderContext) -> Vec<String> {
+    let mut args = vec![
+        "-i".to_string(),
+        ctx.path.to_string_lossy().into_owned(),
+        "-m".to_string(),
+        config.mode.clone(),
+    ];
+    if let Some(output) = &ctx.output {
+        args.push("-o".to_string());
+        args.push(output.clone());
+    }
+    if let Some(color) = &config.color {
+        args.push("-c".to_string());
+        args.push(color.clone());
+    }
+    args
+}
+
+fn wally_args(config: &WallpaperConfig, ctx: &PlaceholderContext) -> Vec<String> {
+    // wally is a swaybg-compatible single-binary Wayland wallpaper setter:
+    //   wally [-o OUTPUT] -i PATH -m MODE [-b COLOR]
+    // Like swaybg it stays alive while the image is shown and is replaced by
+    // the generic spawn-and-replace path (SIGTERM to older matching instances).
+    let mut args = Vec::new();
+    if let Some(output) = &ctx.output {
+        args.push("-o".to_string());
+        args.push(output.clone());
+    }
+    args.push("-i".to_string());
+    args.push(ctx.path.to_string_lossy().into_owned());
+    args.push("-m".to_string());
+    args.push(config.mode.clone());
+    if let Some(color) = &config.color {
+        // In wally, -c replaces the image with a solid colour; -b is the
+        // padding/background colour for fit/center modes, so map config.color
+        // to -b to keep the wallpaper image.
+        args.push("-b".to_string());
+        args.push(color.clone());
+    }
+    args
+}
+
+fn wbg_args(config: &WallpaperConfig, ctx: &PlaceholderContext) -> Result<Vec<String>, String> {
+    let mut args = Vec::new();
+    if let Some(output) = &ctx.output {
+        args.push("-o".to_string());
+        args.push(output.clone());
+    }
+    args.extend(expand_argv_template(&config.wbg_args, ctx)?);
+    args.push(ctx.path.to_string_lossy().into_owned());
+    Ok(args)
+}
+
+fn mpvpaper_args(
+    config: &WallpaperConfig,
+    ctx: &PlaceholderContext,
+) -> Result<Vec<String>, String> {
+    let mut args = expand_argv_template(&config.mpvpaper_args, ctx)?;
+    args.push(ctx.output.clone().unwrap_or_else(|| "all".to_string()));
+    args.push(ctx.path.to_string_lossy().into_owned());
+    Ok(args)
+}
+
+fn hyprpaper_reload_args(path: &str) -> Vec<String> {
+    vec![
+        "hyprpaper".to_string(),
+        "reload".to_string(),
+        format!(",{path}"),
+    ]
+}
+
+fn hyprpaper_compat_args(path: &str, output: Option<&str>) -> (Vec<String>, Vec<String>) {
+    let preload = vec![
+        "hyprpaper".to_string(),
+        "preload".to_string(),
+        path.to_string(),
+    ];
+    let wallpaper = vec![
+        "hyprpaper".to_string(),
+        "wallpaper".to_string(),
+        format!("{},{path}", output.unwrap_or("")),
+    ];
+    (preload, wallpaper)
+}
+
+fn hyprpaper_new_wallpaper_args(path: &str) -> Vec<String> {
+    // hyprpaper >= 0.8 replaced the reload/preload/unload IPC with a single
+    // "wallpaper <monitor>,<path> [fit_mode]" request. An empty monitor
+    // applies to all outputs, matching the legacy global reload behaviour.
+    vec![
+        "hyprpaper".to_string(),
+        "wallpaper".to_string(),
+        format!(",{path}"),
+    ]
+}
+
+fn save_hyprpaper_state(path: &str) -> std::path::PathBuf {
+    let state_path = xdg::state_home().join("foto").join("hyprpaper-wallpaper");
+    if let Some(parent) = state_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(&state_path, path);
+    state_path
+}
+
+fn apply_hyprpaper(
+    hyprctl: &str,
+    config: &WallpaperConfig,
+    ctx: &PlaceholderContext,
+) -> Result<(), String> {
+    let path = ctx.path.to_string_lossy().into_owned();
+    match config.hyprpaper_mode {
+        HyprpaperMode::Reload => {
+            // Older hyprpaper: "reload ,<path>". hyprpaper >= 0.8 rejects that
+            // request ("invalid hyprpaper request"), so retry with the new
+            // wallpaper command before reporting an error.
+            if run_checked(hyprctl, &hyprpaper_reload_args(&path)).is_ok() {
+                return Ok(());
+            }
+            let modern = hyprpaper_new_wallpaper_args(&path);
+            run_checked(hyprctl, &modern).map_err(|modern_err| {
+                format!(
+                    "hyprpaper failed with both the legacy reload request and the hyprpaper >= 0.8 wallpaper request: {modern_err}"
+                )
+            })
+        }
+        HyprpaperMode::Compat => {
+            let (preload, wallpaper) = hyprpaper_compat_args(&path, ctx.output.as_deref());
+            if run_checked(hyprctl, &preload).is_err() {
+                // hyprpaper >= 0.8 removed preload/unload; use its wallpaper
+                // request directly and skip the legacy unload step.
+                let modern = hyprpaper_new_wallpaper_args(&path);
+                return match run_checked(hyprctl, &modern) {
+                    Ok(()) => {
+                        save_hyprpaper_state(&path);
+                        Ok(())
+                    }
+                    Err(modern_err) => Err(format!(
+                        "hyprpaper failed with both legacy preload/wallpaper and the hyprpaper >= 0.8 wallpaper request: {modern_err}"
+                    )),
+                };
+            }
+            run_checked(hyprctl, &wallpaper)?;
+            let state_path = xdg::state_home().join("foto").join("hyprpaper-wallpaper");
+            if let Ok(previous) = fs::read_to_string(&state_path) {
+                let previous = previous.trim();
+                if !previous.is_empty() && previous != path {
+                    let unload = vec![
+                        "hyprpaper".to_string(),
+                        "unload".to_string(),
+                        previous.to_string(),
+                    ];
+                    let _ = run_checked(hyprctl, &unload);
+                }
+            }
+            save_hyprpaper_state(&path);
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn context(path: &str, output: Option<&str>) -> PlaceholderContext {
+        PlaceholderContext {
+            path: PathBuf::from(path),
+            output: output.map(str::to_string),
+            dimensions: Some((3840, 2160)),
+            dimension_error: None,
+        }
+    }
+
+    #[test]
+    fn shell_quote_escapes_special_characters() {
+        assert_eq!(shell_quote("plain-1_2.png"), "plain-1_2.png");
+        assert_eq!(shell_quote("a b"), "'a b'");
+        assert_eq!(shell_quote("pic's.png"), "'pic'\\''s.png'");
+        assert_eq!(shell_quote(""), "''");
+    }
+
+    #[test]
+    fn shell_template_quotes_paths_and_expands_all_placeholders() {
+        let ctx = context("/tmp/my dir/pic's.png", Some("DP-1"));
+        let expanded = expand_shell_template(
+            "foo {path} {raw_path} {filename} {dir} {output} {width} {height}",
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(
+            expanded,
+            "foo '/tmp/my dir/pic'\\''s.png' /tmp/my dir/pic's.png 'pic'\\''s.png' '/tmp/my dir' DP-1 3840 2160"
+        );
+    }
+
+    #[test]
+    fn missing_output_or_dimensions_are_clear_errors() {
+        let mut ctx = context("/tmp/a.png", None);
+        let err = expand_shell_template("wall {output}", &ctx).unwrap_err();
+        assert!(err.contains("focused Wayland output"), "{err}");
+        ctx.output = Some("DP-1".to_string());
+        ctx.dimensions = None;
+        ctx.dimension_error = Some("header unreadable".to_string());
+        let err = expand_shell_template("wall {width}x{height}", &ctx).unwrap_err();
+        assert!(err.contains("readable image dimensions"), "{err}");
+        assert!(err.contains("header unreadable"), "{err}");
+        let err = expand_argv_template(&["prog".to_string(), "{width}".to_string()], &ctx);
+        assert!(err.is_err());
+        ctx.output = None;
+        let err = expand_argv_template(&["prog".to_string(), "{output}".to_string()], &ctx);
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn argv_template_preserves_spaces_without_shell_quoting() {
+        let ctx = context("/tmp/my dir/pic's.png", Some("DP-1"));
+        let args = expand_argv_template(
+            &[
+                "prog".to_string(),
+                "{path}".to_string(),
+                "{raw_path}".to_string(),
+                "{filename}".to_string(),
+                "{dir}".to_string(),
+                "{output}".to_string(),
+                "{width}:{height}".to_string(),
+            ],
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(
+            args,
+            vec![
+                "prog",
+                "/tmp/my dir/pic's.png",
+                "/tmp/my dir/pic's.png",
+                "pic's.png",
+                "/tmp/my dir",
+                "DP-1",
+                "3840:2160",
+            ]
+        );
+    }
+
+    #[test]
+    fn awww_args_map_every_configured_option() {
+        let config = WallpaperConfig {
+            transition_type: Some("grow".to_string()),
+            transition_step: Some(90),
+            transition_fps: Some(60),
+            transition_duration: Some(0.5),
+            transition_bezier: Some(".43,1.19,1,.4".to_string()),
+            resize_mode: Some("crop".to_string()),
+            outputs: vec!["DP-1".to_string(), "HDMI-A-1".to_string()],
+            ..WallpaperConfig::default()
+        };
+        let args = awww_args(&config, Path::new("/tmp/wall.png"));
+        assert_eq!(
+            args,
+            vec![
+                "img",
+                "--transition-type",
+                "grow",
+                "--transition-step",
+                "90",
+                "--transition-fps",
+                "60",
+                "--transition-duration",
+                "0.5",
+                "--transition-bezier",
+                ".43,1.19,1,.4",
+                "--resize-mode",
+                "crop",
+                "--outputs",
+                "DP-1,HDMI-A-1",
+                "/tmp/wall.png",
+            ]
+        );
+        // With no options, only the image path is passed.
+        let minimal = awww_args(&WallpaperConfig::default(), Path::new("/tmp/wall.png"));
+        assert_eq!(minimal, vec!["img", "/tmp/wall.png"]);
+    }
+
+    #[test]
+    fn swaybg_wbg_and_mpvpaper_args_include_output_and_options() {
+        let ctx = context("/tmp/my wall.png", Some("DP-1"));
+        let config = WallpaperConfig {
+            mode: "fit".to_string(),
+            color: Some("112233".to_string()),
+            wbg_args: vec!["--foo".to_string(), "{output}".to_string()],
+            mpvpaper_args: vec!["-o".to_string(), "fps=30".to_string()],
+            ..WallpaperConfig::default()
+        };
+        assert_eq!(
+            swaybg_args(&config, &ctx),
+            vec![
+                "-i",
+                "/tmp/my wall.png",
+                "-m",
+                "fit",
+                "-o",
+                "DP-1",
+                "-c",
+                "112233",
+            ]
+        );
+        assert_eq!(
+            wally_args(&config, &ctx),
+            vec![
+                "-o",
+                "DP-1",
+                "-i",
+                "/tmp/my wall.png",
+                "-m",
+                "fit",
+                "-b",
+                "112233",
+            ]
+        );
+        assert_eq!(
+            wbg_args(&config, &ctx).unwrap(),
+            vec!["-o", "DP-1", "--foo", "DP-1", "/tmp/my wall.png"]
+        );
+        assert_eq!(
+            mpvpaper_args(&config, &ctx).unwrap(),
+            vec!["-o", "fps=30", "DP-1", "/tmp/my wall.png"]
+        );
+        // With no focused output, wally/mpvpaper omit output targeting.
+        let no_output = context("/tmp/w.png", None);
+        assert_eq!(
+            wally_args(&config, &no_output),
+            vec!["-i", "/tmp/w.png", "-m", "fit", "-b", "112233"]
+        );
+        assert_eq!(
+            mpvpaper_args(&config, &no_output).unwrap(),
+            vec!["-o", "fps=30", "all", "/tmp/w.png"]
+        );
+        let wbg_no_output = WallpaperConfig::default();
+        assert_eq!(
+            wbg_args(&wbg_no_output, &no_output).unwrap(),
+            vec!["/tmp/w.png"]
+        );
+    }
+
+    #[test]
+    fn hyprpaper_reload_and_compat_args() {
+        assert_eq!(
+            hyprpaper_reload_args("/tmp/w.png"),
+            vec!["hyprpaper", "reload", ",/tmp/w.png"]
+        );
+        let (preload, wallpaper) = hyprpaper_compat_args("/tmp/w.png", Some("DP-1"));
+        assert_eq!(preload, vec!["hyprpaper", "preload", "/tmp/w.png"]);
+        assert_eq!(wallpaper, vec!["hyprpaper", "wallpaper", "DP-1,/tmp/w.png"]);
+        let (_, all_outputs) = hyprpaper_compat_args("/tmp/w.png", None);
+        assert_eq!(all_outputs, vec!["hyprpaper", "wallpaper", ",/tmp/w.png"]);
+    }
+
+    #[test]
+    fn detection_prefers_prd_priority_order() {
+        let owned = |items: &[&str]| {
+            items
+                .iter()
+                .map(|item| (*item).to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            detect_backend(&owned(&["awww-daemon", "swaybg"]), &[]),
+            Some(WallpaperBackend::Awww)
+        );
+        assert_eq!(
+            detect_backend(&owned(&["swww-daemon"]), &[]),
+            Some(WallpaperBackend::Swww)
+        );
+        assert_eq!(
+            detect_backend(&owned(&["hyprpaper", "swaybg"]), &[]),
+            Some(WallpaperBackend::Hyprpaper)
+        );
+        assert_eq!(
+            detect_backend(&owned(&["wally", "swaybg"]), &[]),
+            Some(WallpaperBackend::Wally)
+        );
+        assert_eq!(
+            detect_backend(&owned(&["hyprpaper", "wally"]), &[]),
+            Some(WallpaperBackend::Hyprpaper)
+        );
+        assert_eq!(
+            detect_backend(&owned(&["swaybg", "wbg"]), &[]),
+            Some(WallpaperBackend::Swaybg)
+        );
+        assert_eq!(
+            detect_backend(&owned(&["wbg", "mpvpaper"]), &[]),
+            Some(WallpaperBackend::Wbg)
+        );
+        assert_eq!(
+            detect_backend(&owned(&["mpvpaper"]), &[]),
+            Some(WallpaperBackend::Mpvpaper)
+        );
+        // Sockets count when the daemon process is not visible.
+        assert_eq!(
+            detect_backend(&owned(&["foto"]), &owned(&["swww.sock"])),
+            Some(WallpaperBackend::Swww)
+        );
+        assert_eq!(detect_backend(&owned(&["foto", "bash"]), &[]), None);
+    }
+
+    #[test]
+    fn output_argument_matching_is_conservative() {
+        let owned = |items: &[&str]| {
+            items
+                .iter()
+                .map(|item| (*item).to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            parse_output_args(&owned(&["swaybg", "-i", "x", "-o", "DP-1"])),
+            Some(vec!["DP-1".to_string()])
+        );
+        assert_eq!(
+            parse_output_args(&owned(&["wbg", "--output=HDMI-A-1,DP-1", "x"])),
+            Some(vec!["HDMI-A-1".to_string(), "DP-1".to_string()])
+        );
+        let no_output = owned(&["swaybg", "-i", "x", "-m", "fill"]);
+        let hdmi = owned(&["swaybg", "-i", "x", "-o", "HDMI-A-1"]);
+        let dp1 = owned(&["swaybg", "-i", "x", "-o", "DP-1"]);
+        assert!(process_matches_output("swaybg", &no_output, Some("DP-1")));
+        assert!(!process_matches_output("swaybg", &hdmi, Some("DP-1")));
+        assert!(process_matches_output("swaybg", &dp1, Some("DP-1")));
+        assert!(process_matches_output(
+            "mpvpaper",
+            &owned(&["mpvpaper", "all", "x"]),
+            Some("DP-1")
+        ));
+        assert!(!process_matches_output(
+            "mpvpaper",
+            &owned(&["mpvpaper", "HDMI-A-1", "x"]),
+            Some("DP-1")
+        ));
+        // No target output means any instance of the program matches.
+        assert!(process_matches_output("swaybg", &hdmi, None));
+    }
+
+    #[test]
+    fn process_identity_matches_scripts_and_binaries() {
+        let process = ProcInfo {
+            pid: 42,
+            comm: "sh".to_string(),
+            argv: vec![
+                "/bin/sh".to_string(),
+                "/tmp/fakebin/swaybg".to_string(),
+                "-i".to_string(),
+            ],
+            wayland_display: Some("wayland-0".to_string()),
+            runtime_dir: Some("/run/user/1000".to_string()),
+        };
+        assert!(process_is_program(&process, "swaybg"));
+        assert!(!process_is_program(&process, "wbg"));
+        assert!(same_session(
+            &process,
+            Some("wayland-0"),
+            Some("/run/user/1000")
+        ));
+        assert!(!same_session(
+            &process,
+            Some("wayland-1"),
+            Some("/run/user/1000")
+        ));
+    }
+
+    #[test]
+    fn resolve_binary_reports_missing_executables() {
+        let err = resolve_binary(&["definitely-not-a-foto-wallpaper-binary-xyz"]).unwrap_err();
+        assert!(err.contains("no executable found in PATH"), "{err}");
+    }
+
+    #[test]
+    fn apply_reports_missing_dimensions_and_output() {
+        let dir = crate::test_root().join(format!("foto-wallpaper-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let bad = dir.join("bad.png");
+        fs::write(&bad, b"not an image").unwrap();
+        let good = dir.join("good.svg");
+        fs::write(
+            &good,
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"32\" height=\"18\"></svg>",
+        )
+        .unwrap();
+
+        let dims_config = WallpaperConfig {
+            command: Some(CommandTemplate::Shell("true {width}".to_string())),
+            ..WallpaperConfig::default()
+        };
+        let err = apply(&dims_config, &bad, Some("DP-1")).unwrap_err();
+        assert!(err.contains("readable image dimensions"), "{err}");
+
+        let output_config = WallpaperConfig {
+            command: Some(CommandTemplate::Shell("true {output}".to_string())),
+            ..WallpaperConfig::default()
+        };
+        let err = apply(&output_config, &good, None).unwrap_err();
+        assert!(err.contains("focused Wayland output"), "{err}");
+
+        let err = apply(&output_config, &dir.join("missing.png"), None).unwrap_err();
+        assert!(err.contains("not a readable file"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hyprpaper_new_ipc_wallpaper_args_apply_to_all_outputs() {
+        assert_eq!(
+            hyprpaper_new_wallpaper_args("/tmp/w.png"),
+            vec!["hyprpaper", "wallpaper", ",/tmp/w.png"]
+        );
+    }
+
+    #[test]
+    fn hyprpaper_reload_falls_back_to_new_ipc() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            crate::test_root().join(format!("foto-hyprpaper-fallback-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("calls.log");
+        let script = dir.join("hyprctl");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\nif [ \"$2\" = reload ]; then echo 'error: invalid hyprpaper request' >&2; exit 1; fi\nexit 0\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let config = WallpaperConfig {
+            backend: WallpaperBackend::Hyprpaper,
+            hyprpaper_mode: HyprpaperMode::Reload,
+            ..WallpaperConfig::default()
+        };
+        apply_hyprpaper(
+            script.to_str().unwrap(),
+            &config,
+            &context("/tmp/w.png", Some("DP-1")),
+        )
+        .unwrap();
+        let calls = fs::read_to_string(&log).unwrap();
+        let lines: Vec<&str> = calls.lines().collect();
+        assert_eq!(lines.len(), 2, "calls: {calls}");
+        assert_eq!(lines[0], "hyprpaper reload ,/tmp/w.png");
+        assert_eq!(lines[1], "hyprpaper wallpaper ,/tmp/w.png");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

@@ -1,0 +1,659 @@
+//! `foto` entry point.
+
+use foto::app::{App, DmenuItem, Selection, Settings};
+use foto::cli::{self, Cli};
+use foto::config::{Config, Layout};
+use foto::dmenu;
+use foto::drun;
+use foto::entry::{Entry, ModeId, SortMode};
+use foto::exec;
+use foto::frecency::Frecency;
+use foto::matcher::CaseMode;
+use foto::media::cache::ThumbCache;
+use foto::media::scheduler::{ThumbResult, ThumbScheduler};
+use foto::media::sources;
+use foto::run as run_mode;
+use foto::ssh as ssh_mode;
+use foto::ui::ImageLayout;
+use foto::wallpaper;
+use foto::wayland::{self, MediaSetup, WindowOutcome};
+use foto::xdg;
+use std::collections::HashMap;
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("foto: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run() -> Result<ExitCode, String> {
+    let cli = Cli::parse()?;
+    if cli.help {
+        print!("{}", cli::HELP);
+        return Ok(ExitCode::SUCCESS);
+    }
+    if cli.version {
+        println!("foto {}", env!("CARGO_PKG_VERSION"));
+        return Ok(ExitCode::SUCCESS);
+    }
+    #[cfg(feature = "rasi")]
+    let mut config = Config::load(cli.config.as_deref())?;
+    #[cfg(not(feature = "rasi"))]
+    let config = Config::load(cli.config.as_deref())?;
+    let theme_path = cli.theme.clone().or_else(|| config.theme_rasi.clone());
+    if let Some(path) = theme_path {
+        #[cfg(feature = "rasi")]
+        {
+            let loaded = foto::rasi::load_theme(&path)
+                .map_err(|err| format!("theme {}: {err}", path.display()))?;
+            for warning in &loaded.theme.warnings {
+                eprintln!("foto: theme: {warning}");
+            }
+            config.apply_rasi_theme(&loaded.theme)?;
+            if std::env::var_os("FOTO_DEBUG_TIMING").is_some() {
+                eprintln!(
+                    "theme {}: cache_hit={} parsed={} cache={}",
+                    path.display(),
+                    loaded.cache_hit,
+                    loaded.parsed,
+                    loaded.cache_path.display()
+                );
+            }
+        }
+        #[cfg(not(feature = "rasi"))]
+        {
+            let _ = &path;
+            return Err(
+                "Rofi .rasi themes require building foto with the 'rasi' feature".to_string(),
+            );
+        }
+    }
+    let requested = cli
+        .mode()
+        .unwrap_or(config.default_mode.as_str())
+        .to_string();
+    // `--show wallpaper` (and a `default_mode = "wallpaper"`) is the images
+    // browser with entries bound to the wallpaper action.
+    let requested_mode = if requested == "wallpaper" {
+        "images"
+    } else {
+        requested.as_str()
+    };
+    let mode = ModeId::parse(requested_mode).ok_or_else(|| {
+        format!(
+            "unknown mode '{requested}' (available: drun, dmenu, images, filebrowser, wallpaper)"
+        )
+    })?;
+    match mode {
+        ModeId::Dmenu => run_dmenu(&cli, config),
+        other => run_session(&cli, config, other),
+    }
+}
+
+fn prepare_layout(config: &Config, mode: &str, cli: &Cli) -> Result<Layout, String> {
+    let mut layout = config.layout_for(mode)?;
+    layout.apply_cli(cli)?;
+    Ok(layout)
+}
+
+fn build_settings(config: &Config, cli: &Cli, layout: &Layout, prompt: String) -> Settings {
+    Settings {
+        matcher_mode: config.matching_mode,
+        case_mode: if cli.ignore_case {
+            CaseMode::Insensitive
+        } else {
+            config.case_mode
+        },
+        keymap: config.keymap.clone(),
+        multi_select: cli.multi_select,
+        only_match: cli.only_match,
+        password: cli.password,
+        index_output: cli.index,
+        accept_nth: cli.accept_nth,
+        viewport_rows: layout.lines.max(1),
+        prompt,
+    }
+}
+
+struct ModeInstance {
+    app: App,
+    layout: Layout,
+    current_dir: Option<PathBuf>,
+}
+
+fn sort_mode(cli: &Cli, config: &Config) -> SortMode {
+    cli.sort
+        .as_deref()
+        .and_then(SortMode::parse)
+        .unwrap_or(config.images.sort)
+}
+
+fn filebrowser_prompt(layout: &Layout, dir: Option<&std::path::Path>) -> String {
+    layout.prompt.clone().unwrap_or_else(|| match dir {
+        Some(dir) => format!("Files  {}", display_path(dir)),
+        None => ModeId::Filebrowser.default_prompt().to_string(),
+    })
+}
+
+fn load_mode_entries(
+    mode: ModeId,
+    cli: &Cli,
+    config: &Config,
+    seed: u64,
+    frecency: &Frecency,
+) -> Result<(Vec<Entry>, Option<PathBuf>), String> {
+    match mode {
+        ModeId::Drun => {
+            let loaded = drun::load_default(frecency);
+            for warning in &loaded.warnings {
+                eprintln!("foto: {warning}");
+            }
+            Ok((loaded.entries, None))
+        }
+        ModeId::Run => {
+            let loaded = run_mode::load_default();
+            for warning in &loaded.warnings {
+                eprintln!("foto: {warning}");
+            }
+            Ok((loaded.entries, None))
+        }
+        ModeId::Ssh => {
+            let loaded = ssh_mode::load_default();
+            for warning in &loaded.warnings {
+                eprintln!("foto: {warning}");
+            }
+            Ok((loaded.entries, None))
+        }
+        ModeId::Images | ModeId::Filebrowser => initial_media_entries(mode, cli, config, seed),
+        ModeId::Window => Ok((Vec::new(), None)),
+        ModeId::Script => {
+            if config.script.command.is_none() {
+                return Err(
+                    "script mode requires [script] command = \"...\" in the configuration"
+                        .to_string(),
+                );
+            }
+            Ok((Vec::new(), None))
+        }
+        ModeId::Combi => {
+            let mut entries = Vec::new();
+            for sub_mode in &config.combi.modes {
+                match load_mode_entries(*sub_mode, cli, config, seed, frecency) {
+                    Ok((mut sub_entries, _)) => entries.append(&mut sub_entries),
+                    Err(err) => {
+                        eprintln!("foto: warning: combi mode '{}': {err}", sub_mode.as_str())
+                    }
+                }
+            }
+            Ok((entries, None))
+        }
+        other => Err(format!("mode '{}' is not implemented yet", other.as_str())),
+    }
+}
+
+fn build_mode_instance(
+    mode: ModeId,
+    cli: &Cli,
+    config: &Config,
+    seed: u64,
+    frecency: &Frecency,
+    start_dir: Option<PathBuf>,
+) -> Result<ModeInstance, String> {
+    let layout = prepare_layout(config, mode.as_str(), cli)?;
+    let (entries, current_dir, prompt) = match mode {
+        ModeId::Filebrowser => {
+            let (entries, dir) = match start_dir {
+                Some(dir) => {
+                    let entries = sources::list_directory(&dir, seed, true)?;
+                    (entries, Some(dir))
+                }
+                None => initial_media_entries(mode, cli, config, seed)?,
+            };
+            let prompt = filebrowser_prompt(&layout, dir.as_deref());
+            (entries, dir, prompt)
+        }
+        ModeId::Combi => {
+            let (entries, dir) = load_mode_entries(mode, cli, config, seed, frecency)?;
+            let prompt = layout
+                .prompt
+                .clone()
+                .unwrap_or_else(|| mode.default_prompt().to_string());
+            (entries, dir, prompt)
+        }
+        _ => {
+            let (entries, dir) = load_mode_entries(mode, cli, config, seed, frecency)?;
+            let prompt = if mode == ModeId::Script {
+                config
+                    .script
+                    .prompt
+                    .clone()
+                    .or_else(|| layout.prompt.clone())
+                    .unwrap_or_else(|| mode.default_prompt().to_string())
+            } else {
+                layout
+                    .prompt
+                    .clone()
+                    .unwrap_or_else(|| mode.default_prompt().to_string())
+            };
+            (entries, dir, prompt)
+        }
+    };
+    let settings = build_settings(config, cli, &layout, prompt);
+    let mut app = App::new(mode, entries, settings);
+    if matches!(mode, ModeId::Images | ModeId::Filebrowser) {
+        app.set_sort(Some(sort_mode(cli, config)));
+    }
+    app.set_current_dir(current_dir.clone());
+    app.set_favorites(config.images.favorites.clone());
+    if mode == ModeId::Combi {
+        app.set_mode_badges(config.combi.badges);
+    }
+    if mode == ModeId::Script {
+        app.set_script_command(config.script.command.clone());
+    }
+    Ok(ModeInstance {
+        app,
+        layout,
+        current_dir,
+    })
+}
+
+fn handle_session_selection(
+    selection: Selection,
+    exit_code: i32,
+    cli: &Cli,
+    config: &Config,
+    frecency: &mut Frecency,
+) -> Result<ExitCode, String> {
+    match selection {
+        Selection::Launch { spec, frecency_key } => {
+            if let Some(key) = frecency_key {
+                frecency.record_launch(&key);
+                if let Err(err) = frecency.save() {
+                    eprintln!("foto: warning: cannot save frecency state: {err}");
+                }
+            }
+            exec::launch(&spec, &config.terminal)
+                .map_err(|err| format!("failed to launch '{}': {err}", spec.program))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Selection::Wallpaper { path, output } => {
+            wallpaper::apply(&config.wallpaper, &path, output.as_deref())
+                .map_err(|err| format!("wallpaper action failed: {err}"))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Selection::Window(_) => Ok(ExitCode::SUCCESS),
+        Selection::Dmenu(items) => {
+            write_dmenu_output(&items, cli.index, cli.accept_nth)?;
+            Ok(ExitCode::from((exit_code & 0xff) as u8))
+        }
+    }
+}
+
+fn run_session(cli: &Cli, config: Config, initial_mode: ModeId) -> Result<ExitCode, String> {
+    let seed = current_seed();
+    let mut frecency = Frecency::load(xdg::frecency_path());
+    let switchable = !cli.dmenu
+        && !cli.image_preview
+        && !matches!(
+            cli.command,
+            foto::cli::Command::Images { .. } | foto::cli::Command::Wallpaper { .. }
+        )
+        && initial_mode != ModeId::Dmenu;
+    let mut modes: Vec<ModeId> = if switchable {
+        let mut list = config.mode_order.clone();
+        // Dmenu is a one-shot stdin pipe and stays outside the Tab cycle.
+        list.retain(|mode| *mode != ModeId::Dmenu);
+        if !list.contains(&initial_mode) {
+            list.insert(0, initial_mode);
+        }
+        list
+    } else {
+        vec![initial_mode]
+    };
+    if modes.is_empty() {
+        modes.push(initial_mode);
+    }
+    let mut index = modes
+        .iter()
+        .position(|mode| *mode == initial_mode)
+        .unwrap_or(0);
+    let mut current_mode = initial_mode;
+    let mut current = build_mode_instance(current_mode, cli, &config, seed, &frecency, None)?;
+    let mut cached: HashMap<ModeId, ModeInstance> = HashMap::new();
+
+    loop {
+        let cycle = modes.len() > 1;
+        current.app.set_cycle_modes(cycle);
+        current
+            .app
+            .set_custom_actions(config.custom_actions.clone());
+        current.app.set_favorites(config.images.favorites.clone());
+        if config.mode_switcher && cycle {
+            let tabs = modes
+                .iter()
+                .map(|mode| mode.as_str().to_string())
+                .collect::<Vec<_>>();
+            let tab_index = modes
+                .iter()
+                .position(|mode| *mode == current_mode)
+                .unwrap_or(0);
+            current.app.set_mode_tabs(tabs, tab_index);
+        } else {
+            current.app.set_mode_tabs(Vec::new(), 0);
+        }
+        let layout = current.layout.clone();
+        let setup = media_setup(&config);
+        let image_layout = media_layout(&config);
+        let (outcome, app) = wayland::run_window(
+            current.app,
+            layout,
+            config.colors,
+            None,
+            image_layout,
+            Some(setup),
+        )?;
+        current.app = app;
+        match outcome {
+            WindowOutcome::Accept {
+                selection,
+                exit_code,
+            } => {
+                return handle_session_selection(selection, exit_code, cli, &config, &mut frecency);
+            }
+            WindowOutcome::Cancelled => {
+                return Ok(if current_mode == ModeId::Dmenu {
+                    ExitCode::from(1)
+                } else {
+                    ExitCode::SUCCESS
+                });
+            }
+            WindowOutcome::Navigate(path) => match current_mode {
+                ModeId::Filebrowser => {
+                    let entries = sources::list_directory(&path, seed, true)?;
+                    let prompt = filebrowser_prompt(&current.layout, Some(&path));
+                    current.current_dir = Some(path);
+                    current
+                        .app
+                        .replace_mode(ModeId::Filebrowser, entries, prompt);
+                    current.app.set_current_dir(current.current_dir.clone());
+                }
+                ModeId::Combi => {
+                    // A directory entry from a combined filebrowser switches
+                    // to the filebrowser at that directory.
+                    cached.insert(current_mode, current);
+                    let target = ModeId::Filebrowser;
+                    let existing = cached.remove(&target);
+                    current_mode = target;
+                    current = match existing {
+                        Some(mut instance) => {
+                            let entries = sources::list_directory(&path, seed, true)?;
+                            let prompt = filebrowser_prompt(&instance.layout, Some(&path));
+                            instance.current_dir = Some(path);
+                            instance
+                                .app
+                                .replace_mode(ModeId::Filebrowser, entries, prompt);
+                            instance.app.set_current_dir(instance.current_dir.clone());
+                            instance
+                        }
+                        None => {
+                            build_mode_instance(target, cli, &config, seed, &frecency, Some(path))?
+                        }
+                    };
+                    if !modes.contains(&target) {
+                        modes.push(target);
+                    }
+                    index = modes.iter().position(|mode| *mode == target).unwrap_or(0);
+                }
+                _ => {
+                    let entries = sources::load_images(
+                        &[path],
+                        config.images.recursive,
+                        config.images.max_depth,
+                        seed,
+                    );
+                    let prompt = current
+                        .layout
+                        .prompt
+                        .clone()
+                        .unwrap_or_else(|| ModeId::Images.default_prompt().to_string());
+                    current.app.replace_mode(ModeId::Images, entries, prompt);
+                    current.app.set_sort(Some(sort_mode(cli, &config)));
+                    current.app.set_current_dir(None);
+                    current.current_dir = None;
+                }
+            },
+            WindowOutcome::SwitchMode { forward } => {
+                cached.insert(current_mode, current);
+                let next = if forward {
+                    (index + 1) % modes.len()
+                } else {
+                    (index + modes.len() - 1) % modes.len()
+                };
+                index = next;
+                current_mode = modes[index];
+                current = match cached.remove(&current_mode) {
+                    Some(instance) => instance,
+                    None => build_mode_instance(current_mode, cli, &config, seed, &frecency, None)?,
+                };
+            }
+        }
+    }
+}
+
+fn run_dmenu(cli: &Cli, config: Config) -> Result<ExitCode, String> {
+    let layout = prepare_layout(&config, "dmenu", cli)?;
+    let prompt = layout
+        .prompt
+        .clone()
+        .unwrap_or_else(|| ModeId::Dmenu.default_prompt().to_string());
+    let settings = build_settings(&config, cli, &layout, prompt);
+    let app = App::new(ModeId::Dmenu, Vec::new(), settings);
+
+    let (sender, channel) = calloop::channel::channel::<Vec<Entry>>();
+    let _reader = dmenu::spawn_stdin_reader(move |batch| {
+        let _ = sender.send(batch);
+    });
+
+    let media = media_setup(&config);
+    let image_layout = media_layout(&config);
+    let (outcome, _app) = wayland::run_window(
+        app,
+        layout,
+        config.colors,
+        Some(channel),
+        image_layout,
+        Some(media),
+    )?;
+    match outcome {
+        WindowOutcome::Accept {
+            selection,
+            exit_code,
+        } => {
+            match selection {
+                Selection::Dmenu(items) => write_dmenu_output(&items, cli.index, cli.accept_nth)?,
+                Selection::Launch { .. } | Selection::Wallpaper { .. } | Selection::Window(_) => {
+                    return Err("internal error: launcher selection in dmenu mode".to_string());
+                }
+            }
+            Ok(ExitCode::from((exit_code & 0xff) as u8))
+        }
+        WindowOutcome::Cancelled => Ok(ExitCode::from(1)),
+        WindowOutcome::Navigate(_) => {
+            Err("internal error: navigation is unsupported in dmenu mode".to_string())
+        }
+        WindowOutcome::SwitchMode { .. } => {
+            Err("internal error: mode switching is disabled in dmenu mode".to_string())
+        }
+    }
+}
+
+fn display_path(path: &std::path::Path) -> String {
+    let home = xdg::home();
+    if let Ok(stripped) = path.strip_prefix(&home) {
+        if stripped.as_os_str().is_empty() {
+            return "~".to_string();
+        }
+        return format!("~/{}", stripped.display());
+    }
+    path.display().to_string()
+}
+
+fn media_layout(config: &Config) -> ImageLayout {
+    ImageLayout {
+        columns: config.images.columns,
+        aspect: config.images.aspect,
+        show_captions: config.images.show_captions,
+    }
+}
+
+fn media_setup(config: &Config) -> MediaSetup {
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(1, 4);
+    let cache = Arc::new(ThumbCache::new(
+        xdg::thumbs_dir(),
+        config.images.cache_size_bytes,
+        config.images.cache_ttl,
+    ));
+    let (tx, channel) = calloop::channel::channel::<ThumbResult>();
+    let emit = Arc::new(move |result: ThumbResult| {
+        let _ = tx.send(result);
+    });
+    let scheduler = ThumbScheduler::new(cache, emit, workers);
+    MediaSetup {
+        scheduler,
+        channel,
+        config: config.images.clone(),
+    }
+}
+
+fn current_seed() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(1)
+}
+
+fn read_stdin_lines() -> Result<Vec<String>, String> {
+    let mut input = String::new();
+    io::stdin()
+        .read_to_string(&mut input)
+        .map_err(|err| format!("cannot read image paths from stdin: {err}"))?;
+    Ok(input.lines().map(str::to_string).collect())
+}
+
+fn initial_media_entries(
+    mode: ModeId,
+    cli: &Cli,
+    config: &Config,
+    seed: u64,
+) -> Result<(Vec<Entry>, Option<PathBuf>), String> {
+    if mode == ModeId::Filebrowser {
+        let mut dir = config
+            .images
+            .root
+            .clone()
+            .or_else(|| config.images.favorites.first().cloned())
+            .unwrap_or(
+                std::env::current_dir()
+                    .map_err(|err| format!("cannot determine current directory: {err}"))?,
+            );
+        if dir.is_file() {
+            if let Some(parent) = dir.parent() {
+                dir = parent.to_path_buf();
+            }
+        }
+        let entries = sources::list_directory(&dir, seed, true)?;
+        return Ok((entries, Some(dir)));
+    }
+
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut from_stdin = cli.image_preview;
+    match &cli.command {
+        foto::cli::Command::Images {
+            paths: command_paths,
+        }
+        | foto::cli::Command::Wallpaper {
+            paths: command_paths,
+        } => {
+            for path in command_paths {
+                if path.to_string_lossy() == "-" {
+                    from_stdin = true;
+                } else {
+                    paths.push(path.clone());
+                }
+            }
+        }
+        foto::cli::Command::Launcher => {}
+    }
+    let mut entries = Vec::new();
+    if from_stdin {
+        entries.extend(sources::load_images_from_lines(read_stdin_lines()?, seed));
+    }
+    if !paths.is_empty() {
+        entries.extend(sources::load_images(
+            &paths,
+            config.images.recursive,
+            config.images.max_depth,
+            seed,
+        ));
+    }
+    if paths.is_empty() && !from_stdin {
+        let source_paths = if !config.images.favorites.is_empty() {
+            config.images.favorites.clone()
+        } else if let Some(root) = &config.images.root {
+            vec![root.clone()]
+        } else {
+            vec![std::env::current_dir()
+                .map_err(|err| format!("cannot determine current directory: {err}"))?]
+        };
+        entries.extend(sources::load_images(
+            &source_paths,
+            config.images.recursive,
+            config.images.max_depth,
+            seed,
+        ));
+    }
+    Ok((entries, None))
+}
+
+fn write_dmenu_output(
+    items: &[DmenuItem],
+    index_output: bool,
+    accept_nth: Option<usize>,
+) -> Result<(), String> {
+    let stdout = io::stdout();
+    let mut out = io::BufWriter::new(stdout.lock());
+    for item in items {
+        let value = if let Some(nth) = accept_nth {
+            item.text
+                .split_whitespace()
+                .nth(nth.saturating_sub(1))
+                .unwrap_or("")
+                .to_string()
+        } else if index_output {
+            match item.index {
+                Some(index) => index.to_string(),
+                // Custom input has no row index; fall back to the text.
+                None => item.text.clone(),
+            }
+        } else {
+            item.text.clone()
+        };
+        writeln!(out, "{value}").map_err(|err| format!("cannot write selection: {err}"))?;
+    }
+    out.flush()
+        .map_err(|err| format!("cannot flush selection: {err}"))?;
+    Ok(())
+}
