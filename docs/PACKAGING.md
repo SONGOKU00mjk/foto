@@ -34,28 +34,67 @@ Packaging builds use `--features full`; the CI size guard applies to the core bi
 
 ## Installation channels
 
+### Prebuilt releases
+
+Each release on the [Releases page](https://github.com/SONGOKU00mjk/foto/releases) publishes x86_64 Linux artifacts plus a `SHA256SUMS` file:
+
+| Asset | Format | Target |
+| --- | --- | --- |
+| `foto-<version>-1-x86_64.pkg.tar.zst` | Arch package | Arch, EndeavourOS, Manjaro, ... |
+| `foto_<version>-1_amd64.deb` | Debian package | Debian/Ubuntu with `libdav1d7` |
+| `foto-<version>-1.x86_64.rpm` | RPM package | Fedora, RHEL, Rocky, Alma, ... |
+| `foto-<version>-x86_64-unknown-linux-gnu.tar.gz` | portable tarball | any glibc x86_64 system |
+
+Install manually after verifying the checksum:
+
+```sh
+# Arch
+sudo pacman -U foto-0.1.0-1-x86_64.pkg.tar.zst
+
+# Debian / Ubuntu (needs libdav1d7, e.g. Ubuntu 24.04+ / Debian 13+)
+sudo apt install ./foto_0.1.0-1_amd64.deb
+
+# Fedora / RHEL
+sudo dnf install ./foto-0.1.0-1.x86_64.rpm
+
+# Portable, no root
+tar -xzf foto-0.1.0-x86_64-unknown-linux-gnu.tar.gz
+install -Dm755 foto-0.1.0-x86_64-unknown-linux-gnu/foto ~/.local/bin/foto
+```
+
 ### Installer (`scripts/install.sh`)
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/SONGOKU00mjk/foto/main/scripts/install.sh | bash
 ```
 
-When piped, the script clones `FOTO_REPO_URL` (default `https://github.com/SONGOKU00mjk/foto.git`) into a temporary directory and cleans up afterwards. Use `FOTO_SRC_DIR=/path/to/checkout`, `--repo URL` or a local checkout for development. It writes a commented starter config to `~/.config/foto/config.toml` when none exists (`--no-config` skips this).
+The installer detects the distribution from `/etc/os-release` and the CPU architecture, downloads the matching prebuilt asset from GitHub Releases into a temporary directory, verifies it against the release's `SHA256SUMS`, and installs it. It never clones the repository for a release install.
 
-The installer detects the distribution from `/etc/os-release`:
-
-| Distribution family | Method |
+| Distribution family | Release path |
 | --- | --- |
-| Arch, EndeavourOS, Manjaro, ... | `pacman -U` on the package in `dist/` |
-| NixOS | `nix profile install` |
-| Debian/Ubuntu, Fedora/RHEL, openSUSE, Alpine, Void, Gentoo, Solus | installs build dependencies, ensures Rust via `rustup`, builds from source |
-| Unknown | warns and attempts a Cargo source build |
+| Arch, EndeavourOS, Manjaro, ... | Arch package with `pacman -U` |
+| Debian/Ubuntu/Mint/Pop!_OS, ... | `.deb` with `apt-get install ./...` (or `dpkg -i`) |
+| Fedora/RHEL/Rocky/Alma, ... | `.rpm` with `dnf install ./...` (or `rpm -U`) |
+| other glibc x86_64 systems | portable tarball installed under `--prefix` (default `~/.local`) |
+| NixOS | `nix profile install` from the flake |
+| fallback (non-x86_64, `--core`, `--from-source`, `--no-release`, or failed download/install) | local Arch package or Cargo source build |
 
-If `libdav1d` headers cannot be installed, source builds automatically fall back to `--features rasi,config-kdl,svg-text` (no AVIF). Rust is installed through `rustup` when missing or too old; `FOTO_SKIP_RUSTUP=1` disables that. System changes use `sudo` or `doas`, or run directly as root.
+Source builds install the needed build dependencies, ensure Rust via `rustup` when needed, fall back to `--features rasi,config-kdl,svg-text` when `libdav1d` headers are unavailable, and write a starter config to `~/.config/foto/config.toml` when none exists. Package installs copy the starter config from `/usr/share/doc/foto/config.example.toml`; portable installs use the example from the archive.
 
-Options: `--dry-run`, `--method auto|arch|nix|cargo`, `--prefix PREFIX`, `--core`, `--no-deps`, `--no-config`, `--yes`, `--package PATH`, `--repo URL`. Run `scripts/install.sh --help` for details.
+Useful options:
 
-### Arch Linux package
+- `--user` — install the portable release under `~/.local` without root (falls back to a user-local source build if no release is available).
+- `--method auto|arch|deb|rpm|portable|nix|cargo` — force a channel.
+- `--prefix DIR` — install root for portable/Cargo installs (default `~/.local`).
+- `--release-version VERSION` or `FOTO_VERSION=VERSION` — download a specific release.
+- `--no-release` — skip Releases; use a local Arch package from `dist/` or build from source.
+- `--core`, `--no-deps`, `--no-config`, `--from-source`, `--package PATH`, `--repo URL`, `--yes`, `--dry-run`.
+- `FOTO_RELEASE_BASE_URL` — override the release asset base URL (mirrors, local testing).
+- `FOTO_SRC_DIR=/path/to/checkout` — use an existing checkout for source/local builds.
+
+`--dry-run` prints the exact asset URL, checksum step, install command and fallback without downloading or cloning. Run `scripts/install.sh --help` for every option.
+
+### Building the Arch package locally
 
 `packaging/arch/PKGBUILD` builds the full feature set; `scripts/package-arch.sh` stages a source tarball, runs `makepkg` in a temporary directory and copies the result to `dist/`:
 
@@ -65,7 +104,7 @@ Options: `--dry-run`, `--method auto|arch|nix|cargo`, `--prefix PREFIX`, `--core
 sudo pacman -U dist/foto-0.1.0-1-x86_64.pkg.tar.zst
 ```
 
-The package installs `/usr/bin/foto`, the license, configuration examples, documentation and the sample modi script under `/usr/share/doc/foto/`. Dependencies: `libxkbcommon`, `dav1d`; optional: `xdg-utils`, `foot`, `awww`, `swaybg`, `wally`, `wbg`, `mpvpaper`.
+The package installs `/usr/bin/foto`, the license, configuration examples, documentation, Rofi examples and the sample modi script under `/usr/share/doc/foto/`. Dependencies: `libxkbcommon`, `dav1d`; optional: `xdg-utils`, `foot`, `awww`, `swaybg`, `wally`, `wbg`, `mpvpaper`.
 
 ### Cargo
 
@@ -139,6 +178,27 @@ wally -i ~/Pictures/wallpaper.png &
 ```
 
 To keep wally running as a session component, add the same command to your compositor startup, systemd user service, or autostart file. `foto` can also spawn a replacement wallpaper process itself when you confirm an image in `images`/`wallpaper` mode.
+
+## Building release assets
+
+`scripts/package-release.sh` builds every artifact published on the Releases page into `target/release-assets/`:
+
+- Arch package from `scripts/package-arch.sh` (also refreshed in `dist/`)
+- portable tarball `foto-<version>-x86_64-unknown-linux-gnu.tar.gz`
+- `.deb` and `.rpm` built with [nfpm](https://nfpm.goreleaser.com/) from `packaging/nfpm.yaml`
+- `SHA256SUMS` covering all of the above
+
+The script reads the version from `Cargo.toml` and verifies that it matches `DEFAULT_VERSION` in `scripts/install.sh`. nfpm 2.x is downloaded into `target/nfpm/` when missing; override with `NFPM=/path/to/nfpm`.
+
+```sh
+./scripts/package-release.sh
+# then publish the tag and assets
+git tag -a v0.1.0 -m "foto 0.1.0"
+git push origin main --tags
+gh release create v0.1.0 target/release-assets/* --title "foto 0.1.0" --generate-notes
+```
+
+Package metadata in `packaging/nfpm.yaml` declares `GPL-3.0-or-later` and the runtime dependencies: `libxkbcommon0` + `libdav1d7` for Debian packages and `libxkbcommon` + `dav1d` for RPM packages. Arch package metadata lives in `packaging/arch/PKGBUILD`.
 
 ## Testing and benchmarks
 

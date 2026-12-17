@@ -1,30 +1,45 @@
 #!/usr/bin/env bash
 # foto multi-distro installer.
 #
-# Detects the Linux distribution and picks the best available channel:
-#   - Arch-like: install the prebuilt Arch package with `pacman -U` (best)
-#   - NixOS/Nix: install the flake package with `nix profile install` (best)
-#   - all other distributions: install build dependencies and build/install
-#     from source with Cargo (Rust is installed via rustup when needed)
+# Prebuilt GitHub Releases are tried first:
+#   - Arch-like:   release Arch package with pacman -U
+#   - Debian-like: release .deb with apt-get / dpkg
+#   - Fedora-like: release .rpm with dnf / rpm
+#   - other glibc x86_64 systems: portable tarball into ~/.local (or --prefix)
+#   - NixOS:       nix profile install from the flake
+# If no matching release is available, the installer falls back to a local
+# package or builds from source with Cargo (installing dependencies and Rust
+# through rustup when needed).
 #
 # Usage: scripts/install.sh [options]
-#   --method auto|arch|nix|cargo   Force a channel (default: auto)
-#   --prefix DIR                   Cargo install root (default: ~/.local)
-#   --core                         Build core features only (default: full)
+#   --method auto|arch|deb|rpm|portable|nix|cargo
+#                                  Force an install channel (default: auto)
+#   --user                         Prefer the portable release in ~/.local (no root)
+#   --prefix DIR                   Install root for portable/Cargo (default: ~/.local)
+#   --core                         Build core features from source (release assets are full)
+#   --no-release                   Skip GitHub Releases; use local packages or source
+#   --release-version VERSION      Release version to download (default: 0.1.0)
+#   --package PATH                 Install this local Arch package (no download)
+#   --repo URL                     Source repository and GitHub release slug
 #   --no-deps                      Do not install system build dependencies
 #   --yes, -y                      Non-interactive package manager invocations
-#   --package PATH                 Arch package file to install
-#   --dry-run                      Print what would be done without changing anything
+#   --no-config                    Do not create a starter ~/.config/foto/config.toml
+#   --from-source                  Alias for --method cargo
+#   --dry-run                      Print the plan without downloading or changing anything
 #   --help, -h                     Show this help
 #
-# Environment overrides: FOTO_REPO_URL (source repo for curl|bash installs),
-# FOTO_SRC_DIR (use an existing checkout), FOTO_OS_RELEASE_FILE (testing),
-# FOTO_PREFIX, FOTO_SKIP_RUSTUP=1.
+# Environment overrides: FOTO_VERSION, FOTO_RELEASE_BASE_URL, FOTO_REPO_URL,
+# FOTO_SRC_DIR, FOTO_OS_RELEASE_FILE, FOTO_PREFIX, FOTO_SKIP_RUSTUP=1,
+# FOTO_NO_RELEASE=1.
 set -euo pipefail
 
+DEFAULT_VERSION=0.1.0
+VERSION=${FOTO_VERSION:-$DEFAULT_VERSION}
 REPO_URL=${FOTO_REPO_URL:-https://github.com/SONGOKU00mjk/foto.git}
 ROOT=""
 CLONE_TMP=""
+RELEASE_TMP=""
+RELEASE_BASE=""
 METHOD=auto
 PREFIX=${FOTO_PREFIX:-$HOME/.local}
 FEATURES=full
@@ -32,34 +47,47 @@ ASSUME_YES=0
 DRY_RUN=0
 NO_DEPS=0
 NO_CONFIG=0
+NO_RELEASE=${FOTO_NO_RELEASE:-0}
+PREFER_PORTABLE=0
 PACKAGE=""
 MIN_RUST=1.88.0
 OS_RELEASE=${FOTO_OS_RELEASE_FILE:-/etc/os-release}
+MACHINE=$(uname -m)
 
 usage() {
     cat <<'EOF'
 foto multi-distro installer.
 
-Detects the Linux distribution and picks the best available channel:
-  - Arch-like: install the prebuilt Arch package with `pacman -U` (best)
-  - NixOS/Nix: install the flake package with `nix profile install` (best)
-  - all other distributions: install build dependencies and build/install
-    from source with Cargo (Rust is installed via rustup when needed)
+Downloads the matching prebuilt GitHub Release first, then falls back to a
+local package or a source build:
+
+  Arch-like      release Arch package  -> pacman -U
+  Debian-like    release .deb          -> apt-get / dpkg
+  Fedora-like    release .rpm          -> dnf / rpm
+  other glibc    portable tarball      -> install into --prefix (default ~/.local)
+  NixOS          nix profile install from the flake
+  fallback       Cargo build from source (system deps + rustup when needed)
 
 Usage: scripts/install.sh [options]
-  --method auto|arch|nix|cargo   Force a channel (default: auto)
-  --prefix DIR                   Cargo install root (default: ~/.local)
-  --core                         Build core features only (default: full)
+  --method auto|arch|deb|rpm|portable|nix|cargo
+                                 Force an install channel (default: auto)
+  --user                         Prefer the portable release in ~/.local (no root)
+  --prefix DIR                   Install root for portable/Cargo (default: ~/.local)
+  --core                         Build core features from source (release assets are full)
+  --no-release                   Skip GitHub Releases; use local packages or source
+  --release-version VERSION      Release version to download (default: 0.1.0)
+  --package PATH                 Install this local Arch package (no download)
+  --repo URL                     Source repository and GitHub release slug
   --no-deps                      Do not install system build dependencies
   --yes, -y                      Non-interactive package manager invocations
-  --package PATH                 Arch package file to install
-  --repo URL                     Source git repository for remote installs
   --no-config                    Do not create a starter ~/.config/foto/config.toml
-  --dry-run                      Print what would be done without changing anything
+  --from-source                  Alias for --method cargo
+  --dry-run                      Print the plan without downloading or changing anything
   --help, -h                     Show this help
 
-Environment overrides: FOTO_REPO_URL, FOTO_SRC_DIR, FOTO_OS_RELEASE_FILE,
-FOTO_PREFIX, FOTO_SKIP_RUSTUP=1.
+Environment overrides: FOTO_VERSION, FOTO_RELEASE_BASE_URL, FOTO_REPO_URL,
+FOTO_SRC_DIR, FOTO_OS_RELEASE_FILE, FOTO_PREFIX, FOTO_SKIP_RUSTUP=1,
+FOTO_NO_RELEASE=1.
 EOF
 }
 
@@ -78,6 +106,10 @@ while [ $# -gt 0 ]; do
         --package=*) PACKAGE=${1#*=}; shift ;;
         --repo) REPO_URL=${2:?--repo needs a value}; shift 2 ;;
         --repo=*) REPO_URL=${1#*=}; shift ;;
+        --release-version) VERSION=${2:?--release-version needs a value}; shift 2 ;;
+        --release-version=*) VERSION=${1#*=}; shift ;;
+        --no-release) NO_RELEASE=1; shift ;;
+        --user) PREFER_PORTABLE=1; shift ;;
         --no-config) NO_CONFIG=1; shift ;;
         --from-source) METHOD=cargo; shift ;;
         --help|-h) usage; exit 0 ;;
@@ -85,18 +117,260 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-case "$METHOD" in auto|arch|nix|cargo) ;; *) echo "install.sh: invalid --method '$METHOD'" >&2; exit 2 ;; esac
+case "$METHOD" in auto|arch|deb|rpm|portable|nix|cargo) ;; *) echo "install.sh: invalid --method '$METHOD'" >&2; exit 2 ;; esac
+case "$NO_RELEASE" in 0|1) ;; *) echo "install.sh: FOTO_NO_RELEASE must be 0 or 1" >&2; exit 2 ;; esac
 
 cleanup() {
-    if [ -n "$CLONE_TMP" ] && [ -d "$CLONE_TMP" ]; then
-        rm -rf "$CLONE_TMP"
-    fi
+    if [ -n "$CLONE_TMP" ] && [ -d "$CLONE_TMP" ]; then rm -rf "$CLONE_TMP"; fi
+    if [ -n "$RELEASE_TMP" ] && [ -d "$RELEASE_TMP" ]; then rm -rf "$RELEASE_TMP"; fi
+    return 0
 }
 trap cleanup EXIT
 
-# Resolve the source tree. When the script is piped through curl|bash there is
-# no local checkout, so clone the repository into a temporary directory.
+say() { printf '==> %s\n' "$*"; }
+warn() { printf 'warning: %s\n' "$*" >&2; }
+
+run_cmd() {
+    if [ "$DRY_RUN" -eq 1 ]; then
+        printf '  [dry-run]'; printf ' %q' "$@"; printf '\n'
+        return 0
+    fi
+    "$@"
+}
+
+run_priv() {
+    if [ "$(id -u)" -eq 0 ]; then
+        run_cmd "$@"
+        return 0
+    fi
+    if [ "$DRY_RUN" -eq 1 ]; then
+        printf '  [dry-run] sudo'; printf ' %q' "$@"; printf '\n'
+        return 0
+    fi
+    if command -v sudo >/dev/null 2>&1; then
+        sudo "$@"
+    elif command -v doas >/dev/null 2>&1; then
+        doas "$@"
+    else
+        echo "ERROR: this step needs root or sudo/doas; use --user for a portable install in ~/.local, or --from-source for a user-local build, or rerun as root" >&2
+        return 127
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Release helpers
+# ---------------------------------------------------------------------------
+
+repo_slug() {
+    local url="$1"
+    case "$url" in
+        https://github.com/*|http://github.com/*|git@github.com:*) ;;
+        *) return 1 ;;
+    esac
+    url=${url%.git}
+    url=${url#https://github.com/}
+    url=${url#http://github.com/}
+    url=${url#git@github.com:}
+    case "$url" in
+        */*) printf '%s\n' "$url" ;;
+        *) return 1 ;;
+    esac
+}
+
+compute_release_base() {
+    if [ -n "${FOTO_RELEASE_BASE_URL:-}" ]; then
+        RELEASE_BASE=${FOTO_RELEASE_BASE_URL}
+    else
+        local slug=""
+        slug=$(repo_slug "$REPO_URL" || true)
+        if [ -n "$slug" ]; then
+            RELEASE_BASE="https://github.com/$slug/releases/download/v$VERSION"
+        else
+            RELEASE_BASE="https://github.com/SONGOKU00mjk/foto/releases/download/v$VERSION"
+        fi
+    fi
+    case "$RELEASE_BASE" in
+        *://*) ;;
+        /*) RELEASE_BASE="file://$RELEASE_BASE" ;;
+    esac
+    RELEASE_BASE=${RELEASE_BASE%/}
+}
+
+release_url() {
+    printf '%s/%s\n' "$RELEASE_BASE" "$1"
+}
+
+release_asset_for() {
+    case "$1" in
+        arch) printf 'foto-%s-1-x86_64.pkg.tar.zst\n' "$VERSION" ;;
+        deb) printf 'foto_%s-1_amd64.deb\n' "$VERSION" ;;
+        rpm) printf 'foto-%s-1.x86_64.rpm\n' "$VERSION" ;;
+        portable) printf 'foto-%s-x86_64-unknown-linux-gnu.tar.gz\n' "$VERSION" ;;
+        *) return 1 ;;
+    esac
+}
+
+can_use_release() {
+    local method="$1"
+    [ "$NO_RELEASE" -eq 0 ] || return 1
+    [ "$FEATURES" = full ] || return 1
+    [ -z "$PACKAGE" ] || return 1
+    [ "$MACHINE" = x86_64 ] || return 1
+    case "$method" in arch|deb|rpm|portable) return 0 ;; *) return 1 ;; esac
+}
+
+download_file() {
+    local url="$1" dest="$2"
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsSL --retry 2 --connect-timeout 15 -o "$dest" "$url"
+    elif command -v wget >/dev/null 2>&1; then
+        wget -qO "$dest" "$url"
+    else
+        warn "curl or wget is required to download release assets"
+        return 1
+    fi
+}
+
+verify_release() {
+    local dir="$1" asset="$2" line
+    if ! download_file "$(release_url SHA256SUMS)" "$dir/SHA256SUMS"; then
+        warn "could not download release checksums (SHA256SUMS)"
+        return 1
+    fi
+    line=$(awk -v f="$asset" '$2 == f || $2 == "*" f { print; exit }' "$dir/SHA256SUMS")
+    if [ -z "$line" ]; then
+        warn "no SHA256SUMS entry for $asset"
+        return 1
+    fi
+    if ! (cd "$dir" && printf '%s\n' "$line" | sha256sum -c - >/dev/null 2>&1); then
+        warn "SHA-256 verification failed for $asset"
+        return 1
+    fi
+    say "Verified SHA-256 checksum for $asset"
+}
+
+release_plan() {
+    local method="$1" asset="$2" dir="/tmp/foto-release"
+    say "Release source: $(release_url "$asset")"
+    echo "  [dry-run] download $asset and SHA256SUMS, verify SHA-256"
+    case "$method" in
+        arch) echo "  [dry-run] sudo pacman -U --noconfirm $dir/$asset" ;;
+        deb)
+            if [ "$FAMILY" = debian ] && command -v apt-get >/dev/null 2>&1; then
+                echo "  [dry-run] sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y $dir/$asset"
+            else
+                echo "  [dry-run] sudo dpkg -i $dir/$asset"
+            fi
+            ;;
+        rpm)
+            if [ "$FAMILY" = fedora ] && command -v dnf >/dev/null 2>&1; then
+                echo "  [dry-run] sudo dnf install -y $dir/$asset"
+            else
+                echo "  [dry-run] sudo rpm -U --replacepkgs $dir/$asset"
+            fi
+            ;;
+        portable)
+            echo "  [dry-run] extract $asset"
+            echo "  [dry-run] install -m 755 foto $PREFIX/bin/foto"
+            echo "  [dry-run] install docs and license under $PREFIX/share"
+            ;;
+    esac
+    if [ "$DRY_RUN" -eq 1 ]; then
+        echo "  [dry-run] fallback: local package or source build if the release download fails"
+    fi
+}
+
+install_portable() {
+    local root="$1" f
+    run_cmd mkdir -p "$PREFIX/bin" "$PREFIX/share/doc/foto" "$PREFIX/share/licenses/foto"
+    run_cmd install -m 755 "$root/foto" "$PREFIX/bin/foto"
+    for f in README.md config.example.toml config.example.kdl; do
+        if [ -f "$root/$f" ]; then
+            run_cmd install -m 644 "$root/$f" "$PREFIX/share/doc/foto/$f"
+        fi
+    done
+    if [ -f "$root/LICENSE" ]; then
+        run_cmd install -m 644 "$root/LICENSE" "$PREFIX/share/licenses/foto/LICENSE"
+    fi
+    if [ -d "$root/docs" ]; then
+        run_cmd mkdir -p "$PREFIX/share/doc/foto/docs"
+        run_cmd cp -R "$root/docs/." "$PREFIX/share/doc/foto/docs/"
+    fi
+    if [ -d "$root/examples/rofi" ]; then
+        run_cmd mkdir -p "$PREFIX/share/doc/foto/examples/rofi"
+        run_cmd cp -R "$root/examples/rofi/." "$PREFIX/share/doc/foto/examples/rofi/"
+    fi
+    if [ "$DRY_RUN" -eq 0 ]; then
+        if "$PREFIX/bin/foto" --version; then
+            case ":$PATH:" in
+                *":$PREFIX/bin:"*) ;;
+                *) echo "NOTE: add $PREFIX/bin to your PATH to run 'foto'." ;;
+            esac
+        else
+            warn "foto was installed to $PREFIX/bin/foto but failed to start; runtime libraries (libxkbcommon, libdav1d) may be missing"
+            return 1
+        fi
+    fi
+    return 0
+}
+
+install_release() {
+    local method="$1" asset dir root
+    asset=$(release_asset_for "$method") || return 1
+    RELEASE_TMP=$(mktemp -d "${TMPDIR:-/tmp}/foto-release.XXXXXX")
+    dir="$RELEASE_TMP"
+    say "Downloading $asset (release v$VERSION)"
+    download_file "$(release_url "$asset")" "$dir/$asset" || { warn "download of $asset failed"; return 1; }
+    verify_release "$dir" "$asset" || return 1
+    case "$method" in
+        arch)
+            command -v pacman >/dev/null 2>&1 || { warn "pacman not found"; return 1; }
+            run_priv pacman -U --noconfirm "$dir/$asset" || return 1
+            ;;
+        deb)
+            if command -v apt-get >/dev/null 2>&1; then
+                run_priv env DEBIAN_FRONTEND=noninteractive apt-get install -y "$dir/$asset" || return 1
+            elif command -v dpkg >/dev/null 2>&1; then
+                run_priv dpkg -i "$dir/$asset" || return 1
+            else
+                warn "neither apt-get nor dpkg found"; return 1
+            fi
+            ;;
+        rpm)
+            if command -v dnf >/dev/null 2>&1; then
+                run_priv dnf install -y "$dir/$asset" || return 1
+            elif command -v yum >/dev/null 2>&1; then
+                run_priv yum install -y "$dir/$asset" || return 1
+            elif command -v rpm >/dev/null 2>&1; then
+                run_priv rpm -U --replacepkgs "$dir/$asset" || return 1
+            else
+                warn "no dnf, yum or rpm found"; return 1
+            fi
+            ;;
+        portable)
+            run_cmd mkdir -p "$dir/extract"
+            tar -xzf "$dir/$asset" -C "$dir/extract" || { warn "could not extract $asset"; return 1; }
+            root="$dir/extract/foto-$VERSION-x86_64-unknown-linux-gnu"
+            if [ ! -f "$root/foto" ]; then
+                root=$(find "$dir/extract" -maxdepth 2 -name foto -type f 2>/dev/null | head -n 1)
+                [ -n "$root" ] && root=$(dirname "$root")
+            fi
+            if [ -z "$root" ] || [ ! -f "$root/foto" ]; then
+                warn "portable archive did not contain a foto binary"; return 1
+            fi
+            ROOT="$root"
+            install_portable "$root" || return 1
+            ;;
+    esac
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# Source and local-package helpers
+# ---------------------------------------------------------------------------
+
 resolve_source() {
+    if [ -n "$ROOT" ] && [ -f "$ROOT/Cargo.toml" ]; then return 0; fi
     local script_path="${BASH_SOURCE[0]:-}"
     if [ -n "$script_path" ] && [ -f "$script_path" ]; then
         local script_dir
@@ -128,7 +402,6 @@ resolve_source() {
             return 0
         fi
     fi
-    # Fallback: GitHub tarball when git is unavailable or the clone failed.
     local archive="${REPO_URL%.git}/archive/refs/heads/main.tar.gz"
     if command -v curl >/dev/null 2>&1; then
         if run_cmd sh -c "curl -fsSL '$archive' | tar -xz -C '$CLONE_TMP'"; then
@@ -144,12 +417,22 @@ install_starter_config() {
     [ "$NO_CONFIG" -eq 0 ] || { say "Skipping starter config (--no-config)"; return 0; }
     local config_dir="${XDG_CONFIG_HOME:-$HOME/.config}/foto"
     local target="$config_dir/config.toml"
+    local template=""
     if [ -f "$target" ]; then
         say "Keeping existing config: $target"
         return 0
     fi
-    if [ ! -f "$ROOT/config.example.toml" ]; then
-        warn "config.example.toml not found in $ROOT; skipping starter config"
+    if [ -n "$ROOT" ] && [ -f "$ROOT/config.example.toml" ]; then
+        template="$ROOT/config.example.toml"
+    elif [ -f /usr/share/doc/foto/config.example.toml ]; then
+        template=/usr/share/doc/foto/config.example.toml
+    fi
+    if [ -z "$template" ]; then
+        if [ "$DRY_RUN" -eq 1 ]; then
+            echo "  [dry-run] install starter config to $target (if absent)"
+            return 0
+        fi
+        warn "config.example.toml not found in the release or installed docs; skipping starter config"
         return 0
     fi
     if [ "$DRY_RUN" -eq 1 ]; then
@@ -157,80 +440,19 @@ install_starter_config() {
         return 0
     fi
     mkdir -p "$config_dir"
-    cp "$ROOT/config.example.toml" "$target"
+    cp "$template" "$target"
     say "Starter config written to $target (edit to taste)"
 }
-
-say() { printf '==> %s\n' "$*"; }
-warn() { printf 'warning: %s\n' "$*" >&2; }
-
-run_cmd() {
-    if [ "$DRY_RUN" -eq 1 ]; then
-        printf '  [dry-run]'; printf ' %q' "$@"; printf '\n'
-        return 0
-    fi
-    "$@"
-}
-
-run_priv() {
-    if [ "$(id -u)" -eq 0 ]; then
-        run_cmd "$@"
-        return 0
-    fi
-    if [ "$DRY_RUN" -eq 1 ]; then
-        printf '  [dry-run] sudo'; printf ' %q' "$@"; printf '\n'
-        return 0
-    fi
-    if command -v sudo >/dev/null 2>&1; then
-        sudo "$@"
-    elif command -v doas >/dev/null 2>&1; then
-        doas "$@"
-    else
-        echo "ERROR: this step needs root or sudo/doas; pass --method cargo for a user-local build, or rerun as root" >&2
-        return 127
-    fi
-}
-
-os_value() {
-    [ -r "$OS_RELEASE" ] || return 0
-    sed -n "s/^$1=//p" "$OS_RELEASE" | head -n 1 | sed "s/^\"//; s/\"$//; s/^'//; s/'$//"
-}
-
-OS_ID=$(os_value ID); OS_LIKE=$(os_value ID_LIKE); OS_NAME=$(os_value PRETTY_NAME)
-OS_ID=${OS_ID:-unknown}; OS_LIKE=${OS_LIKE:-}; OS_NAME=${OS_NAME:-Linux}
-
-like() {
-    case " $OS_ID $OS_LIKE " in *" $1 "*) return 0 ;; esac
-    return 1
-}
-
-detect_family() {
-    case "$OS_ID" in
-        arch|manjaro|endeavouros|garuda|artix|arcolinux|cachyos) echo arch; return ;;
-        debian|ubuntu|linuxmint|pop|elementary|kali|raspbian|devuan|mx|zorin|neon) echo debian; return ;;
-        fedora|rhel|centos|rocky|almalinux|ol|nobara) echo fedora; return ;;
-        opensuse*|sles|suse|sles_sap) echo suse; return ;;
-        alpine) echo alpine; return ;;
-        void) echo void; return ;;
-        gentoo|funtoo) echo gentoo; return ;;
-        solus) echo solus; return ;;
-        nixos) echo nix; return ;;
-    esac
-    if like arch; then echo arch; elif like debian; then echo debian
-    elif like fedora || like rhel; then echo fedora
-    elif like suse; then echo suse; elif like alpine; then echo alpine
-    elif like void; then echo void; elif like gentoo; then echo gentoo
-    else echo unknown; fi
-}
-
-FAMILY=$(detect_family)
 
 find_arch_pkg() {
     if [ -n "$PACKAGE" ]; then printf '%s\n' "$PACKAGE"; return 0; fi
     local dir f matches
-    for dir in "$ROOT/dist" "$ROOT/target/arch-pkg"; do
+    for dir in "${ROOT:-}/dist" "${ROOT:-}/target/arch-pkg"; do
         [ -d "$dir" ] || continue
-        matches=$(for f in "$dir"/foto-*.pkg.tar.zst; do [ -f "$f" ] && printf '%s\n' "$f"; done | sort -V)
+        matches=$(for f in "$dir"/foto-*.pkg.tar.zst; do
+            [ -f "$f" ] || continue
+            case "$f" in *-"$MACHINE".pkg.tar.zst) printf '%s\n' "$f" ;; esac
+        done | sort -V)
         if [ -n "$matches" ]; then printf '%s\n' "$matches" | tail -n 1; return 0; fi
     done
 }
@@ -250,9 +472,7 @@ rust_ready() {
 }
 
 ensure_rust() {
-    if rust_ready; then
-        return 0
-    fi
+    if rust_ready; then return 0; fi
     if command -v cargo >/dev/null 2>&1 && command -v rustc >/dev/null 2>&1; then
         say "Rust $(rustc --version 2>/dev/null | awk '{print $2}') is older than required $MIN_RUST; installing stable via rustup"
     else
@@ -298,7 +518,7 @@ deps_missing() {
             pkg-config --exists dav1d 2>/dev/null || missing=1
         fi
     fi
-    # Shell convention: 0 means "yes, dependencies are missing".
+    # Shell convention: 0 means dependencies are missing.
     return $((1 - missing))
 }
 
@@ -360,23 +580,40 @@ install_system_deps() {
 
 install_arch() {
     local pkg
+    resolve_source || return 1
     pkg=$(find_arch_pkg)
     if [ -z "$pkg" ] || [ ! -f "$pkg" ]; then
-        echo "ERROR: no Arch package found under dist/ or target/arch-pkg/; run scripts/package-arch.sh first" >&2
+        echo "ERROR: no local Arch package found under dist/ or target/arch-pkg/; use the prebuilt release (omit --no-release) or run scripts/package-arch.sh first" >&2
         return 1
     fi
     command -v pacman >/dev/null 2>&1 || { echo "ERROR: pacman not found" >&2; return 1; }
-    say "Installing Arch package $pkg"
+    say "Installing local Arch package $pkg"
     run_priv pacman -U --noconfirm "$pkg"
 }
 
 install_nix() {
-    command -v nix >/dev/null 2>&1 || { echo "ERROR: nix not found; use --method cargo" >&2; return 1; }
-    say "Installing foto through the Nix profile from $ROOT"
-    run_cmd nix profile install "path:$ROOT#foto"
+    command -v nix >/dev/null 2>&1 || { echo "ERROR: nix not found; use --method cargo or --user" >&2; return 1; }
+    local ref=""
+    if [ -n "${FOTO_SRC_DIR:-}" ] && [ -f "${FOTO_SRC_DIR:-}/Cargo.toml" ]; then
+        ref="path:$(cd "$FOTO_SRC_DIR" && pwd)"
+    elif [ -n "$ROOT" ] && [ -f "$ROOT/Cargo.toml" ]; then
+        ref="path:$ROOT"
+    else
+        local slug=""
+        slug=$(repo_slug "$REPO_URL" || true)
+        if [ -n "$slug" ]; then
+            ref="github:$slug"
+        else
+            resolve_source || return 1
+            ref="path:$ROOT"
+        fi
+    fi
+    say "Installing foto through the Nix profile from $ref"
+    run_cmd nix profile install "$ref#foto"
 }
 
 install_cargo() {
+    resolve_source || return 1
     if [ "$NO_DEPS" -eq 0 ]; then
         if deps_missing; then
             say "Installing system build dependencies for $OS_NAME ($FAMILY)"
@@ -422,41 +659,179 @@ install_cargo() {
     fi
 }
 
+# ---------------------------------------------------------------------------
+# Detection
+# ---------------------------------------------------------------------------
+
+os_value() {
+    [ -r "$OS_RELEASE" ] || return 0
+    sed -n "s/^$1=//p" "$OS_RELEASE" | head -n 1 | sed "s/^\"//; s/\"$//; s/^'//; s/'$//"
+}
+
+OS_ID=$(os_value ID); OS_LIKE=$(os_value ID_LIKE); OS_NAME=$(os_value PRETTY_NAME)
+OS_ID=${OS_ID:-unknown}; OS_LIKE=${OS_LIKE:-}; OS_NAME=${OS_NAME:-Linux}
+
+like() {
+    case " $OS_ID $OS_LIKE " in *" $1 "*) return 0 ;; esac
+    return 1
+}
+
+detect_family() {
+    case "$OS_ID" in
+        arch|manjaro|endeavouros|garuda|artix|arcolinux|cachyos) echo arch; return ;;
+        debian|ubuntu|linuxmint|pop|elementary|kali|raspbian|devuan|mx|zorin|neon) echo debian; return ;;
+        fedora|rhel|centos|rocky|almalinux|ol|nobara) echo fedora; return ;;
+        opensuse*|sles|suse|sles_sap) echo suse; return ;;
+        alpine) echo alpine; return ;;
+        void) echo void; return ;;
+        gentoo|funtoo) echo gentoo; return ;;
+        solus) echo solus; return ;;
+        nixos) echo nix; return ;;
+    esac
+    if like arch; then echo arch; elif like debian; then echo debian
+    elif like fedora || like rhel; then echo fedora
+    elif like suse; then echo suse; elif like alpine; then echo alpine
+    elif like void; then echo void; elif like gentoo; then echo gentoo
+    else echo unknown; fi
+}
+
+FAMILY=$(detect_family)
+
+is_musl() {
+    if command -v ldd >/dev/null 2>&1; then
+        ldd --version 2>&1 | grep -qi musl && return 0
+    fi
+    return 1
+}
+
+runtime_libs_ready() {
+    if command -v ldconfig >/dev/null 2>&1; then
+        local libs
+        libs=$(ldconfig -p 2>/dev/null || true)
+        case "$libs" in *"libxkbcommon.so.0"*) ;; *) return 1 ;; esac
+        case "$libs" in *"libdav1d.so.7"*) ;; *) return 1 ;; esac
+        return 0
+    fi
+    local dir
+    for dir in /usr/lib /usr/lib64 /usr/lib/x86_64-linux-gnu /lib /lib64 /lib/x86_64-linux-gnu; do
+        [ -e "$dir/libxkbcommon.so.0" ] || continue
+        if [ -e "$dir/libdav1d.so.7" ]; then return 0; fi
+    done
+    return 1
+}
+
 choose_method() {
     if [ "$METHOD" != auto ]; then
         printf '%s\n' "$METHOD"
         return 0
     fi
+    if [ "$FEATURES" != full ]; then
+        printf 'cargo\n'
+        return 0
+    fi
     if [ "$FAMILY" = nix ] && command -v nix >/dev/null 2>&1; then
         printf 'nix\n'
-    elif [ "$FAMILY" = arch ] && command -v pacman >/dev/null 2>&1 && [ -n "$(find_arch_pkg)" ]; then
+    elif [ "$PREFER_PORTABLE" -eq 1 ]; then
+        if [ "$MACHINE" = x86_64 ] && [ "$FAMILY" != alpine ] && ! is_musl; then
+            printf 'portable\n'
+        else
+            printf 'cargo\n'
+        fi
+    elif [ "$FAMILY" = arch ] && command -v pacman >/dev/null 2>&1; then
         printf 'arch\n'
+    elif [ "$FAMILY" = debian ] && { command -v apt-get >/dev/null 2>&1 || command -v dpkg >/dev/null 2>&1; }; then
+        printf 'deb\n'
+    elif [ "$FAMILY" = fedora ] && { command -v dnf >/dev/null 2>&1 || command -v rpm >/dev/null 2>&1; }; then
+        printf 'rpm\n'
+    elif [ "$MACHINE" = x86_64 ] && [ "$FAMILY" != alpine ] && ! is_musl && runtime_libs_ready; then
+        printf 'portable\n'
     else
         printf 'cargo\n'
     fi
 }
 
-resolve_source
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
 
+compute_release_base
 CHOSEN=$(choose_method)
 
-if [ "$DRY_RUN" -eq 0 ] && [ "$FAMILY" = nix ] && [ "$CHOSEN" != nix ]; then
-    warn "NixOS without a usable nix command; a Cargo install may need extra runtime libraries (nix-ld or a nix shell)."
+say "Detected: $OS_NAME (id=$OS_ID, like='$OS_LIKE', family=$FAMILY, arch=$MACHINE)"
+
+if can_use_release "$CHOSEN"; then
+    ASSET=$(release_asset_for "$CHOSEN")
+    if [ "$DRY_RUN" -eq 1 ]; then
+        say "Install method: $CHOSEN (prebuilt release v$VERSION, dry-run)"
+        release_plan "$CHOSEN" "$ASSET"
+        install_starter_config
+        exit 0
+    fi
+    say "Install method: $CHOSEN (prebuilt release v$VERSION)"
+    if install_release "$CHOSEN"; then
+        install_starter_config
+        say "Done. Run 'foto --version' to verify."
+        exit 0
+    fi
+    if [ "$METHOD" != auto ]; then
+        echo "ERROR: could not install the prebuilt $CHOSEN release. Try --from-source, --no-release, or download the assets from the GitHub Releases page." >&2
+        exit 1
+    fi
+    warn "Prebuilt release install failed; falling back to a source/local installation"
+    CHOSEN=cargo
 fi
 
-say "Detected: $OS_NAME (id=$OS_ID, like='$OS_LIKE', family=$FAMILY, arch=$(uname -m))"
+# Explicit non-source channels cannot proceed without a release.
+if [ "$METHOD" != auto ] && [ "$CHOSEN" != nix ] && [ "$CHOSEN" != arch ] && [ "$CHOSEN" != cargo ]; then
+    echo "ERROR: --method $CHOSEN requires a matching prebuilt release (x86_64, full features, and no --no-release); use --from-source, --user, or --no-release with a local package." >&2
+    exit 1
+fi
+
+# Without a release, auto mode only uses a local Arch package or builds from source.
+if [ "$METHOD" = auto ]; then
+    if [ "$CHOSEN" = arch ] && [ -z "$PACKAGE" ]; then
+        resolve_source || exit 1
+        if [ -z "$(find_arch_pkg)" ]; then
+            CHOSEN=cargo
+        fi
+    fi
+    case "$CHOSEN" in
+        arch|nix|cargo) ;;
+        *) CHOSEN=cargo ;;
+    esac
+fi
+
 if [ "$DRY_RUN" -eq 1 ]; then
     say "Install method: $CHOSEN (dry-run)"
 else
     say "Install method: $CHOSEN"
 fi
 
+if [ "$FAMILY" = nix ] && [ "$CHOSEN" != nix ] && [ "$DRY_RUN" -eq 0 ]; then
+    warn "NixOS without a usable nix command; a Cargo install may need extra runtime libraries (nix-ld or a nix shell)."
+fi
+
 case "$CHOSEN" in
-    arch) install_arch ;;
-    nix) install_nix ;;
-    cargo) install_cargo ;;
+    nix)
+        install_nix
+        ;;
+    arch)
+        install_arch
+        ;;
+    cargo)
+        if [ "$METHOD" = auto ] && [ "$PREFER_PORTABLE" -eq 0 ] && [ "$FEATURES" = full ] && [ "$FAMILY" = arch ] && command -v pacman >/dev/null 2>&1; then
+            resolve_source || exit 1
+            if [ -n "$(find_arch_pkg)" ]; then
+                say "Using local Arch package from the checkout"
+                install_arch
+                install_starter_config
+                say "Done. Run 'foto --version' to verify."
+                exit 0
+            fi
+        fi
+        install_cargo
+        ;;
 esac
 
 install_starter_config
-
 say "Done. Run 'foto --version' to verify."

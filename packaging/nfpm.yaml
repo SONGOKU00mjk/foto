@@ -1,0 +1,55 @@
+# nfpm configuration for .deb and .rpm release packages.
+# Build with scripts/package-release.sh (requires nfpm 2.x).
+name: foto
+arch: amd64
+platform: linux
+version: ${VERSION}
+release: "1"
+section: utils
+priority: optional
+vendor: foto contributors
+maintainer: SONGOKU00mjk <songokubesto@outlook.com>
+homepage: https://github.com/SONGOKU00mjk/foto
+license: GPL-3.0-or-later
+description: |
+  A fast, keyboard-driven Wayland launcher, dmenu replacement, and image/wallpaper browser.
+  Supports Rofi-style dmenu, Rofi .rasi themes, image grids and previews, file browsing,
+  window switching, SSH hosts, and a range of wallpaper backends including wally, swaybg and hyprpaper.
+contents:
+  - src: target/release/foto
+    dst: /usr/bin/foto
+    file_info:
+      mode: 0755
+  - src: README.md
+    dst: /usr/share/doc/foto/README.md
+  - src: LICENSE
+    dst: /usr/share/licenses/foto/LICENSE
+  - src: assets/fonts/JetBrainsMonoNerdFont-OFL.txt
+    dst: /usr/share/licenses/foto/JetBrainsMonoNerdFont-OFL.txt
+  - src: config.example.toml
+    dst: /usr/share/doc/foto/config.example.toml
+  - src: config.example.kdl
+    dst: /usr/share/doc/foto/config.example.kdl
+  - src: docs
+    dst: /usr/share/doc/foto/docs
+    type: tree
+  - src: examples/rofi
+    dst: /usr/share/doc/foto/examples/rofi
+    type: tree
+  - src: scripts/modi-demo.sh
+    dst: /usr/share/doc/foto/examples/modi-demo.sh
+    file_info:
+      mode: 0755
+  - src: scripts/install.sh
+    dst: /usr/share/doc/foto/install.sh
+    file_info:
+      mode: 0755
+overrides:
+  deb:
+    depends:
+      - libxkbcommon0
+      - libdav1d7
+  rpm:
+    depends:
+      - libxkbcommon
+      - dav1d

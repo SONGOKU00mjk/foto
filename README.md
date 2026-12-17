@@ -51,40 +51,47 @@ It is designed around three ideas:
 
 ## Installation
 
+### Prebuilt releases
+
+Every release ships prebuilt **x86_64 Linux** packages on the [Releases page](https://github.com/SONGOKU00mjk/foto/releases/latest):
+
+| Asset | For | Install |
+| --- | --- | --- |
+| `foto-0.1.0-1-x86_64.pkg.tar.zst` | Arch Linux, EndeavourOS, Manjaro, ... | `sudo pacman -U ./foto-0.1.0-1-x86_64.pkg.tar.zst` |
+| `foto_0.1.0-1_amd64.deb` | Debian, Ubuntu (with `libdav1d7`) | `sudo apt install ./foto_0.1.0-1_amd64.deb` |
+| `foto-0.1.0-1.x86_64.rpm` | Fedora, RHEL, ... | `sudo dnf install ./foto-0.1.0-1.x86_64.rpm` |
+| `foto-0.1.0-x86_64-unknown-linux-gnu.tar.gz` | any glibc x86_64 system | extract and install `foto` into `~/.local/bin` or `/usr/local/bin` |
+| `SHA256SUMS` | all assets | `sha256sum -c SHA256SUMS --ignore-missing` |
+
+Prebuilt packages need no Rust toolchain or build step. Each asset is accompanied by `SHA256SUMS`, and the one-line installer verifies the checksum before installing.
+
 ### One-line installer
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/SONGOKU00mjk/foto/main/scripts/install.sh | bash
 ```
 
-The installer detects your distribution and chooses a channel:
+The installer detects your distribution and arch, downloads the matching prebuilt asset from GitHub Releases, verifies its SHA-256 checksum, installs it, and removes the temporary download. It does not clone the repository or compile anything unless it has to fall back to source.
 
-| Distribution | Method |
+| Detected system | Install channel |
 | --- | --- |
-| Arch Linux, EndeavourOS, Manjaro, ... | prebuilt package from `dist/` with `pacman -U` |
-| NixOS | `nix profile install` |
-| Debian, Ubuntu, Fedora, openSUSE, Alpine, Void, Gentoo, Solus, ... | installs build dependencies and builds from source with Cargo |
+| Arch Linux, EndeavourOS, Manjaro, ... | release Arch package → `pacman -U` |
+| Debian, Ubuntu, Mint, Pop!_OS, ... | release `.deb` → `apt-get` / `dpkg` |
+| Fedora, RHEL, Rocky, Alma, ... | release `.rpm` → `dnf` / `rpm` |
+| other glibc x86_64 (openSUSE, Void, ...) | portable release → user-local `~/.local/bin/foto` |
+| NixOS | `nix profile install` from the flake |
+| no matching release, download failure, or `--from-source` | local package or Cargo source build (installs deps and rustup when needed) |
 
-It installs Rust via `rustup` when needed, falls back to a build without AVIF if `libdav1d` headers cannot be installed, and writes a starter config to `~/.config/foto/config.toml` if none exists. Use `--dry-run` to preview:
+The source fallback writes a starter config to `~/.config/foto/config.toml` when none exists; package installs reuse the example shipped in `/usr/share/doc/foto/`. Use `--dry-run` to see exactly which asset and command would be used:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/SONGOKU00mjk/foto/main/scripts/install.sh | bash -s -- --dry-run
+curl -fsSL https://raw.githubusercontent.com/SONGOKU00mjk/foto/main/scripts/install.sh | bash -s -- --user
 ```
 
-Useful installer options: `--method`, `--prefix`, `--core`, `--no-deps`, `--no-config`, `--repo`. Run `scripts/install.sh --help` for the full list.
+`--user` installs the portable release into `~/.local` without root. Other options: `--method auto|arch|deb|rpm|portable|nix|cargo`, `--prefix DIR`, `--release-version VERSION`, `--core`, `--no-release`, `--from-source`, `--no-deps`, `--no-config`, `--repo URL`, `--package PATH`, `--yes`. Run `scripts/install.sh --help` for details.
 
-### Arch Linux
-
-The repository ships an installable package with the full feature set:
-
-```sh
-git clone https://github.com/SONGOKU00mjk/foto.git
-cd foto
-(cd dist && sha256sum -c SHA256SUMS)
-sudo pacman -U dist/foto-0.1.0-1-x86_64.pkg.tar.zst
-```
-
-Rebuild it from source with `./scripts/package-arch.sh`. Runtime dependencies are `libxkbcommon` and `dav1d`; wallpaper backends and `xdg-utils` are optional.
+For manual installs, download an asset and its `SHA256SUMS` from the latest release, verify the checksum, then run the matching command above. The repository also keeps the current Arch package in [`dist/`](dist/) as a fallback for local builds. Runtime dependencies are `libxkbcommon` and `dav1d`; wallpaper backends and `xdg-utils` are optional.
 
 ### Cargo
 
