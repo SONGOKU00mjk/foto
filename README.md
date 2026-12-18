@@ -1,4 +1,6 @@
-<h1 align="center">foto</h1>
+<p align="center">
+  <img src="assets/logo/foto-lockup-dark.png" alt="foto — keyboard-driven Wayland launcher and image browser" width="700">
+</p>
 
 <p align="center">A fast, keyboard-driven Wayland launcher, <code>dmenu</code> replacement, and image / wallpaper browser written in Rust.</p>
 
@@ -315,10 +317,21 @@ CI runs on Ubuntu with `rustfmt`, `clippy`, tests for both feature sets, and a h
 ## Documentation
 
 - [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md) — Rofi/Fuzzel flags, modes, `.rasi` mapping, script protocol and wallpapers.
+- [docs/BRAND.md](docs/BRAND.md) — logo files, icon sizes, palette and usage guidelines.
 - [docs/PACKAGING.md](docs/PACKAGING.md) — installation channels, build features, distribution packaging and compositor integration.
 - [config.example.toml](config.example.toml) and [config.example.kdl](config.example.kdl) — annotated configuration reference.
 - [examples/rofi/](examples/rofi/) — a sample `config.rasi` with `@theme "nord"` and a matching theme.
 - [docs/screenshots/](docs/screenshots/) — screenshots used in this README.
+
+## Brand
+
+The foto mark is a camera aperture with an amber cursor on a Nordic palette. Asset files, sizes and usage notes live in [docs/BRAND.md](docs/BRAND.md) and [assets/logo/](assets/logo/).
+
+<p align="center">
+  <img src="assets/logo/foto-icon-dark.png" alt="foto icon on dark background" width="88">
+  &nbsp;&nbsp;
+  <img src="assets/logo/foto-icon-light.png" alt="foto icon on light background" width="88">
+</p>
 
 ## License
 

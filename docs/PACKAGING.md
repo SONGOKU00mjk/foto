@@ -226,6 +226,7 @@ The CI workflow runs on Ubuntu and installs `pkg-config`, `libxkbcommon-dev`, `l
 | `docs/` | Compatibility and packaging documentation, screenshots |
 | `config.example.toml`, `config.example.kdl` | Annotated configuration reference |
 | `assets/fonts/` | Embedded JetBrainsMono Nerd Font subset and OFL license |
+| `assets/logo/` | Logo lockup, icon sizes, favicon and original source artwork; see `docs/BRAND.md` |
 | `tests/fixtures/` | Tiny PNG/AVIF/JXL fixtures for codec tests |
 
 ## License and third-party notices
