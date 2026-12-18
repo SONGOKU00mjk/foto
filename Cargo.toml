@@ -1,6 +1,6 @@
 [package]
 name = "foto"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Keyboard-driven Wayland launcher, dmenu replacement, and image/wallpaper browser"
 license = "GPL-3.0-or-later"

@@ -18,10 +18,10 @@
 #   --prefix DIR                   Install root for portable/Cargo (default: ~/.local)
 #   --core                         Build core features from source (release assets are full)
 #   --no-release                   Skip GitHub Releases; use local packages or source
-#   --release-version VERSION      Release version to download (default: 0.1.0)
+#   --release-version VERSION      Release version to download (default: 0.1.1)
 #   --package PATH                 Install this local Arch package (no download)
 #   --repo URL                     Source repository and GitHub release slug
-#   --no-deps                      Do not install system build dependencies
+#   --no-deps                      Do not install runtime or build system dependencies
 #   --yes, -y                      Non-interactive package manager invocations
 #   --no-config                    Do not create a starter ~/.config/foto/config.toml
 #   --from-source                  Alias for --method cargo
@@ -33,7 +33,7 @@
 # FOTO_NO_RELEASE=1.
 set -euo pipefail
 
-DEFAULT_VERSION=0.1.0
+DEFAULT_VERSION=0.1.1
 VERSION=${FOTO_VERSION:-$DEFAULT_VERSION}
 REPO_URL=${FOTO_REPO_URL:-https://github.com/SONGOKU00mjk/foto.git}
 ROOT=""
@@ -75,10 +75,10 @@ Usage: scripts/install.sh [options]
   --prefix DIR                   Install root for portable/Cargo (default: ~/.local)
   --core                         Build core features from source (release assets are full)
   --no-release                   Skip GitHub Releases; use local packages or source
-  --release-version VERSION      Release version to download (default: 0.1.0)
+  --release-version VERSION      Release version to download (default: 0.1.1)
   --package PATH                 Install this local Arch package (no download)
   --repo URL                     Source repository and GitHub release slug
-  --no-deps                      Do not install system build dependencies
+  --no-deps                      Do not install runtime or build system dependencies
   --yes, -y                      Non-interactive package manager invocations
   --no-config                    Do not create a starter ~/.config/foto/config.toml
   --from-source                  Alias for --method cargo
@@ -216,6 +216,9 @@ can_use_release() {
     [ "$FEATURES" = full ] || return 1
     [ -z "$PACKAGE" ] || return 1
     [ "$MACHINE" = x86_64 ] || return 1
+    if [ "$method" = portable ] && { [ "$FAMILY" = alpine ] || [ "$FAMILY" = nix ] || is_musl; }; then
+        return 1
+    fi
     case "$method" in arch|deb|rpm|portable) return 0 ;; *) return 1 ;; esac
 }
 
@@ -362,6 +365,21 @@ install_release() {
             install_portable "$root" || return 1
             ;;
     esac
+    # Package installs normally pull runtime libraries themselves; verify the
+    # installed binary and repair missing libraries if needed.
+    if [ "$method" != portable ]; then
+        local bin=/usr/bin/foto
+        if [ -x "$bin" ]; then
+            if ! "$bin" --version >/dev/null 2>&1; then
+                warn "installed /usr/bin/foto failed to start; checking runtime dependencies"
+                install_runtime_deps || return 1
+                if ! "$bin" --version >/dev/null 2>&1; then
+                    warn "installed /usr/bin/foto still cannot start; install libxkbcommon and libdav1d manually"
+                    return 1
+                fi
+            fi
+        fi
+    fi
     return 0
 }
 
@@ -704,20 +722,114 @@ is_musl() {
     return 1
 }
 
-runtime_libs_ready() {
+lib_present() {
+    local soname="$1"
     if command -v ldconfig >/dev/null 2>&1; then
         local libs
         libs=$(ldconfig -p 2>/dev/null || true)
-        case "$libs" in *"libxkbcommon.so.0"*) ;; *) return 1 ;; esac
-        case "$libs" in *"libdav1d.so.7"*) ;; *) return 1 ;; esac
-        return 0
+        case "$libs" in *"$soname"*) return 0 ;; esac
+        return 1
     fi
     local dir
     for dir in /usr/lib /usr/lib64 /usr/lib/x86_64-linux-gnu /lib /lib64 /lib/x86_64-linux-gnu; do
-        [ -e "$dir/libxkbcommon.so.0" ] || continue
-        if [ -e "$dir/libdav1d.so.7" ]; then return 0; fi
+        [ -e "$dir/$soname" ] && return 0
     done
     return 1
+}
+
+runtime_deps_missing() {
+    lib_present libxkbcommon.so.0 || return 0
+    if [ "$FEATURES" = full ]; then
+        lib_present libdav1d.so.7 || return 0
+    fi
+    return 1
+}
+
+runtime_libs_ready() {
+    ! runtime_deps_missing
+}
+
+# Detect missing shared-library dependencies and install them with the
+# distribution's package manager. Called before every release install so
+# prebuilt packages and the portable tarball work on minimal systems.
+install_runtime_deps() {
+    local missing=() pkgs=() caps=() query=() c
+    runtime_deps_missing || { say "Runtime dependencies already present"; return 0; }
+    lib_present libxkbcommon.so.0 || missing+=(libxkbcommon)
+    if [ "$FEATURES" = full ] && ! lib_present libdav1d.so.7; then
+        missing+=(libdav1d)
+    fi
+    if [ "$NO_DEPS" -eq 1 ]; then
+        warn "Runtime dependencies are missing (${missing[*]}) and --no-deps was given; skipping installation"
+        [ "$DRY_RUN" -eq 1 ] && return 0
+        return 1
+    fi
+    say "Missing runtime dependencies: ${missing[*]}"
+    case "$FAMILY" in
+        arch)
+            pkgs=(libxkbcommon)
+            [ "$FEATURES" = full ] && pkgs+=(dav1d)
+            run_priv pacman -S --needed --noconfirm "${pkgs[@]}"
+            ;;
+        debian)
+            pkgs=(libxkbcommon0)
+            [ "$FEATURES" = full ] && pkgs+=(libdav1d7)
+            run_priv apt-get update
+            run_priv apt-get install -y "${pkgs[@]}"
+            ;;
+        fedora)
+            pkgs=(libxkbcommon)
+            [ "$FEATURES" = full ] && pkgs+=(dav1d)
+            run_priv dnf install -y "${pkgs[@]}"
+            ;;
+        suse)
+            caps=(libxkbcommon.so.0)
+            [ "$FEATURES" = full ] && caps+=(libdav1d.so.7)
+            for c in "${caps[@]}"; do query+=("${c}()(64bit)"); done
+            if ! run_priv zypper --non-interactive install "${query[@]}"; then
+                pkgs=(libxkbcommon1)
+                [ "$FEATURES" = full ] && pkgs+=(libdav1d7)
+                run_priv zypper --non-interactive install "${pkgs[@]}"
+            fi
+            ;;
+        void)
+            pkgs=(libxkbcommon)
+            [ "$FEATURES" = full ] && pkgs+=(dav1d)
+            run_priv xbps-install -Sy "${pkgs[@]}"
+            ;;
+        gentoo)
+            pkgs=(x11-libs/libxkbcommon)
+            [ "$FEATURES" = full ] && pkgs+=(media-libs/dav1d)
+            run_priv emerge --noreplace --ask=n "${pkgs[@]}"
+            ;;
+        solus)
+            pkgs=(libxkbcommon)
+            [ "$FEATURES" = full ] && pkgs+=(dav1d)
+            run_priv eopkg install -y "${pkgs[@]}"
+            ;;
+        alpine)
+            pkgs=(libxkbcommon)
+            [ "$FEATURES" = full ] && pkgs+=(dav1d)
+            run_priv apk add --no-cache "${pkgs[@]}"
+            ;;
+        nix)
+            warn "NixOS: provide libxkbcommon and dav1d through your Nix environment (for example: nix-shell -p libxkbcommon dav1d) or use the Nix flake."
+            [ "$DRY_RUN" -eq 1 ] && return 0
+            return 1
+            ;;
+        *)
+            warn "Unrecognized distribution '$OS_ID'; install libxkbcommon and libdav1d (for AVIF) manually, or use --from-source."
+            [ "$DRY_RUN" -eq 1 ] && return 0
+            return 1
+            ;;
+    esac
+    [ "$DRY_RUN" -eq 1 ] && return 0
+    if runtime_deps_missing; then
+        warn "runtime dependencies are still missing after installation; install libxkbcommon and libdav1d manually"
+        return 1
+    fi
+    say "Runtime dependencies installed"
+    return 0
 }
 
 choose_method() {
@@ -743,7 +855,7 @@ choose_method() {
         printf 'deb\n'
     elif [ "$FAMILY" = fedora ] && { command -v dnf >/dev/null 2>&1 || command -v rpm >/dev/null 2>&1; }; then
         printf 'rpm\n'
-    elif [ "$MACHINE" = x86_64 ] && [ "$FAMILY" != alpine ] && ! is_musl && runtime_libs_ready; then
+    elif [ "$MACHINE" = x86_64 ] && [ "$FAMILY" != alpine ] && [ "$FAMILY" != nix ] && ! is_musl; then
         printf 'portable\n'
     else
         printf 'cargo\n'
@@ -763,12 +875,13 @@ if can_use_release "$CHOSEN"; then
     ASSET=$(release_asset_for "$CHOSEN")
     if [ "$DRY_RUN" -eq 1 ]; then
         say "Install method: $CHOSEN (prebuilt release v$VERSION, dry-run)"
+        install_runtime_deps
         release_plan "$CHOSEN" "$ASSET"
         install_starter_config
         exit 0
     fi
     say "Install method: $CHOSEN (prebuilt release v$VERSION)"
-    if install_release "$CHOSEN"; then
+    if install_runtime_deps && install_release "$CHOSEN"; then
         install_starter_config
         say "Done. Run 'foto --version' to verify."
         exit 0

@@ -2,7 +2,7 @@
 # Build from a source tarball (use scripts/package-arch.sh to create it):
 #   scripts/package-arch.sh [--features full|core]
 pkgname=foto
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc="Keyboard-driven Wayland launcher, dmenu replacement, and image/wallpaper browser"
 arch=('x86_64' 'aarch64')

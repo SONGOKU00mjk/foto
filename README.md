@@ -57,10 +57,10 @@ Every release ships prebuilt **x86_64 Linux** packages on the [Releases page](ht
 
 | Asset | For | Install |
 | --- | --- | --- |
-| `foto-0.1.0-1-x86_64.pkg.tar.zst` | Arch Linux, EndeavourOS, Manjaro, ... | `sudo pacman -U ./foto-0.1.0-1-x86_64.pkg.tar.zst` |
-| `foto_0.1.0-1_amd64.deb` | Debian, Ubuntu (with `libdav1d7`) | `sudo apt install ./foto_0.1.0-1_amd64.deb` |
-| `foto-0.1.0-1.x86_64.rpm` | Fedora, RHEL, ... | `sudo dnf install ./foto-0.1.0-1.x86_64.rpm` |
-| `foto-0.1.0-x86_64-unknown-linux-gnu.tar.gz` | any glibc x86_64 system | extract and install `foto` into `~/.local/bin` or `/usr/local/bin` |
+| `foto-0.1.1-1-x86_64.pkg.tar.zst` | Arch Linux, EndeavourOS, Manjaro, ... | `sudo pacman -U ./foto-0.1.1-1-x86_64.pkg.tar.zst` |
+| `foto_0.1.1-1_amd64.deb` | Debian, Ubuntu (with `libdav1d7`) | `sudo apt install ./foto_0.1.1-1_amd64.deb` |
+| `foto-0.1.1-1.x86_64.rpm` | Fedora, RHEL, ... | `sudo dnf install ./foto-0.1.1-1.x86_64.rpm` |
+| `foto-0.1.1-x86_64-unknown-linux-gnu.tar.gz` | any glibc x86_64 system | extract and install `foto` into `~/.local/bin` or `/usr/local/bin` |
 | `SHA256SUMS` | all assets | `sha256sum -c SHA256SUMS --ignore-missing` |
 
 Prebuilt packages need no Rust toolchain or build step. Each asset is accompanied by `SHA256SUMS`, and the one-line installer verifies the checksum before installing.
@@ -71,7 +71,9 @@ Prebuilt packages need no Rust toolchain or build step. Each asset is accompanie
 curl -fsSL https://raw.githubusercontent.com/SONGOKU00mjk/foto/main/scripts/install.sh | bash
 ```
 
-The installer detects your distribution and arch, downloads the matching prebuilt asset from GitHub Releases, verifies its SHA-256 checksum, installs it, and removes the temporary download. It does not clone the repository or compile anything unless it has to fall back to source.
+The installer detects your distribution and arch, checks for the required runtime libraries, downloads the matching prebuilt asset from GitHub Releases, verifies its SHA-256 checksum, installs it, and removes the temporary download. It does not clone the repository or compile anything unless it has to fall back to source.
+
+If `libxkbcommon.so.0` or (for the full build) `libdav1d.so.7` is missing, the installer installs the distribution packages with the detected package manager before continuing (`pacman`, `apt-get`, `dnf`, `zypper`, `xbps-install`, `emerge`, `eopkg` or `apk`). This also applies to `--user`; pass `--no-deps` to skip dependency installation and manage the libraries yourself.
 
 | Detected system | Install channel |
 | --- | --- |
@@ -89,9 +91,9 @@ curl -fsSL https://raw.githubusercontent.com/SONGOKU00mjk/foto/main/scripts/inst
 curl -fsSL https://raw.githubusercontent.com/SONGOKU00mjk/foto/main/scripts/install.sh | bash -s -- --user
 ```
 
-`--user` installs the portable release into `~/.local` without root. Other options: `--method auto|arch|deb|rpm|portable|nix|cargo`, `--prefix DIR`, `--release-version VERSION`, `--core`, `--no-release`, `--from-source`, `--no-deps`, `--no-config`, `--repo URL`, `--package PATH`, `--yes`. Run `scripts/install.sh --help` for details.
+`--user` installs the portable release into `~/.local` without root; it may still ask for `sudo` if system runtime libraries are missing. Other options: `--method auto|arch|deb|rpm|portable|nix|cargo`, `--prefix DIR`, `--release-version VERSION`, `--core`, `--no-release`, `--from-source`, `--no-deps`, `--no-config`, `--repo URL`, `--package PATH`, `--yes`. Run `scripts/install.sh --help` for details.
 
-For manual installs, download an asset and its `SHA256SUMS` from the latest release, verify the checksum, then run the matching command above. The repository also keeps the current Arch package in [`dist/`](dist/) as a fallback for local builds. Runtime dependencies are `libxkbcommon` and `dav1d`; wallpaper backends and `xdg-utils` are optional.
+For manual installs, download an asset and its `SHA256SUMS` from the latest release, verify the checksum, then run the matching command above. The repository also keeps the current Arch package in [`dist/`](dist/) as a fallback for local builds. Runtime dependencies are `libxkbcommon.so.0` and `libdav1d.so.7` (for example `libxkbcommon` + `dav1d` on Arch/Fedora, `libxkbcommon0` + `libdav1d7` on Debian/Ubuntu); wallpaper backends and `xdg-utils` are optional.
 
 ### Cargo
 

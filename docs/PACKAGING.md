@@ -49,17 +49,17 @@ Install manually after verifying the checksum:
 
 ```sh
 # Arch
-sudo pacman -U foto-0.1.0-1-x86_64.pkg.tar.zst
+sudo pacman -U foto-0.1.1-1-x86_64.pkg.tar.zst
 
 # Debian / Ubuntu (needs libdav1d7, e.g. Ubuntu 24.04+ / Debian 13+)
-sudo apt install ./foto_0.1.0-1_amd64.deb
+sudo apt install ./foto_0.1.1-1_amd64.deb
 
 # Fedora / RHEL
-sudo dnf install ./foto-0.1.0-1.x86_64.rpm
+sudo dnf install ./foto-0.1.1-1.x86_64.rpm
 
 # Portable, no root
-tar -xzf foto-0.1.0-x86_64-unknown-linux-gnu.tar.gz
-install -Dm755 foto-0.1.0-x86_64-unknown-linux-gnu/foto ~/.local/bin/foto
+tar -xzf foto-0.1.1-x86_64-unknown-linux-gnu.tar.gz
+install -Dm755 foto-0.1.1-x86_64-unknown-linux-gnu/foto ~/.local/bin/foto
 ```
 
 ### Installer (`scripts/install.sh`)
@@ -68,7 +68,9 @@ install -Dm755 foto-0.1.0-x86_64-unknown-linux-gnu/foto ~/.local/bin/foto
 curl -fsSL https://raw.githubusercontent.com/SONGOKU00mjk/foto/main/scripts/install.sh | bash
 ```
 
-The installer detects the distribution from `/etc/os-release` and the CPU architecture, downloads the matching prebuilt asset from GitHub Releases into a temporary directory, verifies it against the release's `SHA256SUMS`, and installs it. It never clones the repository for a release install.
+The installer detects the distribution from `/etc/os-release` and the CPU architecture, checks for the required runtime libraries, downloads the matching prebuilt asset from GitHub Releases into a temporary directory, verifies it against the release's `SHA256SUMS`, and installs it. It never clones the repository for a release install.
+
+Before downloading, it checks for `libxkbcommon.so.0` and, for the full build, `libdav1d.so.7`. If either is missing it installs the runtime packages with the detected package manager: `pacman -S libxkbcommon dav1d`, `apt-get install libxkbcommon0 libdav1d7` (after `apt-get update`), `dnf install libxkbcommon dav1d`, `zypper` capabilities `libxkbcommon.so.0()(64bit)` / `libdav1d.so.7()(64bit)`, `xbps-install -Sy libxkbcommon dav1d`, `emerge x11-libs/libxkbcommon media-libs/dav1d`, `eopkg install libxkbcommon dav1d` or `apk add libxkbcommon dav1d`. Missing libraries are installed before the package or portable archive is installed; `--no-deps` skips this step. Package installs are also verified with `/usr/bin/foto --version` afterwards.
 
 | Distribution family | Release path |
 | --- | --- |
@@ -77,22 +79,22 @@ The installer detects the distribution from `/etc/os-release` and the CPU archit
 | Fedora/RHEL/Rocky/Alma, ... | `.rpm` with `dnf install ./...` (or `rpm -U`) |
 | other glibc x86_64 systems | portable tarball installed under `--prefix` (default `~/.local`) |
 | NixOS | `nix profile install` from the flake |
-| fallback (non-x86_64, `--core`, `--from-source`, `--no-release`, or failed download/install) | local Arch package or Cargo source build |
+| fallback (non-x86_64, `--core`, `--from-source`, `--no-release`, or failed dependency/download/install) | local Arch package or Cargo source build |
 
 Source builds install the needed build dependencies, ensure Rust via `rustup` when needed, fall back to `--features rasi,config-kdl,svg-text` when `libdav1d` headers are unavailable, and write a starter config to `~/.config/foto/config.toml` when none exists. Package installs copy the starter config from `/usr/share/doc/foto/config.example.toml`; portable installs use the example from the archive.
 
 Useful options:
 
-- `--user` — install the portable release under `~/.local` without root (falls back to a user-local source build if no release is available).
+- `--user` — install the portable release under `~/.local` without root (may still call `sudo` to install missing runtime libraries; falls back to a user-local source build if no release is available).
 - `--method auto|arch|deb|rpm|portable|nix|cargo` — force a channel.
 - `--prefix DIR` — install root for portable/Cargo installs (default `~/.local`).
 - `--release-version VERSION` or `FOTO_VERSION=VERSION` — download a specific release.
 - `--no-release` — skip Releases; use a local Arch package from `dist/` or build from source.
-- `--core`, `--no-deps`, `--no-config`, `--from-source`, `--package PATH`, `--repo URL`, `--yes`, `--dry-run`.
+- `--core`, `--no-deps` (skip runtime and build dependency installation), `--no-config`, `--from-source`, `--package PATH`, `--repo URL`, `--yes`, `--dry-run`.
 - `FOTO_RELEASE_BASE_URL` — override the release asset base URL (mirrors, local testing).
 - `FOTO_SRC_DIR=/path/to/checkout` — use an existing checkout for source/local builds.
 
-`--dry-run` prints the exact asset URL, checksum step, install command and fallback without downloading or cloning. Run `scripts/install.sh --help` for every option.
+`--dry-run` prints the runtime-dependency plan, exact asset URL, checksum step, install command and fallback without downloading or cloning. Run `scripts/install.sh --help` for every option.
 
 ### Building the Arch package locally
 
@@ -101,7 +103,7 @@ Useful options:
 ```sh
 ./scripts/package-arch.sh
 (cd dist && sha256sum -c SHA256SUMS)
-sudo pacman -U dist/foto-0.1.0-1-x86_64.pkg.tar.zst
+sudo pacman -U dist/foto-0.1.1-1-x86_64.pkg.tar.zst
 ```
 
 The package installs `/usr/bin/foto`, the license, configuration examples, documentation, Rofi examples and the sample modi script under `/usr/share/doc/foto/`. Dependencies: `libxkbcommon`, `dav1d`; optional: `xdg-utils`, `foot`, `awww`, `swaybg`, `wally`, `wbg`, `mpvpaper`.
@@ -193,9 +195,9 @@ The script reads the version from `Cargo.toml` and verifies that it matches `DEF
 ```sh
 ./scripts/package-release.sh
 # then publish the tag and assets
-git tag -a v0.1.0 -m "foto 0.1.0"
+git tag -a v0.1.1 -m "foto 0.1.1"
 git push origin main --tags
-gh release create v0.1.0 target/release-assets/* --title "foto 0.1.0" --generate-notes
+gh release create v0.1.1 target/release-assets/* --title "foto 0.1.1" --generate-notes
 ```
 
 Package metadata in `packaging/nfpm.yaml` declares `GPL-3.0-or-later` and the runtime dependencies: `libxkbcommon0` + `libdav1d7` for Debian packages and `libxkbcommon` + `dav1d` for RPM packages. Arch package metadata lives in `packaging/arch/PKGBUILD`.

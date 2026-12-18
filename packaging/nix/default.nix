@@ -9,7 +9,7 @@ let
 in
 rustPlatform.buildRustPackage {
   pname = "foto";
-  version = "0.1.0";
+  version = "0.1.1";
   src = lib.cleanSourceWith {
     src = root;
     filter = path: _type:
