@@ -1,0 +1,53 @@
+{
+    // ============================== LEFT ISLAND ==============================
+    "modules-left": [
+        "niri/workspaces",
+        "custom/layout",
+        "temperature#cpu",
+        "temperature#gpu"
+    ],
+
+    // --------------------------- Niri Workspaces ---------------------------
+    // Native Niri module: no polling, no helper scripts.
+    "niri/workspaces": {
+        "format": "{value}",
+        "display-condition": "only-populated",
+        "sort-by-id": true,
+        "enable-bar-scroll": true,
+        "disable-click": false
+    },
+
+    // --------------------------- Niri Layout ---------------------------
+    // Native Niri has no layout module; this tiny event-stream reader shows
+    // Scrolling / Floating / Overview with live classes (#custom-layout.*).
+    "custom/layout": {
+        "exec": "python3 \"$HOME/.config/waybar/scripts/niri-layout.py\"",
+        "return-type": "json",
+        "restart-interval": 5,
+        "tooltip": true
+    },
+
+    // --------------------------- CPU Temperature ---------------------------
+    "temperature#cpu": {
+        "hwmon-name": "k10temp",
+        "input-filename": "temp1_input",
+        "interval": 5,
+        "format": "{icon} {temperatureC}°",
+        "format-icons": ["", "", "", "", ""],
+        "warning-threshold": 70,
+        "critical-threshold": 85,
+        "tooltip": false
+    },
+
+    // --------------------------- GPU Temperature ---------------------------
+    "temperature#gpu": {
+        "hwmon-name": "amdgpu",
+        "input-filename": "temp1_input",
+        "interval": 5,
+        "format": "{icon} {temperatureC}°",
+        "format-icons": ["", "", "", "", ""],
+        "warning-threshold": 70,
+        "critical-threshold": 85,
+        "tooltip": false
+    }
+}

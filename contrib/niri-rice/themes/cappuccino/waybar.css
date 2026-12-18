@@ -1,0 +1,23 @@
+/* Cappuccino — warm cream, cinnamon & caramel latte */
+@define-color base #f0e4d3;
+@define-color mantle #e8dac7;
+@define-color crust #ddccb6;
+@define-color surface0 #d9c7b2;
+@define-color surface1 #c4ae96;
+@define-color surface2 #a68d75;
+@define-color text #3a2b24;
+@define-color subtext #7b6254;
+@define-color accent #b4582b;
+@define-color accent2 #d98e54;
+@define-color accent-fg #fff8f0;
+@define-color red #b34a45;
+@define-color green #5f865b;
+@define-color yellow #b07a2a;
+@define-color blue #497a9e;
+@define-color mauve #9b6a88;
+@define-color teal #4d8a80;
+@define-color peach #c87545;
+@define-color island-bg rgba(250, 243, 234, 0.88);
+@define-color island-border rgba(180, 88, 43, 0.30);
+@define-color island-glow rgba(180, 88, 43, 0.18);
+@define-color shadow rgba(74, 45, 25, 0.22);

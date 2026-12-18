@@ -1,0 +1,429 @@
+#!/usr/bin/env bash
+# rice — tiny Niri RICE switcher for themes, animations and wallpapers.
+# Backed by plain text files so it costs one shell process per switch.
+set -euo pipefail
+
+CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+RICE_DIR="$CONFIG_HOME/niri/rice"
+THEMES_DIR="$RICE_DIR/themes"
+ANIM_DIR="$RICE_DIR/animations"
+CURRENT_DIR="$RICE_DIR/current"
+STATE_DIR="$RICE_DIR/state"
+WALLPAPER_DIR="$HOME/Pictures/Wallpapers"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+FOTO_BIN="${FOTO_BIN:-$(command -v foto 2>/dev/null || true)}"
+
+die() { printf 'rice: %s\n' "$*" >&2; exit 1; }
+
+ensure_dirs() {
+    mkdir -p "$CURRENT_DIR" "$STATE_DIR" \
+        "$CONFIG_HOME/waybar/rice" "$CONFIG_HOME/mako/rice" \
+        "$CONFIG_HOME/foto/rice" "$CONFIG_HOME/alacritty/themes" \
+        "$CONFIG_HOME/foot"
+}
+
+put_file() {
+    local src="$1" dst="$2" tmp
+    tmp="$(dirname "$dst")/.$(basename "$dst").tmp.$$"
+    cp -f "$src" "$tmp"
+    mv -f "$tmp" "$dst"
+}
+
+state_read() {
+    local f="$STATE_DIR/$1"
+    if [[ -s "$f" ]]; then head -n 1 "$f"; fi
+}
+
+state_write() {
+    local f="$STATE_DIR/$1" tmp
+    tmp="$STATE_DIR/.$1.tmp.$$"
+    printf '%s\n' "$2" > "$tmp"
+    mv -f "$tmp" "$f"
+}
+
+meta_get() {
+    local dir="$1" key="$2"
+    sed -n "s/^${key}=//p" "$dir/meta" | head -n 1
+}
+
+resolve_wallpaper() {
+    local wp="${1:-}"
+    case "$wp" in
+        "") ;;
+        "~/"*) wp="$HOME/${wp#\~/}" ;;
+        /*) ;;
+        *) wp="$WALLPAPER_DIR/$wp" ;;
+    esac
+    printf '%s\n' "$wp"
+}
+
+reload_niri() {
+    [[ -f "$CURRENT_DIR/theme.kdl" && -f "$CURRENT_DIR/animation.kdl" ]] || return 0
+    if command -v niri >/dev/null 2>&1 && niri msg version >/dev/null 2>&1; then
+        niri msg action load-config-file >/dev/null 2>&1 || true
+    fi
+}
+
+reload_waybar() {
+    if pgrep -x waybar >/dev/null 2>&1; then
+        pkill -SIGUSR2 -x waybar >/dev/null 2>&1 || true
+    fi
+}
+
+reload_mako() {
+    if pgrep -x mako >/dev/null 2>&1; then
+        makoctl reload >/dev/null 2>&1 || true
+    fi
+}
+
+apply_gtk() {
+    local gtk="$1" scheme="$2" dark="$3" icons="${4:-}" f base theme_dir src dst item
+    if command -v gsettings >/dev/null 2>&1; then
+        gsettings set org.gnome.desktop.interface gtk-theme "$gtk" >/dev/null 2>&1 || true
+        gsettings set org.gnome.desktop.interface color-scheme "$scheme" >/dev/null 2>&1 || true
+        if [[ -n "$icons" ]]; then
+            gsettings set org.gnome.desktop.interface icon-theme "$icons" >/dev/null 2>&1 || true
+        fi
+    fi
+    for f in "$CONFIG_HOME/gtk-3.0/settings.ini" "$CONFIG_HOME/gtk-4.0/settings.ini"; do
+        [[ -f "$f" ]] || continue
+        sed -i -E \
+            -e "s|^gtk-theme-name=.*|gtk-theme-name=$gtk|" \
+            -e "s|^gtk-application-prefer-dark-theme=.*|gtk-application-prefer-dark-theme=$dark|" \
+            "$f" 2>/dev/null || true
+        if [[ -n "$icons" ]]; then
+            sed -i -E "s|^gtk-icon-theme-name=.*|gtk-icon-theme-name=$icons|" "$f" 2>/dev/null || true
+        fi
+    done
+
+    # GTK4 reads ~/.config/gtk-4.0/gtk.css (and assets) as an override layer.
+    # Repoint those links at the selected theme when it ships a gtk-4.0 dir.
+    theme_dir=""
+    for base in "$HOME/.themes" "$HOME/.local/share/themes" "/usr/share/themes"; do
+        if [[ -f "$base/$gtk/gtk-4.0/gtk.css" ]]; then
+            theme_dir="$base/$gtk/gtk-4.0"
+            break
+        fi
+    done
+    if [[ -n "$theme_dir" ]]; then
+        mkdir -p "$CONFIG_HOME/gtk-4.0"
+        for item in assets gtk.css gtk-dark.css; do
+            src="$theme_dir/$item"
+            dst="$CONFIG_HOME/gtk-4.0/$item"
+            [[ -e "$src" || -L "$src" ]] || continue
+            if [[ -e "$dst" && ! -L "$dst" ]]; then
+                cp -a "$dst" "$dst.bak-rice" 2>/dev/null || true
+            fi
+            ln -sfn "$src" "$dst"
+        done
+    fi
+}
+
+set_wallpaper_live() {
+    local wp="$1"
+    [[ -f "$wp" ]] || return 0
+    if wally query >/dev/null 2>&1; then
+        wally set -i "$wp" -m fill --transition fade --duration 350 >/dev/null 2>&1 || true
+    else
+        setsid wally --daemon --replace -m fill -i "$wp" >/dev/null 2>&1 < /dev/null &
+    fi
+}
+
+theme_current() {
+    local cur
+    cur="$(state_read theme)"
+    if [[ -z "$cur" ]]; then
+        cur="$(cut -f1 "$THEMES_DIR/index.tsv" 2>/dev/null | head -n 1)"
+    fi
+    printf '%s\n' "${cur:-mocha}"
+}
+
+theme_label() {
+    local id="$1" idx="$THEMES_DIR/index.tsv"
+    if [[ -f "$idx" ]]; then
+        awk -F '\t' -v id="$id" '$1 == id { print $2; exit }' "$idx"
+    fi
+}
+
+theme_list() {
+    local idx="$THEMES_DIR/index.tsv"
+    [[ -f "$idx" ]] || die "no themes installed in $THEMES_DIR"
+    cat "$idx"
+}
+
+theme_cycle() {
+    local dir="$1" cur idx id
+    cur="$(theme_current)"
+    idx="$THEMES_DIR/index.tsv"
+    [[ -f "$idx" ]] || die "no themes installed in $THEMES_DIR"
+    id="$(awk -F '\t' -v cur="$cur" -v dir="$dir" '
+        { ids[NR] = $1 }
+        $1 == cur { at = NR }
+        END {
+            n = NR
+            if (n == 0) exit
+            if (!at) at = 1
+            if (dir == "next") at = (at % n) + 1
+            else at = ((at - 2 + n) % n) + 1
+            print ids[at]
+        }
+    ' "$idx")"
+    theme_set "$id"
+}
+
+theme_set() {
+    local id="${1:-}" skip_wallpaper=0
+    shift || true
+    for arg in "$@"; do
+        case "$arg" in
+            --no-wallpaper) skip_wallpaper=1 ;;
+            *) die "unknown option for theme set: $arg" ;;
+        esac
+    done
+    [[ -n "$id" ]] || die "usage: rice theme set <id> [--no-wallpaper]"
+    local dir="$THEMES_DIR/$id"
+    [[ -f "$dir/meta" ]] || die "unknown theme: $id"
+    ensure_dirs
+
+    put_file "$dir/niri.kdl" "$CURRENT_DIR/theme.kdl"
+    # Write in place so Waybar's reload_style_on_change watcher keeps the
+    # file's inode and reloads only CSS (preserving tray/SNI registrations).
+    cat "$dir/waybar.css" > "$CONFIG_HOME/waybar/rice/colors.css"
+    put_file "$dir/mako.conf" "$CONFIG_HOME/mako/rice/theme.conf"
+    put_file "$dir/foto.rasi" "$CONFIG_HOME/foto/rice/current.rasi"
+    put_file "$dir/alacritty.toml" "$CONFIG_HOME/alacritty/themes/rice.toml"
+    put_file "$dir/foot.ini" "$CONFIG_HOME/foot/rice.ini"
+    state_write theme "$id"
+
+    local wp gtk scheme icons dark
+    wp="$(resolve_wallpaper "$(meta_get "$dir" wallpaper)")"
+    gtk="$(meta_get "$dir" gtk_theme)"
+    scheme="$(meta_get "$dir" color_scheme)"
+    icons="$(meta_get "$dir" icon_theme)"
+    dark=1
+    [[ "${scheme:-prefer-dark}" == prefer-light ]] && dark=0
+
+    if [[ -n "$wp" && "$skip_wallpaper" -eq 0 ]]; then
+        state_write wallpaper "$wp"
+        set_wallpaper_live "$wp"
+    fi
+    if [[ -n "$gtk" ]]; then
+        apply_gtk "$gtk" "${scheme:-prefer-dark}" "$dark" "$icons"
+    fi
+    reload_niri
+    reload_mako
+}
+
+animation_current() {
+    local cur
+    cur="$(state_read animation)"
+    printf '%s\n' "${cur:-default}"
+}
+
+animation_label() {
+    local id="$1" meta="$ANIM_DIR/meta.tsv"
+    if [[ -f "$meta" ]]; then
+        awk -F '\t' -v id="$id" '$1 == id { print $2; exit }' "$meta"
+    fi
+}
+
+animation_list() {
+    local meta="$ANIM_DIR/meta.tsv"
+    [[ -f "$meta" ]] || die "no animations installed in $ANIM_DIR"
+    cat "$meta"
+}
+
+animation_cycle() {
+    local dir="$1" cur meta id
+    cur="$(animation_current)"
+    meta="$ANIM_DIR/meta.tsv"
+    [[ -f "$meta" ]] || die "no animations installed in $ANIM_DIR"
+    id="$(awk -F '\t' -v cur="$cur" -v dir="$dir" '
+        { ids[NR] = $1 }
+        $1 == cur { at = NR }
+        END {
+            n = NR
+            if (n == 0) exit
+            if (!at) at = 1
+            if (dir == "next") at = (at % n) + 1
+            else at = ((at - 2 + n) % n) + 1
+            print ids[at]
+        }
+    ' "$meta")"
+    animation_set "$id"
+}
+
+animation_set() {
+    local id="${1:-}"
+    [[ -n "$id" ]] || die "usage: rice animation set <id>"
+    local src="$ANIM_DIR/$id.kdl"
+    [[ -f "$src" ]] || die "unknown animation: $id"
+    ensure_dirs
+    put_file "$src" "$CURRENT_DIR/animation.kdl"
+    state_write animation "$id"
+    reload_niri
+}
+
+wallpaper_apply() {
+    local wp="${1:-}"
+    [[ -n "$wp" ]] || die "usage: rice wallpaper apply <path>"
+    [[ -f "$wp" ]] || die "no such wallpaper: $wp"
+    ensure_dirs
+    state_write wallpaper "$wp"
+    set_wallpaper_live "$wp"
+}
+
+wallpaper_restore() {
+    local id wp
+    id="$(theme_current)"
+    wp="$(state_read wallpaper)"
+    if [[ -z "$wp" || ! -f "$wp" ]]; then
+        wp="$(resolve_wallpaper "$(meta_get "$THEMES_DIR/$id" wallpaper)")"
+    fi
+    if [[ -z "$wp" || ! -f "$wp" ]]; then
+        wp="$WALLPAPER_DIR/67.jpg"
+    fi
+    [[ -f "$wp" ]] || exit 0
+    if wally query >/dev/null 2>&1; then
+        wally set -i "$wp" -m fill --transition fade --duration 400 >/dev/null 2>&1 || true
+        exit 0
+    fi
+    exec wally --daemon --replace -m fill -i "$wp"
+}
+
+# Open Foto's script (modi) mode as a live-preview picker. Foto outputs the
+# selected row on Enter and nothing on Esc, so we can revert previews on Esc.
+menu() {
+    local kind="${1:-themes}" saved_id saved_wall="" out first name meta id
+    case "$kind" in
+        themes|theme) kind=themes ;;
+        animations|animation|anim) kind=animations ;;
+        *) die "usage: rice menu themes|animations" ;;
+    esac
+    if [[ -z "$FOTO_BIN" || ! -x "$FOTO_BIN" ]]; then
+        FOTO_BIN="$HOME/.local/bin/foto"
+    fi
+    [[ -x "$FOTO_BIN" ]] || die "foto binary not found"
+    ensure_dirs
+
+    if [[ "$kind" == themes ]]; then
+        saved_id="$(theme_current)"
+        saved_wall="$(state_read wallpaper)"
+        if [[ -z "$saved_wall" ]]; then
+            saved_wall="$(resolve_wallpaper "$(meta_get "$THEMES_DIR/$saved_id" wallpaper)")"
+        fi
+        meta="$THEMES_DIR/index.tsv"
+    else
+        saved_id="$(animation_current)"
+        meta="$ANIM_DIR/meta.tsv"
+    fi
+    [[ -f "$meta" ]] || die "missing metadata file: $meta"
+
+    local foto_args=(--show script)
+    # A compact picker for the four themes; the full 8-row list suits the 20
+    # animations (scroll for the rest).
+    if [[ "$kind" == themes ]]; then
+        foto_args+=(--lines 5)
+    fi
+    out="$(RICE_MENU="$kind" RICE_BIN="$SCRIPT_DIR/rice" "$FOTO_BIN" "${foto_args[@]}" 2>/dev/null)" || true
+
+    if [[ -z "$out" ]]; then
+        # Cancelled: roll back any live preview.
+        if [[ "$kind" == themes ]]; then
+            theme_set "$saved_id" --no-wallpaper
+            if [[ -n "$saved_wall" ]]; then
+                state_write wallpaper "$saved_wall"
+                if [[ -f "$saved_wall" ]]; then set_wallpaper_live "$saved_wall"; fi
+            fi
+        else
+            animation_set "$saved_id"
+        fi
+        return 0
+    fi
+
+    # Accepted: make sure the highlighted row is applied even if the final
+    # preview callback had not completed before Enter.
+    first="${out%%$'\n'*}"
+    name="${first%%  ·  *}"
+    name="${name#\* }"
+    id="$(awk -F '\t' -v name="$name" '$2 == name { print $1; exit }' "$meta")"
+    [[ -n "$id" ]] || return 0
+    if [[ "$kind" == themes ]]; then
+        if [[ "$id" != "$(theme_current)" ]]; then theme_set "$id"; fi
+    else
+        if [[ "$id" != "$(animation_current)" ]]; then animation_set "$id"; fi
+    fi
+}
+
+status() {
+    local t a w label alabel
+    t="$(theme_current)"
+    a="$(animation_current)"
+    w="$(state_read wallpaper)"
+    label="$(theme_label "$t")"
+    alabel="$(animation_label "$a")"
+    printf 'theme:     %s (%s)\n' "${label:-$t}" "$t"
+    printf 'animation: %s (%s)\n' "${alabel:-$a}" "$a"
+    printf 'wallpaper: %s\n' "${w:-theme default}"
+}
+
+usage() {
+    cat <<'EOF'
+Usage: rice <command>
+
+  status                     Show active theme, animation and wallpaper.
+  theme current              Print the active theme id.
+  theme list                 List installed themes (id<TAB>name<TAB>tagline).
+  theme set <id> [--no-wallpaper]
+                             Apply a theme live (Niri, Waybar, Mako, Foto,
+                             Foot, Alacritty, GTK, Wally).
+  theme next|prev            Cycle themes in order.
+  animation current          Print the active animation id.
+  animation list             List installed animations (id<TAB>name<TAB>tagline).
+  animation set <id>         Apply an animation and reload Niri live.
+  animation next|prev        Cycle animations in order.
+  menu [themes|animations]   Open Foto's script picker with live preview.
+  wallpaper apply <path>     Apply and remember a wallpaper via Wally.
+  wallpaper-restore          Start/reuse the Wally daemon with saved wallpaper.
+EOF
+}
+
+cmd="${1:-}"
+shift || true
+case "$cmd" in
+    status) status ;;
+    theme)
+        sub="${1:-}"; shift || true
+        case "$sub" in
+            current) theme_current ;;
+            list) theme_list ;;
+            set) theme_set "$@" ;;
+            next) theme_cycle next ;;
+            prev) theme_cycle prev ;;
+            *) usage; exit 2 ;;
+        esac
+        ;;
+    animation|anim)
+        sub="${1:-}"; shift || true
+        case "$sub" in
+            current) animation_current ;;
+            list) animation_list ;;
+            set) animation_set "$@" ;;
+            next) animation_cycle next ;;
+            prev) animation_cycle prev ;;
+            *) usage; exit 2 ;;
+        esac
+        ;;
+    menu) menu "${1:-themes}" ;;
+    wallpaper)
+        sub="${1:-}"; shift || true
+        case "$sub" in
+            apply) wallpaper_apply "${1:-}" ;;
+            restore) wallpaper_restore ;;
+            *) usage; exit 2 ;;
+        esac
+        ;;
+    wallpaper-restore) wallpaper_restore ;;
+    help|-h|--help|'') usage ;;
+    *) die "unknown command: $cmd (try: rice help)" ;;
+esac

@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# rice-menu — Foto script (modi) picker with live preview for Niri RICE themes
+# and animations. Set RICE_MENU=themes (default) or RICE_MENU=animations.
+#
+# Foto sorts script rows alphabetically when the query is empty, so the row
+# that was active when the picker opened is prefixed with "* " to bring it to
+# the top (and mark it). The anchor is kept in a small state file so previewing
+# another row never reshuffles the list under the cursor.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+RICE="${RICE_BIN:-$SCRIPT_DIR/rice}"
+CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+RICE_DIR="$CONFIG_HOME/niri/rice"
+STATE_DIR="$RICE_DIR/state"
+MENU="${RICE_MENU:-themes}"
+RETV="${ROFI_RETV:-${FOTO_RETV:-0}}"
+INFO="${ROFI_INFO:-${FOTO_INFO:-}}"
+
+case "$MENU" in
+    themes|theme)
+        MENU="themes"
+        UNIT="theme"
+        META="$RICE_DIR/themes/index.tsv"
+        PROMPT="Themes"
+        PREFIX="theme"
+        ;;
+    animations|animation|anim)
+        MENU="animations"
+        UNIT="animation"
+        META="$RICE_DIR/animations/meta.tsv"
+        PROMPT="Animations"
+        PREFIX="anim"
+        ;;
+    *)
+        printf 'rice-menu: unknown RICE_MENU=%s\n' "$MENU" >&2
+        exit 1
+        ;;
+esac
+
+[[ -f "$META" ]] || { printf 'rice-menu: missing %s\n' "$META" >&2; exit 1; }
+mkdir -p "$STATE_DIR"
+ANCHOR_FILE="$STATE_DIR/menu-$MENU.anchor"
+
+if [[ "$RETV" == "0" ]]; then
+    anchor="$("$RICE" "$UNIT" current 2>/dev/null || true)"
+    printf '%s\n' "$anchor" > "$ANCHOR_FILE"
+else
+    anchor="$(head -n 1 "$ANCHOR_FILE" 2>/dev/null || true)"
+fi
+[[ -n "$anchor" ]] || anchor="$("$RICE" "$UNIT" current 2>/dev/null || true)"
+
+# Live preview: moving the selection applies the highlighted theme/animation.
+# The initial callback selects the anchor row (already active), so it is a
+# no-op; only an actual move changes state.
+if [[ "$RETV" == "1" && -n "$INFO" ]]; then
+    case "$INFO" in
+        theme:*)
+            id="${INFO#theme:}"
+            if [[ "$id" != "$("$RICE" theme current 2>/dev/null || true)" ]]; then
+                "$RICE" theme set "$id" >/dev/null 2>&1 || true
+            fi
+            ;;
+        anim:*)
+            id="${INFO#anim:}"
+            if [[ "$id" != "$("$RICE" animation current 2>/dev/null || true)" ]]; then
+                "$RICE" animation set "$id" >/dev/null 2>&1 || true
+            fi
+            ;;
+    esac
+fi
+
+active="$("$RICE" "$UNIT" current 2>/dev/null || true)"
+active_label="$(awk -F '\t' -v id="$active" '$1 == id { print $2; exit }' "$META")"
+
+printf '\000prompt\037%s  ·  active: %s\n' "$PROMPT" "${active_label:-$active}"
+printf '\000no-custom\037true\n'
+if [[ "$RETV" != "0" ]]; then
+    printf '\000keep-selection\037true\n'
+fi
+
+while IFS=$'\t' read -r id name tagline; do
+    [[ -n "$id" ]] || continue
+    if [[ "$id" == "$anchor" ]]; then
+        printf '* %s  ·  %s\000info\037%s:%s\000meta\037%s %s\n' \
+            "$name" "$tagline" "$PREFIX" "$id" "$id" "$name"
+    else
+        printf '%s  ·  %s\000info\037%s:%s\000meta\037%s %s\n' \
+            "$name" "$tagline" "$PREFIX" "$id" "$id" "$name"
+    fi
+done < "$META"

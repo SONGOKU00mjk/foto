@@ -1,0 +1,23 @@
+/* Mauve — Frappe lavender, rose & mauve velvet */
+@define-color base #303446;
+@define-color mantle #292c3c;
+@define-color crust #232634;
+@define-color surface0 #414559;
+@define-color surface1 #51576d;
+@define-color surface2 #626880;
+@define-color text #c6d0f5;
+@define-color subtext #a5adce;
+@define-color accent #ca9ee6;
+@define-color accent2 #f4b8e4;
+@define-color accent-fg #232634;
+@define-color red #e78284;
+@define-color green #a6d189;
+@define-color yellow #e5c890;
+@define-color blue #8caaee;
+@define-color mauve #ca9ee6;
+@define-color teal #81c8be;
+@define-color peach #ef9f76;
+@define-color island-bg rgba(41, 44, 60, 0.88);
+@define-color island-border rgba(202, 158, 230, 0.34);
+@define-color island-glow rgba(202, 158, 230, 0.26);
+@define-color shadow rgba(12, 10, 24, 0.42);

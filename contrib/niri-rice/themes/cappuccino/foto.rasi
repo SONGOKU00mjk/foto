@@ -1,0 +1,46 @@
+/* Cappuccino — warm cream, cinnamon & caramel latte */
+@define-color bg #f0e4d3;
+@define-color fg #3a2b24;
+@define-color sel #b4582b;
+@define-color sel_fg #fff8f0;
+@define-color accent #d98e54;
+@define-color border #b4582b;
+
+* {
+    background-color: @bg;
+    text-color: @fg;
+}
+
+window {
+    background-color: @bg;
+    text-color: @fg;
+    border: 2px solid @border;
+    border-color: @border;
+    border-radius: 16px;
+    padding: 12px;
+}
+
+prompt {
+    text-color: @accent;
+}
+
+entry {
+    text-color: @fg;
+}
+
+element {
+    padding: 6px;
+}
+
+element selected {
+    background-color: @sel;
+    text-color: @sel_fg;
+}
+
+element-text {
+    text-color: @fg;
+}
+
+element-text selected {
+    text-color: @sel_fg;
+}

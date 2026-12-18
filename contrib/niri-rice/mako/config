@@ -1,0 +1,15 @@
+# Mako base config — palette/border colors are supplied by the active RICE
+# theme via ~/.config/mako/rice/theme.conf (rewritten by `rice theme set`).
+font=JetBrainsMono Nerd Font 12
+width=360
+height=160
+border-size=2
+border-radius=14
+default-timeout=5000
+icons=1
+layer=overlay
+anchor=top-right
+margin=56,14,12,14
+padding=12
+
+include=~/.config/mako/rice/theme.conf

@@ -1,0 +1,9 @@
+id=cappuccino
+name=Cappuccino
+tagline=warm cream, cinnamon & caramel latte
+wallpaper=67.jpg
+gtk_theme=adw-gtk3
+icon_theme=Catppuccin-SE
+color_scheme=prefer-light
+accent=#b4582b
+accent2=#d98e54

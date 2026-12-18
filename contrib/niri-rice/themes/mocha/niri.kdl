@@ -1,0 +1,14 @@
+// Mocha — orchestrated by Foto RICE
+// Included from ~/.config/niri/config.kdl via rice/current/theme.kdl.
+layout {
+    border {
+        width 2
+        active-gradient from="#cba6f7" to="#89b4fa" angle=90
+        inactive-color "#45475a"
+        urgent-color "#f38ba8"
+    }
+}
+
+overview {
+    backdrop-color "#1e1e2e"
+}

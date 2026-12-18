@@ -1,0 +1,176 @@
+# foto example configuration
+# Copy to $XDG_CONFIG_HOME/foto/config.toml (usually ~/.config/foto/config.toml).
+
+[general]
+# Modes usable as default: drun, dmenu, images, filebrowser, wallpaper,
+# run, window, ssh, combi, script.
+default_mode = "drun"
+# $TERMINAL is used when unset; fallback is "foot".
+terminal = "foot"
+# Modes available to Tab/Shift+Tab (default: drun, run, images, filebrowser,
+# window, ssh, combi; script is added automatically when configured).
+# Set to [] to disable mode switching.
+modes = ["drun","images","script"]
+# Draw the optional mode-switcher strip in the header.
+# mode_switcher = false
+# Rofi .rasi theme (also accepted via --theme / -theme; CLI wins).
+# Requires a build with --features rasi (or full).
+# An installed Rofi config works too; @theme "name" resolves from
+# ~/.config/rofi/themes, ~/.local/share/rofi/themes, /usr/share/rofi/themes.
+#theme_rasi = "~/.config/rofi/config.rasi"
+# RICE: rewritten by `rice theme set`; loaded on each Foto launch.
+theme_rasi = "~/.config/foto/rice/current.rasi"
+
+[layout]
+# width accepts pixels ("700", "700px") or a percentage of the focused output.
+width = "40%"
+# height is optional; when omitted it is derived from lines.
+#height = "25%"
+lines = 8
+anchor = "center"
+# Presets: list, grid, list-split, grid-split.
+preset = "grid-split"
+# Default font; falls back to generic monospace when not installed.
+font = "JetBrainsMono Nerd Font"
+font_size = 16.0
+padding = 12.0
+border_width = 1.0
+border_radius = 8.0
+background_opacity = 0.95
+# margins = { top = 0, right = 0, bottom = 0, left = 0 }
+# output = "DP-1"   # target a named output instead of the focused one
+
+[colors]
+background = "#1e1e2e"
+foreground = "#cdd6f4"
+selection_background = "#45475a"
+selection_foreground = "#cdd6f4"
+border = "#45475a"
+highlight = "#f9e2af"
+
+[matching]
+# fuzzy | prefix | exact | regex
+mode = "fuzzy"
+# smart (smart-case) | insensitive | sensitive
+case = "smart"
+
+[modes.drun]
+prompt = "Applications"
+
+[modes.dmenu]
+prompt = ""
+
+# Example per-mode layout for the image browser (completed in M2):
+# [modes.images]
+# preset = "grid-split"
+# width = "80%"
+# lines = 4
+
+[images]
+# Directories opened by `foto images` / `foto wallpaper` when no PATH arguments
+# are given. `~` is expanded. When empty, the configured root or the current
+# working directory is used.
+favorites = []
+ root = "~/Pictures/Wallpapers"
+# Recursively scan directories (max_depth limits how deep).
+recursive = true
+max_depth = 8
+# Grid layout: number of columns and cell aspect ratio ("16:9", "4:3", "1:1").
+columns = 4
+# cell_width = 180.0
+aspect = "1:1"
+show_captions = true
+# Sort order: name, name-desc, newest, oldest, largest, smallest, random.
+sort = "name"
+# Persistent thumbnail cache bounds.
+cache_size_mb = 512
+cache_ttl_days = 90
+# Thumbnail sizes (pixels, longest edge) for grid cells and split/inspect preview.
+# Larger buckets give crisper thumbnails/previews at the cost of cache/memory.
+bucket = 512
+preview_bucket = 2048
+
+[wallpaper]
+# Backend: auto, awww, swww, swaybg, hyprpaper, wbg, mpvpaper, or custom.
+# `auto` probes running daemons/processes in the PRD priority order:
+# awww/swww-daemon -> hyprpaper -> swaybg -> wbg -> mpvpaper.
+backend = "wally"
+# RICE: route wallpaper picks through `rice` so wally fades and the choice
+# survives the next theme switch / login (stored in niri/rice/state/wallpaper).
+command = "$HOME/.local/bin/rice wallpaper apply {path}"
+# Optional custom command template. When set, it overrides `backend`.
+# A string is run through `sh -c`; an array is executed as an argv list.
+# Placeholders: {path} (shell-escaped canonical path in shell templates),
+# {raw_path} (unquoted canonical path), {filename}, {dir}, {output} (focused
+# Wayland output name), {width}, {height} (natural image dimensions).
+# command = "awww img {path} --transition-type grow --transition-duration 0.5"
+# Target output override; when unset the currently focused output is used.
+# output = "DP-1"
+#
+# awww / swww options (aws: --transition-type, --transition-step,
+# --transition-fps, --transition-duration, --transition-bezier,
+# --resize-mode, --outputs).
+# transition_type = "grow"
+# transition_step = 90
+# transition_fps = 60
+# transition_duration = 0.5
+# transition_bezier = ".43,1.19,1,.4"
+# resize_mode = "crop"
+# outputs = ["DP-1"]
+#
+# swaybg options:
+# mode = "fill"              # fill, fit, stretch, center, tile
+# color = "000000"          # 6- or 8-digit hex, passed as -c
+# wait_ms = 120             # delay before terminating older swaybg instances
+#
+# hyprpaper mode: "reload" (modern `hyprctl hyprpaper reload ,<path>`)
+# or "compat" (preload / wallpaper / unload).
+# hyprpaper_mode = "reload"
+#
+# Extra argv options for wbg and mpvpaper, appended before the path.
+# wbg_args = []
+# mpvpaper_args = ["-o", "fps=30"]
+
+[combi]
+# Modes combined in the `combi` mode (drun, run, ssh, images, filebrowser).
+modes = ["drun", "run", "images"]
+# Prefix entries with their source mode badge.
+badges = true
+
+[script]
+# External Rofi-style script mode (`--show script`). A string runs through
+# `sh -c`; an array runs as argv. ROFI_RETV/FOTO_RETV (0 initial, 1 selection
+# change, 2 custom input) and ROFI_INFO/FOTO_INFO are exported, and stdout
+# supports \0prompt\x1f, \0data\x1f, \0no-custom\x1f, \0keep-selection\x1f and
+# row metadata (icon/info/meta/nonselectable).
+# RICE control center: live-preview theme/animation picker.
+# RICE_MENU=themes (default) or animations selects the list.
+command = "$HOME/.local/bin/rice-menu"
+prompt = "RICE"
+
+[custom]
+# Custom action slots (custom-1..custom-19) for images/filebrowser. Bind keys
+# under [keybindings]. Commands run detached with {path}, {raw_path},
+# {filename}, {dir}, {output}, {width}, {height} placeholders.
+# custom-1 = "wl-copy {path}"
+# custom-2 = ["foot", "-e", "imv", "{raw_path}"]
+
+[keybindings]
+# Values replace all default bindings for that action; an empty list unbinds it.
+up = ["Up", "ctrl+p", "ctrl+k"]
+down = ["Down", "ctrl+n", "ctrl+j"]
+page-up = ["PageUp"]
+page-down = ["PageDown"]
+home = ["Home"]
+end = ["End"]
+accept = ["Enter"]
+cancel = ["Escape"]
+mode-next = ["Tab", "ctrl+Tab"]
+mode-prev = ["shift+Tab", "ctrl+shift+Tab"]
+inspect = ["Space"]
+sort-next = ["ctrl+s"]
+toggle-hidden = ["ctrl+h"]
+# favorite-1..favorite-9 default to alt+1..alt+9 for quick jump to favorites.
+# Custom action slots: return exit codes 10..28 in dmenu mode; in images mode
+# run the matching [custom] command without closing the browser.
+# custom-1 = ["ctrl+o"]

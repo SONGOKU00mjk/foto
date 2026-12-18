@@ -1,0 +1,32 @@
+# Cappuccino — warm cream, cinnamon & caramel latte
+[colors.primary]
+background = "#f0e4d3"
+foreground = "#3a2b24"
+
+[colors.cursor]
+text = "#f0e4d3"
+cursor = "#b4582b"
+
+[colors.selection]
+text = "#fff8f0"
+background = "#b4582b"
+
+[colors.normal]
+black = "#6b5a50"
+red = "#b34a45"
+green = "#5f865b"
+yellow = "#b07a2a"
+blue = "#497a9e"
+magenta = "#9b6a88"
+cyan = "#4d8a80"
+white = "#d9c7b2"
+
+[colors.bright]
+black = "#a68d75"
+red = "#d05a52"
+green = "#6f9c6a"
+yellow = "#c9933b"
+blue = "#5b8db5"
+magenta = "#b07a9b"
+cyan = "#5b9c91"
+white = "#fff8f0"

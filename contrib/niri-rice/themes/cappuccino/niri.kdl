@@ -1,0 +1,14 @@
+// Cappuccino — orchestrated by Foto RICE
+// Included from ~/.config/niri/config.kdl via rice/current/theme.kdl.
+layout {
+    border {
+        width 2
+        active-gradient from="#b4582b" to="#d98e54" angle=90
+        inactive-color "#c4ae96"
+        urgent-color "#b34a45"
+    }
+}
+
+overview {
+    backdrop-color "#f0e4d3"
+}

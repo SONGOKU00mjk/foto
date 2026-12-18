@@ -1,0 +1,26 @@
+[general]
+import = [
+    "~/.config/alacritty/themes/rice.toml"
+]
+
+[font]
+size = 12.5
+
+[font.normal]
+family = "ComicShannsMono Nerd Font Mono"
+style = "Regular"
+
+[font.bold]
+family = "ComicShannsMono Nerd Font Mono"
+style = "Bold"
+
+[font.italic]
+family = "ComicShannsMono Nerd Font Mono"
+style = "Italic"
+
+[font.bold_italic]
+family = "ComicShannsMono Nerd Font Mono"
+style = "Bold Italic"
+
+[window]
+opacity = 0.9

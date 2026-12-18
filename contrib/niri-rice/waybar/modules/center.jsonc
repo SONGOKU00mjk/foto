@@ -1,0 +1,21 @@
+{
+    // ============================== CENTER ISLAND ==============================
+    "modules-center": [
+        "niri/window"
+    ],
+
+    // --------------------------- Niri Window ---------------------------
+    "niri/window": {
+        "format": "{title}",
+        "icon": true,
+        "icon-size": 15,
+        "separate-outputs": true,
+        "show-empty": false,
+        "rewrite": {
+            "(.*) - Mozilla Firefox": "󰈹 $1",
+            "(.*) — Mozilla Firefox": "󰈹 $1",
+            "(.*) - Irori": "󰀄 $1",
+            "(.*) - Visual Studio Code": "󰨞 $1"
+        }
+    }
+}

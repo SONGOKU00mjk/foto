@@ -1,0 +1,9 @@
+id=tokyo-night
+name=Tokyo Night
+tagline=neon midnight blue, cyan & violet
+wallpaper=13.png
+gtk_theme=Tokyonight-Dark
+icon_theme=Tokyonight-Dark
+color_scheme=prefer-dark
+accent=#7aa2f7
+accent2=#bb9af7

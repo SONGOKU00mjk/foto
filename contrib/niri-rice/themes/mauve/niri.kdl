@@ -1,0 +1,14 @@
+// Mauve — orchestrated by Foto RICE
+// Included from ~/.config/niri/config.kdl via rice/current/theme.kdl.
+layout {
+    border {
+        width 2
+        active-gradient from="#ca9ee6" to="#f4b8e4" angle=90
+        inactive-color "#51576d"
+        urgent-color "#e78284"
+    }
+}
+
+overview {
+    backdrop-color "#303446"
+}

@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Region screenshot with slurp + grim, saved to ~/Pictures/Screenshots and
+# copied to the clipboard. Bound to Mod+Shift+S in the Niri config.
+set -euo pipefail
+
+DIR="$HOME/Pictures/Screenshots"
+mkdir -p "$DIR"
+
+geom="$(slurp 2>/dev/null)" || exit 0
+file="$DIR/Screenshot from $(date +'%Y-%m-%d %H-%M-%S').png"
+grim -g "$geom" "$file"
+if command -v wl-copy >/dev/null 2>&1; then
+    wl-copy --type image/png < "$file" >/dev/null 2>&1 || true
+fi
+if command -v notify-send >/dev/null 2>&1; then
+    notify-send -i camera-photo "Screenshot copied" "$(basename "$file")" >/dev/null 2>&1 || true
+fi

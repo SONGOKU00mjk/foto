@@ -1,0 +1,9 @@
+id=mocha
+name=Mocha
+tagline=Catppuccin Mocha · mauve & sapphire dusk
+wallpaper=76.png
+gtk_theme=catppuccin-mocha-mauve-standard+default
+icon_theme=Catppuccin-SE
+color_scheme=prefer-dark
+accent=#cba6f7
+accent2=#89b4fa

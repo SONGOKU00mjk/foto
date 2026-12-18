@@ -1,0 +1,46 @@
+/* Mauve — Frappe lavender, rose & mauve velvet */
+@define-color bg #303446;
+@define-color fg #c6d0f5;
+@define-color sel #ca9ee6;
+@define-color sel_fg #232634;
+@define-color accent #f4b8e4;
+@define-color border #ca9ee6;
+
+* {
+    background-color: @bg;
+    text-color: @fg;
+}
+
+window {
+    background-color: @bg;
+    text-color: @fg;
+    border: 2px solid @border;
+    border-color: @border;
+    border-radius: 16px;
+    padding: 12px;
+}
+
+prompt {
+    text-color: @accent;
+}
+
+entry {
+    text-color: @fg;
+}
+
+element {
+    padding: 6px;
+}
+
+element selected {
+    background-color: @sel;
+    text-color: @sel_fg;
+}
+
+element-text {
+    text-color: @fg;
+}
+
+element-text selected {
+    text-color: @sel_fg;
+}

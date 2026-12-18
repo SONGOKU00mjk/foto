@@ -1,0 +1,46 @@
+/* Tokyo Night — neon midnight blue, cyan & violet */
+@define-color bg #1a1b26;
+@define-color fg #c0caf5;
+@define-color sel #7aa2f7;
+@define-color sel_fg #16161e;
+@define-color accent #bb9af7;
+@define-color border #7aa2f7;
+
+* {
+    background-color: @bg;
+    text-color: @fg;
+}
+
+window {
+    background-color: @bg;
+    text-color: @fg;
+    border: 2px solid @border;
+    border-color: @border;
+    border-radius: 16px;
+    padding: 12px;
+}
+
+prompt {
+    text-color: @accent;
+}
+
+entry {
+    text-color: @fg;
+}
+
+element {
+    padding: 6px;
+}
+
+element selected {
+    background-color: @sel;
+    text-color: @sel_fg;
+}
+
+element-text {
+    text-color: @fg;
+}
+
+element-text selected {
+    text-color: @sel_fg;
+}

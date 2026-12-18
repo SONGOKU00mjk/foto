@@ -1,0 +1,9 @@
+id=mauve
+name=Mauve
+tagline=Frappe lavender, rose & mauve velvet
+wallpaper=81.png
+gtk_theme=catppuccin-mocha-mauve-standard+default
+icon_theme=Catppuccin-SE
+color_scheme=prefer-dark
+accent=#ca9ee6
+accent2=#f4b8e4

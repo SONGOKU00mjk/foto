@@ -1,0 +1,46 @@
+/* Mocha — Catppuccin Mocha · mauve & sapphire dusk */
+@define-color bg #1e1e2e;
+@define-color fg #cdd6f4;
+@define-color sel #cba6f7;
+@define-color sel_fg #1e1e2e;
+@define-color accent #89b4fa;
+@define-color border #cba6f7;
+
+* {
+    background-color: @bg;
+    text-color: @fg;
+}
+
+window {
+    background-color: @bg;
+    text-color: @fg;
+    border: 2px solid @border;
+    border-color: @border;
+    border-radius: 16px;
+    padding: 12px;
+}
+
+prompt {
+    text-color: @accent;
+}
+
+entry {
+    text-color: @fg;
+}
+
+element {
+    padding: 6px;
+}
+
+element selected {
+    background-color: @sel;
+    text-color: @sel_fg;
+}
+
+element-text {
+    text-color: @fg;
+}
+
+element-text selected {
+    text-color: @sel_fg;
+}
