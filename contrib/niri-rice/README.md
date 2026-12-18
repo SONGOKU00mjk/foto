@@ -31,7 +31,7 @@ Wallpaper names in `themes/*/meta` are resolved against `~/Pictures/Wallpapers`;
 
 Each theme directory ships the same asset set, copied/wired by `rice theme set`:
 
-- `niri.kdl` — borders, focus ring, overview backdrop/tint, insert-hint decoration → `~/.config/niri/rice/current/theme.kdl` (included by the Niri config; reloaded live with `niri msg action load-config-file`)
+- `niri.kdl` — full layout block (gaps, column presets, shadow), focused-window accent-gradient border (3px, transparent on inactive windows), overview backdrop → `~/.config/niri/rice/current/theme.kdl` (included by the Niri config; reloaded live with `niri msg action load-config-file`)
 - `waybar.css` — palette (`@define-color`) → `~/.config/waybar/rice/colors.css` (rewritten in place so Waybar's `reload_style_on_change` reloads CSS without killing the bar or tray)
 - `mako.conf` — notification colors, border, radius, urgency accents → `~/.config/mako/rice/theme.conf` (`makoctl reload`)
 - `foto.rasi` — Foto launcher colors → `~/.config/foto/rice/current.rasi` (loaded on next Foto launch)
@@ -82,7 +82,7 @@ Three floating islands (left / center / right) keep every module from the origin
 
 The layout badge is a single small Python listener on `niri msg --json event-stream` (`waybar/scripts/niri-layout.py`); it only emits when layout-relevant state changes. No polling, no helper process per refresh.
 
-Styling lives in `waybar/style.css` (imports `rice/colors.css` + `rice/modules.css`). Island geometry, pill badges, hover states and the active-workspace accent all follow the active theme's CSS variables.
+Styling lives in `waybar/style.css` (imports `rice/colors.css` + `rice/modules.css`). Island geometry, circular workspace pills, hover states and the active-workspace accent all follow the active theme's CSS variables.
 
 ### Niri
 
@@ -92,6 +92,8 @@ Styling lives in `waybar/style.css` (imports `rice/colors.css` + `rice/modules.c
 include "rice/current/theme.kdl"
 include "rice/current/animation.kdl"
 ```
+
+`theme.kdl` owns the whole `layout` block because Niri replaces rather than merges duplicate `layout` blocks across includes; that guarantees the active window always gets its 3px accent-gradient border while inactive windows stay clean.
 
 New binds on top of the familiar Niri/HYDE set:
 

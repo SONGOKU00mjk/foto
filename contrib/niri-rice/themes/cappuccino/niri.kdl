@@ -1,11 +1,37 @@
 // Cappuccino — orchestrated by Foto RICE
 // Included from ~/.config/niri/config.kdl via rice/current/theme.kdl.
+// The full layout lives here so the themed border always applies (Niri does
+// not merge partial layout blocks across includes).
 layout {
+    background-color "transparent"
+    gaps 4
+    center-focused-column "never"
+
+    preset-column-widths {
+        proportion 0.33333
+        proportion 0.5
+        proportion 0.66667
+    }
+
+    default-column-width { proportion 0.5; }
+
+    focus-ring {
+        off
+    }
+
+    // Focused window ring: bright accent gradient, no border on inactive windows.
     border {
-        width 2
+        width 3
         active-gradient from="#b4582b" to="#d98e54" angle=90
-        inactive-color "#c4ae96"
+        inactive-color "#00000000"
         urgent-color "#b34a45"
+    }
+
+    shadow {
+        softness 30
+        spread 5
+        offset x=0 y=5
+        color "#0007"
     }
 }
 

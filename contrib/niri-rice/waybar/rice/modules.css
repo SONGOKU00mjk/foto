@@ -43,10 +43,10 @@ window#waybar {
     background: transparent;
     color: @surface2;
     border: none;
-    border-radius: 12px;
-    padding: 2px 9px;
+    border-radius: 999px;
+    padding: 0 11px;
     margin: 0 2px;
-    min-width: 22px;
+    min-width: 0;
     font-weight: 600;
     transition: color 0.15s ease, background 0.15s ease;
 }

@@ -1,11 +1,37 @@
 // Mauve — orchestrated by Foto RICE
 // Included from ~/.config/niri/config.kdl via rice/current/theme.kdl.
+// The full layout lives here so the themed border always applies (Niri does
+// not merge partial layout blocks across includes).
 layout {
+    background-color "transparent"
+    gaps 4
+    center-focused-column "never"
+
+    preset-column-widths {
+        proportion 0.33333
+        proportion 0.5
+        proportion 0.66667
+    }
+
+    default-column-width { proportion 0.5; }
+
+    focus-ring {
+        off
+    }
+
+    // Focused window ring: bright accent gradient, no border on inactive windows.
     border {
-        width 2
+        width 3
         active-gradient from="#ca9ee6" to="#f4b8e4" angle=90
-        inactive-color "#51576d"
+        inactive-color "#00000000"
         urgent-color "#e78284"
+    }
+
+    shadow {
+        softness 30
+        spread 5
+        offset x=0 y=5
+        color "#0007"
     }
 }
 
