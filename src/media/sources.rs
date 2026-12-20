@@ -45,9 +45,7 @@ pub fn media_info_for(path: &Path, is_dir: bool, seed: u64) -> Option<MediaInfo>
 }
 
 fn open_action(path: &Path) -> Action {
-    let mut tokens = vec!["xdg-open".to_string(), path.to_string_lossy().into_owned()];
-    tokens.push(String::new());
-    tokens.pop();
+    let tokens = vec!["xdg-open".to_string(), path.to_string_lossy().into_owned()];
     match CommandSpec::new(&tokens, None, false) {
         Some(spec) => Action::Launch(spec),
         None => Action::None,
@@ -123,7 +121,8 @@ fn walk_images(
     max_depth: usize,
     recursive: bool,
     out: &mut Vec<PathBuf>,
-    seen: &mut HashSet<PathBuf>,
+    seen_files: &mut HashSet<PathBuf>,
+    seen_dirs: &mut HashSet<PathBuf>,
 ) {
     let Ok(read) = fs::read_dir(dir) else {
         return;
@@ -138,12 +137,24 @@ fn walk_images(
             continue;
         };
         // Follow symlinks only when they resolve to a file/directory we can
-        // read; avoid symlink loops by limiting depth.
+        // read. Directories are deduplicated by canonical path so symlink
+        // loops and duplicate directory roots are skipped.
         let is_dir = file_type.is_dir() || (file_type.is_symlink() && path.is_dir());
         let is_file = file_type.is_file() || (file_type.is_symlink() && path.is_file());
         if is_dir {
             if recursive && depth < max_depth {
-                walk_images(&path, depth + 1, max_depth, recursive, out, seen);
+                let canonical = fs::canonicalize(&path).unwrap_or(path);
+                if seen_dirs.insert(canonical.clone()) {
+                    walk_images(
+                        &canonical,
+                        depth + 1,
+                        max_depth,
+                        recursive,
+                        out,
+                        seen_files,
+                        seen_dirs,
+                    );
+                }
             }
         } else if is_file && decode::is_supported_extension(&path) {
             // The walk starts from a canonical directory, so regular children
@@ -154,7 +165,7 @@ fn walk_images(
             } else {
                 path
             };
-            if seen.insert(resolved.clone()) {
+            if seen_files.insert(resolved.clone()) {
                 out.push(resolved);
             }
         }
@@ -171,6 +182,7 @@ pub fn load_images(paths: &[PathBuf], recursive: bool, max_depth: usize, seed: u
     let t0 = std::time::Instant::now();
     let mut files = Vec::new();
     let mut seen = HashSet::new();
+    let mut seen_dirs = HashSet::new();
     for path in paths {
         let Ok(meta) = fs::metadata(path) else {
             continue;
@@ -178,7 +190,17 @@ pub fn load_images(paths: &[PathBuf], recursive: bool, max_depth: usize, seed: u
         if meta.is_dir() {
             // Canonicalize the root once instead of every child.
             let root = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
-            walk_images(&root, 0, max_depth, recursive, &mut files, &mut seen);
+            if seen_dirs.insert(root.clone()) {
+                walk_images(
+                    &root,
+                    0,
+                    max_depth,
+                    recursive,
+                    &mut files,
+                    &mut seen,
+                    &mut seen_dirs,
+                );
+            }
         } else if meta.is_file() && decode::is_supported_extension(path) {
             let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
             if seen.insert(canonical.clone()) {
@@ -414,6 +436,28 @@ mod tests {
         assert!(all.iter().any(|e| e.text == ".hidden"));
         assert_eq!(all.len(), 5);
         assert!(list_directory(&dir.join("missing"), 3, false).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_directory_loops_are_skipped() {
+        let dir = temp_dir("symlink-loop");
+        touch(&dir.join("a.png"), b"x");
+        touch(&dir.join("sub/b.png"), b"x");
+        std::os::unix::fs::symlink(&dir, dir.join("sub/loop")).unwrap();
+        // The symlink points back at the root; canonical seen-directories must
+        // stop the recursion even though depth 16 allows more levels.
+        let entries = load_images(std::slice::from_ref(&dir), true, 16, 1);
+        let names: Vec<&str> = entries.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(names, vec!["a.png", "b.png"]);
+
+        // A symlinked root resolves to the same canonical directory as the
+        // real root and is walked only once.
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(dir.join("sub"), &link).unwrap();
+        let entries = load_images(&[dir.clone(), link], true, 16, 1);
+        assert_eq!(entries.len(), 2);
         let _ = fs::remove_dir_all(&dir);
     }
 

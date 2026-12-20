@@ -531,7 +531,7 @@ impl App {
 
     /// Whether this mode has an inspect view (images mode, added in M2).
     pub fn supports_inspect(&self) -> bool {
-        matches!(self.mode, ModeId::Images | ModeId::Filebrowser)
+        self.mode.is_browser()
     }
 
     /// Whether the selected entry is an inspectable image (not a directory).
@@ -652,7 +652,7 @@ impl App {
 
     /// Advance to the next sort mode (used by the sort-next keybinding).
     pub fn cycle_sort(&mut self) {
-        if self.sort.is_none() && !matches!(self.mode, ModeId::Images | ModeId::Filebrowser) {
+        if self.sort.is_none() && !self.mode.is_browser() {
             return;
         }
         let next = self.sort.unwrap_or(SortMode::Name).next();
@@ -848,50 +848,10 @@ impl App {
         Outcome::Continue
     }
 
-    pub fn handle_action(&mut self, action: KeyAction) -> Outcome {
-        if self.inspect {
-            match action {
-                KeyAction::Up => {
-                    self.move_up();
-                    return Outcome::Continue;
-                }
-                KeyAction::Down => {
-                    self.move_down();
-                    return Outcome::Continue;
-                }
-                KeyAction::Left => {
-                    self.move_left();
-                    return Outcome::Continue;
-                }
-                KeyAction::Right => {
-                    self.move_right();
-                    return Outcome::Continue;
-                }
-                KeyAction::PageUp => {
-                    self.page_up();
-                    return Outcome::Continue;
-                }
-                KeyAction::PageDown => {
-                    self.page_down();
-                    return Outcome::Continue;
-                }
-                KeyAction::Home => {
-                    self.select_first_row();
-                    return Outcome::Continue;
-                }
-                KeyAction::End => {
-                    self.select_last_row();
-                    return Outcome::Continue;
-                }
-                KeyAction::Accept => return self.accept_dmenu(),
-                KeyAction::Cancel | KeyAction::Inspect => {
-                    self.inspect = false;
-                    return Outcome::Continue;
-                }
-                _ => return Outcome::Continue,
-            }
-        }
-        match action {
+    /// Navigation actions shared by the inspect view and the regular list/grid
+    /// view. Returns `None` for actions that are not navigation.
+    fn navigation_action(&mut self, action: KeyAction) -> Option<Outcome> {
+        Some(match action {
             KeyAction::Up => {
                 self.move_up();
                 Outcome::Continue
@@ -925,6 +885,91 @@ impl App {
                 Outcome::Continue
             }
             KeyAction::Accept => self.accept_dmenu(),
+            _ => return None,
+        })
+    }
+
+    /// Accept the current entry in a terminal: toggles a mark in multi-select,
+    /// runs run/combi-run entries in a terminal, and otherwise acts like Accept.
+    fn accept_terminal_action(&mut self) -> Outcome {
+        if self.multi_select {
+            self.toggle_mark_current();
+            return Outcome::Continue;
+        }
+        let run_entry = self.mode == ModeId::Run
+            || (self.mode == ModeId::Combi
+                && self
+                    .selected_entry()
+                    .is_some_and(|entry| entry.origin == ModeId::Run));
+        if run_entry {
+            let outcome = self.accept_terminal();
+            if outcome != Outcome::Continue {
+                return outcome;
+            }
+        }
+        self.accept_dmenu()
+    }
+
+    /// Navigate to the configured favorite `n`. Only the media browsers have a
+    /// directory list; a non-directory favorite (file or missing path) in the
+    /// filebrowser resolves to its parent directory. Other modes ignore favorite
+    /// actions.
+    fn favorite_outcome(&self, n: u8) -> Outcome {
+        if !self.mode.is_browser() {
+            return Outcome::Continue;
+        }
+        let Some(path) = self.favorites.get(n.saturating_sub(1) as usize) else {
+            return Outcome::Continue;
+        };
+        if self.mode == ModeId::Filebrowser && !path.is_dir() {
+            if let Some(parent) = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+            {
+                return Outcome::Navigate(parent.to_path_buf());
+            }
+            return Outcome::Continue;
+        }
+        Outcome::Navigate(path.clone())
+    }
+
+    pub fn handle_action(&mut self, action: KeyAction) -> Outcome {
+        if self.inspect {
+            if let Some(outcome) = self.navigation_action(action) {
+                return outcome;
+            }
+            return match action {
+                KeyAction::InspectUp => {
+                    self.move_up();
+                    Outcome::Continue
+                }
+                KeyAction::InspectDown => {
+                    self.move_down();
+                    Outcome::Continue
+                }
+                KeyAction::InspectHud => {
+                    self.toggle_hud();
+                    Outcome::Continue
+                }
+                KeyAction::AcceptTerminal => self.accept_terminal_action(),
+                KeyAction::Cancel | KeyAction::Inspect => {
+                    self.inspect = false;
+                    Outcome::Continue
+                }
+                _ => Outcome::Continue,
+            };
+        }
+        // Filebrowser Left at an empty query walks up to the parent directory;
+        // handled here (not in wayland) so remapping Left keeps working.
+        if action == KeyAction::Left && self.mode == ModeId::Filebrowser && self.input.is_empty() {
+            if let Some(parent) = self.parent_directory() {
+                return Outcome::Navigate(parent);
+            }
+        }
+        if let Some(outcome) = self.navigation_action(action) {
+            return outcome;
+        }
+        match action {
             KeyAction::Cancel => Outcome::Cancel,
             KeyAction::Inspect => {
                 self.toggle_inspect();
@@ -938,11 +983,14 @@ impl App {
                 self.toggle_hidden();
                 Outcome::Continue
             }
-            KeyAction::Favorite(n) => match self.favorites.get(n.saturating_sub(1) as usize) {
-                Some(path) => Outcome::Navigate(path.clone()),
-                None => Outcome::Continue,
-            },
+            KeyAction::Favorite(n) => self.favorite_outcome(n),
+            KeyAction::AcceptTerminal => self.accept_terminal_action(),
+            KeyAction::InspectUp | KeyAction::InspectDown | KeyAction::InspectHud => {
+                Outcome::Continue
+            }
             KeyAction::ModeNext | KeyAction::ModePrev | KeyAction::Custom(_) => Outcome::Continue,
+            // Navigation actions were already handled by `navigation_action`.
+            _ => Outcome::Continue,
         }
     }
 }
@@ -1534,5 +1582,207 @@ mod tests {
         assert_eq!(list.selected, Some(1));
         list.handle_action(KeyAction::Left);
         assert_eq!(list.selected, Some(0));
+    }
+
+    #[test]
+    fn favorite_actions_are_ignored_outside_browser_modes() {
+        let mut drun = App::new(
+            ModeId::Drun,
+            vec![media_entry("app", 1, None, false)],
+            Settings::default(),
+        );
+        drun.set_favorites(vec![PathBuf::from("/tmp/fav")]);
+        assert_eq!(
+            drun.handle_action(KeyAction::Favorite(1)),
+            Outcome::Continue
+        );
+        let mut run = App::new(
+            ModeId::Run,
+            vec![media_entry("tool", 1, None, false)],
+            Settings::default(),
+        );
+        run.set_favorites(vec![PathBuf::from("/tmp/fav")]);
+        assert_eq!(run.handle_action(KeyAction::Favorite(1)), Outcome::Continue);
+    }
+
+    #[test]
+    fn filebrowser_file_favorite_navigates_to_its_parent_directory() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let file = root.join("Cargo.toml");
+        let mut app = App::new(
+            ModeId::Filebrowser,
+            vec![media_entry("x", 1, None, false)],
+            Settings::default(),
+        );
+        app.set_favorites(vec![file]);
+        assert_eq!(
+            app.handle_action(KeyAction::Favorite(1)),
+            Outcome::Navigate(root.clone())
+        );
+        // Directory favorites are used as-is.
+        app.set_favorites(vec![root.clone()]);
+        assert_eq!(
+            app.handle_action(KeyAction::Favorite(1)),
+            Outcome::Navigate(root)
+        );
+        // A missing favorite resolves to its parent instead of making the
+        // directory loader fail; a parentless relative path is ignored.
+        app.set_favorites(vec![PathBuf::from("/tmp/foto-missing-favorite-xyz")]);
+        assert_eq!(
+            app.handle_action(KeyAction::Favorite(1)),
+            Outcome::Navigate(PathBuf::from("/tmp"))
+        );
+        app.set_favorites(vec![PathBuf::from("parentless-favorite")]);
+        assert_eq!(app.handle_action(KeyAction::Favorite(1)), Outcome::Continue);
+    }
+
+    #[test]
+    fn inspect_only_actions_move_selection_and_toggle_hud() {
+        let entries: Vec<Entry> = (0..3)
+            .map(|i| media_entry(&format!("img{i}.png"), 1, None, false))
+            .collect();
+        let mut app = images_app(entries);
+        app.handle_action(KeyAction::Inspect);
+        assert!(app.inspect_active());
+        app.handle_action(KeyAction::InspectDown);
+        assert_eq!(app.selected, Some(1));
+        app.handle_action(KeyAction::InspectDown);
+        assert_eq!(app.selected, Some(2));
+        app.handle_action(KeyAction::InspectUp);
+        assert_eq!(app.selected, Some(1));
+        assert!(app.hud_visible);
+        app.handle_action(KeyAction::InspectHud);
+        assert!(!app.hud_visible);
+        // Outside inspect these actions do nothing.
+        let mut normal = images_app(vec![media_entry("only.png", 1, None, false)]);
+        assert_eq!(
+            normal.handle_action(KeyAction::InspectDown),
+            Outcome::Continue
+        );
+        assert_eq!(normal.selected, Some(0));
+        assert!(normal.hud_visible);
+    }
+
+    #[test]
+    fn accept_terminal_toggles_marks_in_multi_select() {
+        let mut app = dmenu_app(&["one", "two"]);
+        app.multi_select = true;
+        assert_eq!(
+            app.handle_action(KeyAction::AcceptTerminal),
+            Outcome::Continue
+        );
+        assert!(app.is_marked(0));
+        assert_eq!(app.selected, Some(1));
+        assert_eq!(
+            app.handle_action(KeyAction::AcceptTerminal),
+            Outcome::Continue
+        );
+        assert!(app.is_marked(1));
+        match app.handle_action(KeyAction::Accept) {
+            Outcome::Accept(Selection::Dmenu(items)) => {
+                assert_eq!(items.len(), 2);
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn accept_terminal_launches_run_and_combi_run_entries_in_terminal() {
+        let make = |text: &str, origin: ModeId| {
+            let mut entry = media_entry(text, 1, None, false);
+            entry.origin = origin;
+            entry.action = Action::Launch(
+                CommandSpec::new(&["/usr/bin/tool".to_string()], None, false).unwrap(),
+            );
+            entry
+        };
+        let mut run = App::new(
+            ModeId::Run,
+            vec![make("tool", ModeId::Run)],
+            Settings::default(),
+        );
+        match run.handle_action(KeyAction::AcceptTerminal) {
+            Outcome::Accept(Selection::Launch { spec, .. }) => {
+                assert_eq!(spec.program, "/usr/bin/tool");
+                assert!(spec.terminal);
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        let mut combi_run = App::new(
+            ModeId::Combi,
+            vec![make("tool", ModeId::Run)],
+            Settings::default(),
+        );
+        match combi_run.handle_action(KeyAction::AcceptTerminal) {
+            Outcome::Accept(Selection::Launch { spec, .. }) => assert!(spec.terminal),
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        // A non-run entry in combi falls back to a normal launch.
+        let mut combi_other = App::new(
+            ModeId::Combi,
+            vec![make("tool", ModeId::Images)],
+            Settings::default(),
+        );
+        match combi_other.handle_action(KeyAction::AcceptTerminal) {
+            Outcome::Accept(Selection::Launch { spec, .. }) => assert!(!spec.terminal),
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        // Outside run/combi-run, AcceptTerminal acts like Accept.
+        let mut images = images_app(vec![make("pic.png", ModeId::Images)]);
+        match images.handle_action(KeyAction::AcceptTerminal) {
+            Outcome::Accept(Selection::Launch { spec, .. }) => assert!(!spec.terminal),
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn filebrowser_left_with_empty_query_navigates_to_parent() {
+        let mut app = App::new(
+            ModeId::Filebrowser,
+            vec![
+                media_entry("a", 1, None, false),
+                media_entry("b", 1, None, false),
+            ],
+            Settings::default(),
+        );
+        app.set_sort(Some(SortMode::Name));
+        app.set_current_dir(Some(PathBuf::from("/tmp/gallery/sub")));
+        app.handle_action(KeyAction::Down);
+        assert_eq!(app.selected, Some(1));
+        assert_eq!(
+            app.handle_action(KeyAction::Left),
+            Outcome::Navigate(PathBuf::from("/tmp/gallery"))
+        );
+        // With a query, Left moves the selection instead of navigating.
+        app.insert_text("b");
+        app.set_current_dir(Some(PathBuf::from("/tmp/gallery/sub")));
+        assert_eq!(app.handle_action(KeyAction::Left), Outcome::Continue);
+        assert_eq!(app.selected, Some(0));
+        // In inspect, Left never navigates to the parent.
+        let mut inspect = App::new(
+            ModeId::Filebrowser,
+            vec![media_entry("img.png", 1, None, false)],
+            Settings::default(),
+        );
+        inspect.set_current_dir(Some(PathBuf::from("/tmp/gallery/sub")));
+        inspect.handle_action(KeyAction::Inspect);
+        assert!(inspect.inspect_active());
+        assert_eq!(inspect.handle_action(KeyAction::Left), Outcome::Continue);
+        assert!(inspect.inspect_active());
+    }
+
+    #[test]
+    fn replace_mode_keeps_filter_until_the_caller_clears_it() {
+        let mut app = images_app(vec![media_entry("a.png", 1, None, false)]);
+        app.insert_text("a");
+        app.replace_mode(
+            ModeId::Images,
+            vec![media_entry("b.png", 1, None, false)],
+            "Images".to_string(),
+        );
+        assert_eq!(app.input, "a");
+        assert!(app.rows.is_empty());
+        assert!(app.clear_input());
+        assert_eq!(row_texts(&app), vec!["b.png"]);
     }
 }

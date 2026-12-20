@@ -4,7 +4,7 @@
 use super::cache::{ThumbCache, ThumbKey};
 use super::decode::{self, DecodedImage};
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -77,9 +77,12 @@ struct Shared {
 
 struct QueueState {
     heap: BinaryHeap<Job>,
-    /// Jobs that are queued or currently being decoded. Prevents duplicate
-    /// decodes for the same thumbnail while one is already in flight.
-    active: HashSet<ThumbId>,
+    /// Current queued job per thumbnail. A newer request replaces the entry;
+    /// workers skip heap entries whose seq is no longer the current one.
+    queued: HashMap<ThumbId, Job>,
+    /// Jobs currently being decoded. Running jobs are never cancelled and
+    /// still deliver their result, so later requests are deduplicated.
+    running: HashSet<ThumbId>,
 }
 
 pub struct ThumbScheduler {
@@ -113,7 +116,8 @@ impl ThumbScheduler {
         let shared = Arc::new(Shared {
             queue: Mutex::new(QueueState {
                 heap: BinaryHeap::new(),
-                active: HashSet::new(),
+                queued: HashMap::new(),
+                running: HashSet::new(),
             }),
             available: Condvar::new(),
             min_generation: AtomicU64::new(0),
@@ -157,28 +161,29 @@ impl ThumbScheduler {
     /// Queue a thumbnail decode. Preview jobs are never dropped as stale.
     pub fn request(&self, id: ThumbId, generation: u64, priority: Priority) {
         let mut state = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-        if !state.active.insert(id.clone()) {
+        if state.running.contains(&id) {
             return;
         }
+        if let Some(existing) = state.queued.get(&id) {
+            // Preview work is never cancelled by viewport changes; do not let
+            // a visible/lookahead request downgrade it. Any other queued job
+            // is superseded by the newer request, whose seq makes the old heap
+            // entry stale.
+            if existing.priority == Priority::Preview as u8 && priority != Priority::Preview {
+                return;
+            }
+        }
         let seq = self.shared.seq.fetch_add(1, AtomicOrdering::Relaxed);
-        state.heap.push(Job {
+        let job = Job {
             priority: priority as u8,
             seq,
-            id,
+            id: id.clone(),
             generation,
-        });
+        };
+        state.queued.insert(id, job.clone());
+        state.heap.push(job);
         drop(state);
         self.shared.available.notify_one();
-    }
-
-    /// Number of queued jobs (for diagnostics/tests).
-    pub fn queued(&self) -> usize {
-        self.shared
-            .queue
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .heap
-            .len()
     }
 
     pub fn shutdown(mut self) {
@@ -211,11 +216,22 @@ fn worker_loop(shared: Arc<Shared>) {
                     return;
                 }
                 if let Some(job) = state.heap.pop() {
-                    let min_generation = shared.min_generation.load(AtomicOrdering::SeqCst);
-                    if job.priority != Priority::Preview as u8 && job.generation < min_generation {
-                        state.active.remove(&job.id);
+                    // Skip superseded entries; only the latest queued job for
+                    // an id may decode.
+                    if state
+                        .queued
+                        .get(&job.id)
+                        .is_none_or(|current| current.seq != job.seq)
+                    {
                         continue;
                     }
+                    let min_generation = shared.min_generation.load(AtomicOrdering::SeqCst);
+                    if job.priority != Priority::Preview as u8 && job.generation < min_generation {
+                        state.queued.remove(&job.id);
+                        continue;
+                    }
+                    state.queued.remove(&job.id);
+                    state.running.insert(job.id.clone());
                     break job;
                 }
                 state = shared
@@ -230,7 +246,7 @@ fn worker_loop(shared: Arc<Shared>) {
         let result = (shared.thumb)(&job.id);
         {
             let mut state = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-            state.active.remove(&job.id);
+            state.running.remove(&job.id);
         }
         (shared.emit)(ThumbResult {
             id: job.id,
@@ -246,11 +262,13 @@ mod tests {
     use super::*;
     use crate::media::decode::DecodedImage;
     use std::fs;
+    use std::path::Path;
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    type Gate = Arc<(Mutex<bool>, Condvar)>;
 
     fn temp_cache() -> Arc<ThumbCache> {
         let n = COUNTER.fetch_add(1, AtomicOrdering::SeqCst);
@@ -524,5 +542,147 @@ mod tests {
 
     fn schedule_hack_wait() {
         std::thread::sleep(Duration::from_millis(50));
+    }
+
+    /// Gate + recording thumb fn shared by the replacement tests below.
+    fn gated_thumb() -> (Gate, Arc<Mutex<Vec<PathBuf>>>, Arc<ThumbFn>) {
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let started: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+        let gate_for_thumb = gate.clone();
+        let started_for_thumb = started.clone();
+        let thumb: Arc<ThumbFn> = Arc::new(move |id| {
+            started_for_thumb.lock().unwrap().push(id.path.clone());
+            let (lock, cvar) = &*gate_for_thumb;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = cvar.wait(open).unwrap();
+            }
+            Ok(DecodedImage {
+                width: 1,
+                height: 1,
+                rgba: vec![0; 4],
+                source_width: 1,
+                source_height: 1,
+            })
+        });
+        (gate, started, thumb)
+    }
+
+    fn wait_for_started(started: &Arc<Mutex<Vec<PathBuf>>>, name: &str) {
+        let wait_until = Instant::now() + Duration::from_secs(2);
+        while !started
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|path| path == Path::new(name))
+            && Instant::now() < wait_until
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(started.lock().unwrap().iter().any(|path| path == name));
+    }
+
+    #[test]
+    fn newer_request_replaces_queued_stale_job_after_generation_bump() {
+        let cache = temp_cache();
+        let (gate, started, thumb) = gated_thumb();
+        let (tx, rx) = mpsc::channel();
+        let scheduler = ThumbScheduler::with_thumb_fn(
+            cache,
+            Arc::new(move |result| {
+                let _ = tx.send(result);
+            }),
+            1,
+            thumb,
+        );
+        let blocker = ThumbId {
+            path: PathBuf::from("blocker.png"),
+            bucket: 64,
+        };
+        // Occupy the single worker so the target job stays queued.
+        scheduler.request(blocker.clone(), 0, Priority::Preview);
+        wait_for_started(&started, "blocker.png");
+
+        let target = ThumbId {
+            path: PathBuf::from("target.png"),
+            bucket: 64,
+        };
+        scheduler.request(target.clone(), 0, Priority::Visible);
+        // Bump the generation, then re-request the same id for the new
+        // generation. The queued stale job must be replaced, not deduplicated.
+        let generation = scheduler.advance_generation();
+        assert_eq!(generation, 1);
+        scheduler.request(target.clone(), generation, Priority::Visible);
+
+        let (lock, cvar) = &*gate;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+        let results = collect(&rx, 2);
+        assert_eq!(results.len(), 2);
+        let target_result = results
+            .iter()
+            .find(|result| result.id == target)
+            .expect("target should decode after replacement");
+        assert_eq!(target_result.generation, generation);
+        assert!(target_result.result.is_ok());
+        assert_eq!(
+            started
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|path| path.as_path() == Path::new("target.png"))
+                .count(),
+            1,
+            "superseded queued job must not decode"
+        );
+        drop(results);
+        assert!(rx.try_recv().is_err());
+        scheduler.shutdown();
+    }
+
+    #[test]
+    fn running_job_still_delivers_after_generation_bump() {
+        let cache = temp_cache();
+        let (gate, started, thumb) = gated_thumb();
+        let (tx, rx) = mpsc::channel();
+        let scheduler = ThumbScheduler::with_thumb_fn(
+            cache,
+            Arc::new(move |result| {
+                let _ = tx.send(result);
+            }),
+            1,
+            thumb,
+        );
+        let target = ThumbId {
+            path: PathBuf::from("running.png"),
+            bucket: 64,
+        };
+        scheduler.request(target.clone(), 0, Priority::Visible);
+        wait_for_started(&started, "running.png");
+        // The job is already running when the generation advances; a new
+        // request is deduplicated and the running job still delivers.
+        let generation = scheduler.advance_generation();
+        scheduler.request(target.clone(), generation, Priority::Visible);
+        let (lock, cvar) = &*gate;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+        let results = collect(&rx, 1);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].id, target);
+        assert_eq!(results[0].generation, 0);
+        assert!(results[0].result.is_ok());
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            started
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|path| path.as_path() == Path::new("running.png"))
+                .count(),
+            1,
+            "running job must not be decoded twice"
+        );
+        assert!(rx.try_recv().is_err());
+        scheduler.shutdown();
     }
 }

@@ -8,6 +8,8 @@ if [ -z "${CARGO_HOME:-}" ] && [ -d "$PWD/.cargo-home" ]; then
     export CARGO_HOME
 fi
 
+./scripts/test-install.sh
+
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 # `full` covers rasi, config-kdl, SVG text, AVIF and JPEG XL code paths.

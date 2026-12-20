@@ -180,7 +180,9 @@ def main():
     setup()
     red = os.path.join(BASE, 'red.svg')
     blue = os.path.join(BASE, 'blue.svg')
-    plain_cfg = 'command = "printf \'%s\\\\n\' {path} {filename} {dir} {output} {width} {height} >> ' + LOG + '"\n'
+    # Direct `foto wallpaper FILE` has no focused UI output; set an explicit
+    # output so placeholder expansion is deterministic for direct and picker runs.
+    plain_cfg = 'output = "DP-1"\ncommand = "printf \'%s\\\\n\' {path} {filename} {dir} {output} {width} {height} >> ' + LOG + '"\n'
 
     # --- dmenu drop-in compatibility -------------------------------------
     config()
@@ -198,7 +200,7 @@ def main():
     # --- custom command placeholders and image pipelines -----------------
     config(wallpaper=plain_cfg)
     clear_log()
-    rc, out, err = run_foto(['wallpaper', red], ['key=Return'])
+    rc, out, err = run_foto(['wallpaper', red], [])
     log = read_log()
     expect = [red, 'red.svg', BASE, 'DP-1', '320', '200']
     check('foto wallpaper + custom placeholders', rc == 0 and log == expect, f'rc={rc} log={log} expect={expect} err={err!r}')
@@ -219,6 +221,11 @@ def main():
     rc, out, err = run_foto(['wallpaper', red, blue], ['text=blue', 'key=Return'])
     log = read_log()
     check('foto wallpaper PATH...', rc == 0 and log and log[0] == blue, f'rc={rc} log={log} err={err!r}')
+    config(wallpaper=plain_cfg, images=f'favorites = ["{BASE}"]\n')
+    clear_log()
+    rc, out, err = run_foto(['wallpaper'], ['text=blue', 'key=Return'])
+    log = read_log()
+    check('foto wallpaper (no path) opens picker', rc == 0 and log and log[0] == blue, f'rc={rc} log={log} err={err!r}')
     config(wallpaper=plain_cfg, images=f'favorites = ["{BASE}"]\n', general='default_mode = "wallpaper"\n')
     clear_log()
     rc, out, err = run_foto([], ['key=Return'])
@@ -260,7 +267,7 @@ def main():
     check('script mode selection callback and accept', rc == 0 and out == 'Beta\n', f'rc={rc} out={out!r} err={err!r}')
     rc, out, err = run_foto(['--show', 'script'], ['text=zzz', 'key=Return', 'sleep=1200', 'key=Return'])
     check('script mode custom input ROFI_RETV=2', rc == 0 and out == 'echo:zzz\n', f'rc={rc} out={out!r} err={err!r}')
-    theme = os.path.join(ROOT, 'examples', 'themes', 'nord.rasi')
+    theme = os.path.join(ROOT, 'examples', 'rofi', 'themes', 'nord.rasi')
     config()
     rc, out, err = run_foto(['--dmenu', '--theme', theme, '-p', 'Pick'], ['text=bet', 'key=Return'],
                             'alpha\nbeta\ngamma\n', env_extra={'FOTO_DEBUG_TIMING': '1'})
@@ -272,23 +279,23 @@ def main():
     # --- wallpaper adapters (mock binaries) ------------------------------
     config(wallpaper='backend = "awww"\ntransition_type = "grow"\ntransition_step = 90\ntransition_fps = 60\ntransition_duration = 0.5\ntransition_bezier = ".43,1.19,1,.4"\nresize_mode = "crop"\noutputs = ["DP-1", "HDMI-A-1"]\n')
     clear_log()
-    rc, out, err = run_foto(['wallpaper', red], ['key=Return'])
+    rc, out, err = run_foto(['wallpaper', red], [])
     expect = [f'awww img --transition-type grow --transition-step 90 --transition-fps 60 --transition-duration 0.5 --transition-bezier .43,1.19,1,.4 --resize-mode crop --outputs DP-1,HDMI-A-1 {red}']
     check('awww adapter option mapping', rc == 0 and read_log() == expect, f'rc={rc} log={read_log()} err={err!r}')
     config(wallpaper='backend = "swww"\n')
     clear_log()
-    rc, out, err = run_foto(['wallpaper', red], ['key=Return'])
+    rc, out, err = run_foto(['wallpaper', red], [])
     check('swww alias', rc == 0 and read_log() == [f'swww img {red}'], f'rc={rc} log={read_log()} err={err!r}')
     config(wallpaper='backend = "hyprpaper"\nhyprpaper_mode = "reload"\n')
     clear_log()
-    rc, out, err = run_foto(['wallpaper', red], ['key=Return'])
+    rc, out, err = run_foto(['wallpaper', red], [])
     check('hyprpaper reload adapter', rc == 0 and read_log() == [f'hyprctl hyprpaper reload ,{red}'], f'rc={rc} log={read_log()} err={err!r}')
     config(wallpaper='backend = "hyprpaper"\nhyprpaper_mode = "compat"\noutput = "DP-1"\n')
     clear_log()
-    rc1, _, err1 = run_foto(['wallpaper', red], ['key=Return'])
+    rc1, _, err1 = run_foto(['wallpaper', red], [])
     l1 = read_log()
     clear_log()
-    rc2, _, err2 = run_foto(['wallpaper', blue], ['key=Return'])
+    rc2, _, err2 = run_foto(['wallpaper', blue], [])
     l2 = read_log()
     expect1 = [f'hyprctl hyprpaper preload {red}', f'hyprctl hyprpaper wallpaper DP-1,{red}']
     expect2 = [f'hyprctl hyprpaper preload {blue}', f'hyprctl hyprpaper wallpaper DP-1,{blue}', f'hyprctl hyprpaper unload {red}']
@@ -298,7 +305,7 @@ def main():
     old_all = start_mock('swaybg', ['-i', 'old.png', '-m', 'fill'])
     old_hdmi = start_mock('swaybg', ['-i', 'old.png', '-m', 'fill', '-o', 'HDMI-A-1'])
     time.sleep(0.4)
-    rc, out, err = run_foto(['wallpaper', red], ['key=Return'])
+    rc, out, err = run_foto(['wallpaper', red], [])
     log = read_log()
     starts = [l for l in log if l.startswith('START swaybg') and red in l]
     ok = (rc == 0 and len(starts) == 1 and '-o DP-1' in starts[0] and '-m fit' in starts[0] and '-c 112233' in starts[0]
@@ -312,7 +319,7 @@ def main():
     old_wally_all = start_mock('wally', ['-i', 'old.png', '-m', 'fill'])
     old_wally_hdmi = start_mock('wally', ['-o', 'HDMI-A-1', '-i', 'old.png', '-m', 'fill'])
     time.sleep(0.4)
-    rc, out, err = run_foto(['wallpaper', red], ['key=Return'])
+    rc, out, err = run_foto(['wallpaper', red], [])
     log = read_log()
     starts = [l for l in log if l.startswith('START wally') and red in l]
     ok = (rc == 0 and len(starts) == 1 and f'-o DP-1 -i {red} -m fit -b 112233' in starts[0]
@@ -325,17 +332,17 @@ def main():
     clear_log()
     old_wbg = start_mock('wbg', ['-o', 'DP-1', 'old.png'])
     time.sleep(0.4)
-    rc, out, err = run_foto(['wallpaper', red], ['key=Return'])
+    rc, out, err = run_foto(['wallpaper', red], [])
     log = read_log()
     starts = [l for l in log if l.startswith('START wbg') and red in l]
     ok = rc == 0 and len(starts) == 1 and f'-o DP-1 --foo {red}' in starts[0] and any(l == f'TERM wbg {old_wbg.pid}' for l in log)
     check('wbg spawn/replace', ok, f'rc={rc} log={log} err={err!r}')
     kill_logged({'wbg'})
-    config(wallpaper='backend = "mpvpaper"\nmpvpaper_args = ["-o", "fps=30"]\nwait_ms = 100\n')
+    config(wallpaper='backend = "mpvpaper"\noutput = "DP-1"\nmpvpaper_args = ["-o", "fps=30"]\nwait_ms = 100\n')
     clear_log()
     old_mpv = start_mock('mpvpaper', ['all', 'old.png'])
     time.sleep(0.4)
-    rc, out, err = run_foto(['wallpaper', red], ['key=Return'])
+    rc, out, err = run_foto(['wallpaper', red], [])
     log = read_log()
     starts = [l for l in log if l.startswith('START mpvpaper') and red in l]
     ok = rc == 0 and len(starts) == 1 and f'-o fps=30 DP-1 {red}' in starts[0] and any(l == f'TERM mpvpaper {old_mpv.pid}' for l in log)
@@ -347,7 +354,7 @@ def main():
     daemon = start_mock('awww-daemon')
     time.sleep(0.3)
     clear_log()
-    rc, out, err = run_foto(['wallpaper', red], ['key=Return'])
+    rc, out, err = run_foto(['wallpaper', red], [])
     log = read_log()
     stop(daemon)
     check('auto detects awww-daemon', rc == 0 and log == [f'awww img {red}'], f'rc={rc} log={log} err={err!r}')
@@ -356,7 +363,7 @@ def main():
         f.write('')
     config(wallpaper='backend = "auto"\n')
     clear_log()
-    rc, out, err = run_foto(['wallpaper', red], ['key=Return'])
+    rc, out, err = run_foto(['wallpaper', red], [])
     log = read_log()
     try:
         os.remove(sock)
@@ -368,7 +375,7 @@ def main():
     old_wbg = start_mock('wbg', ['-o', 'DP-1', 'old.png'])
     old_sway = start_mock('swaybg', ['-i', 'old.png', '-o', 'DP-1'])
     time.sleep(0.4)
-    rc, out, err = run_foto(['wallpaper', red], ['key=Return'])
+    rc, out, err = run_foto(['wallpaper', red], [])
     log = read_log()
     starts = [l for l in log if l.startswith('START swaybg') and red in l]
     ok = rc == 0 and len(starts) == 1 and any(l == f'TERM swaybg {old_sway.pid}' for l in log) and old_wbg.poll() is None
@@ -381,7 +388,7 @@ def main():
     old_wally = start_mock('wally', ['-i', 'old.png', '-o', 'DP-1'])
     old_sway = start_mock('swaybg', ['-i', 'old.png', '-o', 'DP-1'])
     time.sleep(0.4)
-    rc, out, err = run_foto(['wallpaper', red], ['key=Return'])
+    rc, out, err = run_foto(['wallpaper', red], [])
     log = read_log()
     starts = [l for l in log if l.startswith('START wally') and red in l]
     ok = rc == 0 and len(starts) == 1 and any(l == f'TERM wally {old_wally.pid}' for l in log) and old_sway.poll() is None
@@ -390,11 +397,11 @@ def main():
     kill_logged({'wally', 'swaybg'})
     config(wallpaper='backend = "auto"\n')
     clear_log()
-    rc, out, err = run_foto(['wallpaper', red], ['key=Return'])
+    rc, out, err = run_foto(['wallpaper', red], [])
     check('auto no daemon error is actionable', rc != 0 and 'no supported wallpaper daemon detected' in err, f'rc={rc} err={err!r}')
     config(wallpaper='backend = "awww"\n')
     clear_log()
-    rc, out, err = run_foto(['wallpaper', red], ['key=Return'], env_extra={'FOTO_WALL_FAIL': '1'})
+    rc, out, err = run_foto(['wallpaper', red], [], env_extra={'FOTO_WALL_FAIL': '1'})
     check('adapter failure surfaced', rc != 0 and 'awww simulated failure' in err, f'rc={rc} err={err!r}')
 
     # --- filebrowser still opens images via xdg-open ----------------------

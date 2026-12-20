@@ -7,6 +7,20 @@ use std::thread::JoinHandle;
 const BATCH_LINES: usize = 256;
 const BUFFER_BYTES: usize = 64 * 1024;
 
+/// One batch of stdin rows plus any Rofi-style control headers seen while
+/// reading it.
+///
+/// A header line opens with NUL and carries `key\x1fvalue` tokens. Supported
+/// keys are `prompt` (sets [`DmenuBatch::prompt`]) and `no-custom` with value
+/// `true` (sets [`DmenuBatch::no_custom`]); other headers are ignored and header
+/// lines never become rows.
+#[derive(Debug, Default)]
+pub struct DmenuBatch {
+    pub entries: Vec<Entry>,
+    pub prompt: Option<String>,
+    pub no_custom: bool,
+}
+
 /// Parse one dmenu input line (without its trailing newline).
 ///
 /// Format: display text, optionally followed by NUL-separated metadata
@@ -68,10 +82,43 @@ pub fn parse_line(line: &[u8], source_index: usize) -> Entry {
     }
 }
 
+/// Fold the control headers of one NUL-prefixed line into `batch`.
+fn parse_header_line(line: &[u8], batch: &mut DmenuBatch) {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    for token in line[1..].split(|&byte| byte == 0) {
+        if token.is_empty() {
+            continue;
+        }
+        let Some(separator) = token.iter().position(|&byte| byte == 0x1f) else {
+            continue;
+        };
+        let key = &token[..separator];
+        let value = String::from_utf8_lossy(&token[separator + 1..]);
+        let value = value.trim_end_matches('\r');
+        match key {
+            b"prompt" => batch.prompt = Some(value.to_string()),
+            b"no-custom" if value.trim() == "true" => batch.no_custom = true,
+            _ => {}
+        }
+    }
+}
+
+/// Route one input line to either the header state or the next row.
+fn push_line(line: &[u8], next_index: &mut usize, batch: &mut DmenuBatch) {
+    if line.first() == Some(&0) {
+        parse_header_line(line, batch);
+    } else {
+        batch.entries.push(parse_line(line, *next_index));
+        *next_index += 1;
+    }
+}
+
 /// Read newline-delimited entries from `reader`, emitting batches as data
 /// becomes available. Each line is emitted before EOF, so large or slow
-/// streams show a first screen immediately.
-pub fn read_stream<R: Read, F: FnMut(Vec<Entry>)>(reader: R, mut emit: F) -> io::Result<()> {
+/// streams show a first screen immediately. NUL-prefixed control headers are
+/// folded into the surrounding batch instead of becoming rows.
+pub fn read_stream<R: Read, F: FnMut(DmenuBatch)>(reader: R, mut emit: F) -> io::Result<()> {
     let mut reader = BufReader::with_capacity(BUFFER_BYTES, reader);
     let mut next_index = 0usize;
     loop {
@@ -80,20 +127,23 @@ pub fn read_stream<R: Read, F: FnMut(Vec<Entry>)>(reader: R, mut emit: F) -> io:
         if n == 0 {
             break;
         }
-        let mut batch = vec![parse_line(&line, next_index)];
-        next_index += 1;
+        let mut batch = DmenuBatch::default();
+        push_line(&line, &mut next_index, &mut batch);
         // If more data is already buffered, collect it into this batch. If not,
         // emit now so interactive producers see their first screen promptly.
-        while batch.len() < BATCH_LINES && !reader.buffer().is_empty() {
+        while batch.entries.len() < BATCH_LINES && !reader.buffer().is_empty() {
             let mut line = Vec::new();
             let n = reader.read_until(b'\n', &mut line)?;
             if n == 0 {
                 break;
             }
-            batch.push(parse_line(&line, next_index));
-            next_index += 1;
+            push_line(&line, &mut next_index, &mut batch);
         }
-        emit(batch);
+        // A header-only batch still delivers its prompt/no-custom controls; a
+        // batch carrying nothing at all is not worth waking the UI for.
+        if !batch.entries.is_empty() || batch.prompt.is_some() || batch.no_custom {
+            emit(batch);
+        }
     }
     Ok(())
 }
@@ -101,7 +151,7 @@ pub fn read_stream<R: Read, F: FnMut(Vec<Entry>)>(reader: R, mut emit: F) -> io:
 /// Spawn a background stdin reader. The closure is called from that thread.
 pub fn spawn_stdin_reader<F>(mut emit: F) -> JoinHandle<()>
 where
-    F: FnMut(Vec<Entry>) + Send + 'static,
+    F: FnMut(DmenuBatch) + Send + 'static,
 {
     std::thread::spawn(move || {
         let stdin = io::stdin();
@@ -157,7 +207,7 @@ mod tests {
     fn streams_all_lines_and_keeps_source_order() {
         let input = b"alpha\nbeta\0icon\x1fbeta-icon\ngamma";
         let mut collected = Vec::new();
-        read_stream(Cursor::new(input), |batch| collected.extend(batch)).unwrap();
+        read_stream(Cursor::new(input), |batch| collected.extend(batch.entries)).unwrap();
         assert_eq!(collected.len(), 3);
         assert_eq!(collected[0].text, "alpha");
         assert_eq!(collected[1].text, "beta");
@@ -166,6 +216,43 @@ mod tests {
         assert_eq!(collected[0].source_index, 0);
         assert_eq!(collected[1].source_index, 1);
         assert_eq!(collected[2].source_index, 2);
+    }
+
+    #[test]
+    fn parses_nul_prefixed_headers_without_emitting_rows() {
+        let input = b"\0prompt\x1fPick\n\0no-custom\x1ftrue\nalpha\n\0unknown\x1fignored\nbeta\n";
+        let mut batches = Vec::new();
+        read_stream(Cursor::new(input), |batch| batches.push(batch)).unwrap();
+        // The whole input is buffered at once, so headers and rows share a batch.
+        assert_eq!(batches.len(), 1);
+        let batch = &batches[0];
+        assert_eq!(batch.prompt.as_deref(), Some("Pick"));
+        assert!(batch.no_custom);
+        let names: Vec<&str> = batch.entries.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(names, vec!["alpha", "beta"]);
+        assert_eq!(batch.entries[0].source_index, 0);
+        assert_eq!(batch.entries[1].source_index, 1);
+    }
+
+    #[test]
+    fn header_only_stream_emits_controls_without_rows() {
+        let input = b"\0prompt\x1fPick\r\n\0no-custom\x1ftrue\n";
+        let mut batches = Vec::new();
+        read_stream(Cursor::new(input), |batch| batches.push(batch)).unwrap();
+        assert_eq!(batches.len(), 1);
+        assert!(batches[0].entries.is_empty());
+        assert_eq!(batches[0].prompt.as_deref(), Some("Pick"));
+        assert!(batches[0].no_custom);
+    }
+
+    #[test]
+    fn unknown_header_only_stream_emits_nothing() {
+        let mut batches = Vec::new();
+        read_stream(Cursor::new(b"\0unknown\x1fvalue\n"), |batch| {
+            batches.push(batch)
+        })
+        .unwrap();
+        assert!(batches.is_empty());
     }
 
     #[test]
@@ -199,7 +286,7 @@ mod tests {
         };
         let mut emitted = Vec::new();
         read_stream(reader, |batch| {
-            emitted.push(batch[0].text.clone());
+            emitted.push(batch.entries[0].text.clone());
             released.store(true, std::sync::atomic::Ordering::SeqCst);
         })
         .unwrap();

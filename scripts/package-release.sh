@@ -42,10 +42,14 @@ say "Building portable tarball"
 STAGE=$(mktemp -d "${TMPDIR:-/tmp}/foto-release-stage.XXXXXX")
 trap 'rm -rf "$STAGE"' EXIT
 NAME="foto-$VERSION-x86_64-unknown-linux-gnu"
-mkdir -p "$STAGE/$NAME/examples"
+mkdir -p "$STAGE/$NAME/examples" "$STAGE/$NAME/assets" "$STAGE/$NAME/packaging" "$STAGE/$NAME/scripts"
 cp "$ROOT/target/release/foto" "$ROOT/README.md" "$ROOT/LICENSE" \
    "$ROOT/config.example.toml" "$ROOT/config.example.kdl" "$STAGE/$NAME/"
 cp -R "$ROOT/docs" "$STAGE/$NAME/docs"
+cp -R "$ROOT/assets/logo" "$STAGE/$NAME/assets/logo"
+cp -R "$ROOT/assets/fonts" "$STAGE/$NAME/assets/fonts"
+cp "$ROOT/packaging/foto.desktop" "$STAGE/$NAME/packaging/foto.desktop"
+cp "$ROOT/scripts/modi-demo.sh" "$STAGE/$NAME/scripts/modi-demo.sh"
 cp -R "$ROOT/examples/rofi" "$STAGE/$NAME/examples/rofi"
 tar --sort=name --owner=0 --group=0 --numeric-owner \
     -czf "$ASSETS/$NAME.tar.gz" -C "$STAGE" "$NAME"

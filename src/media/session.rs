@@ -3,16 +3,17 @@
 
 use crate::app::App;
 use crate::config::{ImagesConfig, Preset};
-use crate::entry::MediaInfo;
 use crate::media::cache::{ThumbCache, ThumbKey};
-use crate::media::decode::{decode_animation, decode_file_fit, DecodedImage};
+use crate::media::decode::{decode_animation_cancellable, decode_file_fit, DecodedImage};
 use crate::media::icons::IconLoader;
 use crate::media::scheduler::{Priority, ThumbId, ThumbResult, ThumbScheduler};
 use crate::ui::MediaView;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tiny_skia::{IntSize, Pixmap};
 
@@ -47,6 +48,13 @@ struct AnimationFrame {
 }
 
 type AnimationResult = (PathBuf, Result<Vec<AnimationFrame>, String>);
+
+struct AnimationJob {
+    path: PathBuf,
+    bucket: u32,
+    cancel: Arc<AtomicBool>,
+    result_tx: mpsc::Sender<AnimationResult>,
+}
 
 struct AnimationState {
     path: PathBuf,
@@ -86,6 +94,42 @@ fn is_animated_extension(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("gif") || ext.eq_ignore_ascii_case("webp"))
 }
 
+/// Single persistent animation worker. Jobs are decoded one at a time and a
+/// job whose cancel flag is set is skipped or stopped between frames, so a
+/// stale selection never keeps decoding (or leaks a thread per preview).
+fn animation_worker_loop(jobs: mpsc::Receiver<AnimationJob>) {
+    while let Ok(job) = jobs.recv() {
+        if job.cancel.load(Ordering::SeqCst) {
+            continue;
+        }
+        let decoded = decode_animation_cancellable(&job.path, job.bucket, job.bucket, || {
+            job.cancel.load(Ordering::SeqCst)
+        });
+        let result = decoded.and_then(|frames| {
+            let mut out = Vec::with_capacity(frames.len());
+            for (image, delay_ms) in frames {
+                if job.cancel.load(Ordering::SeqCst) {
+                    return Err("animation decode cancelled".to_string());
+                }
+                if let Some(pixmap) = image_to_pixmap(image) {
+                    out.push(AnimationFrame {
+                        pixmap,
+                        delay: Duration::from_millis(u64::from(delay_ms.max(10))),
+                    });
+                }
+            }
+            if out.is_empty() {
+                return Err("animation produced no displayable frames".to_string());
+            }
+            Ok(out)
+        });
+        if job.cancel.load(Ordering::SeqCst) {
+            continue;
+        }
+        let _ = job.result_tx.send((job.path, result));
+    }
+}
+
 fn hash_bytes(hash: &mut u64, bytes: &[u8]) {
     for byte in bytes {
         *hash ^= *byte as u64;
@@ -109,6 +153,9 @@ pub struct MediaSession {
     animation: Option<AnimationState>,
     animation_loading: Option<PathBuf>,
     animation_rx: Option<mpsc::Receiver<AnimationResult>>,
+    animation_tx: Option<mpsc::Sender<AnimationJob>>,
+    animation_thread: Option<JoinHandle<()>>,
+    animation_cancel: Option<Arc<AtomicBool>>,
     animation_static: HashSet<PathBuf>,
     dimensions: HashMap<PathBuf, (u32, u32)>,
     in_flight: HashSet<ThumbId>,
@@ -139,6 +186,9 @@ impl MediaSession {
             animation: None,
             animation_loading: None,
             animation_rx: None,
+            animation_tx: None,
+            animation_thread: None,
+            animation_cancel: None,
             animation_static: HashSet::new(),
             dimensions: HashMap::new(),
             in_flight: HashSet::new(),
@@ -198,9 +248,7 @@ impl MediaSession {
             self.icon_requested.clear();
             self.icon_pending.clear();
             self.icon_missing.clear();
-            self.animation = None;
-            self.animation_loading = None;
-            self.animation_rx = None;
+            self.stop_animation();
             self.dimensions.clear();
             self.in_flight.clear();
             self.failed.clear();
@@ -315,7 +363,13 @@ impl MediaSession {
         let wants_preview = inspect || matches!(preset, Preset::GridSplit | Preset::ListSplit);
         if wants_preview {
             if let Some(path) = selected_path.as_ref() {
-                self.request(path, preview_bucket, true, Priority::Preview, true);
+                // Animated GIF/WebP are decoded by the animation worker, which
+                // also supplies their first frame as the preview thumbnail.
+                // Files already known to be static (single-frame or failed)
+                // keep using the regular preview/thumbnail path.
+                if !is_animated_extension(path) || self.animation_static.contains(path) {
+                    self.request(path, preview_bucket, true, Priority::Preview, true);
+                }
             }
         } else {
             self.preview_thumb = None;
@@ -426,6 +480,12 @@ impl MediaSession {
         !self.icon_pending.is_empty()
     }
 
+    /// True while an animation decode is outstanding; the event loop uses
+    /// this to wake up and poll the result.
+    pub fn has_pending_animation(&self) -> bool {
+        self.animation_loading.is_some()
+    }
+
     /// Start or stop animated playback for the active preview item.
     fn prepare_animation(&mut self, path: Option<&Path>) {
         let Some(path) = path else {
@@ -434,43 +494,65 @@ impl MediaSession {
         };
         if self.animation.as_ref().is_some_and(|a| a.path == path)
             || self.animation_loading.as_deref() == Some(path)
-            || self.animation_static.contains(path)
         {
             return;
         }
+        // Stop the previous animation before the static/extension early
+        // returns so switching to a still image or a known-static animation
+        // never leaves the old animation playing.
         self.stop_animation();
-        if !is_animated_extension(path) {
+        if self.animation_static.contains(path) || !is_animated_extension(path) {
             return;
         }
-        let path_buf = path.to_path_buf();
-        let bucket = self.preview_bucket;
-        let (tx, rx) = mpsc::channel::<AnimationResult>();
-        let decode_path = path_buf.clone();
-        let spawned = std::thread::Builder::new()
-            .name("foto-animation".to_string())
-            .spawn(move || {
-                let result = decode_animation(&decode_path, bucket, bucket).map(|frames| {
-                    frames
-                        .into_iter()
-                        .filter_map(|(image, delay_ms)| {
-                            image_to_pixmap(image).map(|pixmap| AnimationFrame {
-                                pixmap,
-                                delay: Duration::from_millis(u64::from(delay_ms.max(10))),
-                            })
-                        })
-                        .collect::<Vec<_>>()
-                });
-                let _ = tx.send((decode_path, result));
-            });
-        if spawned.is_ok() {
-            self.animation_loading = Some(path_buf);
-            self.animation_rx = Some(rx);
+        if !self.ensure_animation_worker() {
+            self.animation_static.insert(path.to_path_buf());
+            return;
+        }
+        let (result_tx, result_rx) = mpsc::channel::<AnimationResult>();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let job = AnimationJob {
+            path: path.to_path_buf(),
+            bucket: self.preview_bucket,
+            cancel: cancel.clone(),
+            result_tx,
+        };
+        let Some(tx) = self.animation_tx.as_ref() else {
+            return;
+        };
+        if tx.send(job).is_ok() {
+            self.animation_loading = Some(path.to_path_buf());
+            self.animation_rx = Some(result_rx);
+            self.animation_cancel = Some(cancel);
         } else {
+            // The worker is gone; fall back to a static preview.
+            self.animation_tx = None;
+            self.animation_thread = None;
             self.animation_static.insert(path.to_path_buf());
         }
     }
 
+    fn ensure_animation_worker(&mut self) -> bool {
+        if self.animation_tx.is_some() {
+            return true;
+        }
+        let (job_tx, job_rx) = mpsc::channel::<AnimationJob>();
+        match std::thread::Builder::new()
+            .name("foto-animation".to_string())
+            .spawn(move || animation_worker_loop(job_rx))
+        {
+            Ok(handle) => {
+                self.animation_tx = Some(job_tx);
+                self.animation_thread = Some(handle);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     fn stop_animation(&mut self) {
+        if let Some(cancel) = self.animation_cancel.take() {
+            cancel.store(true, Ordering::SeqCst);
+        }
         self.animation = None;
         self.animation_loading = None;
         self.animation_rx = None;
@@ -492,15 +574,32 @@ impl MediaSession {
             }
             self.animation_loading = None;
             self.animation_rx = None;
+            self.animation_cancel = None;
             match result {
                 Ok(frames) if frames.len() > 1 => {
+                    // Keep the first frame as the static preview fallback.
+                    let first = frames[0].pixmap.clone();
+                    self.preview_thumb = Some(first);
+                    self.preview_path = Some(path.clone());
                     self.animation = Some(AnimationState::new(path, frames, now));
                     changed = true;
                 }
-                _ => {
-                    // Single-frame or failed animations fall back to the
-                    // static preview thumbnail and are not retried.
+                Ok(frames) => {
+                    // Single-frame GIF/WebP: use that frame as the preview
+                    // thumbnail and never retry animation decoding.
+                    if let Some(frame) = frames.into_iter().next() {
+                        self.preview_thumb = Some(frame.pixmap);
+                        self.preview_path = Some(path.clone());
+                        changed = true;
+                    }
                     self.animation_static.insert(path);
+                }
+                Err(_) => {
+                    // Animation decoding failed: fall back to the regular
+                    // preview thumbnail path, lazily because animated
+                    // extensions skip it while the animation is fetched.
+                    self.animation_static.insert(path.clone());
+                    self.request(&path, self.preview_bucket, true, Priority::Preview, true);
                 }
             }
         }
@@ -612,10 +711,17 @@ impl MediaSession {
             }
         }
     }
+}
 
-    /// Natural dimensions for an entry, if known.
-    pub fn dimensions_for(&self, media: &MediaInfo) -> Option<(u32, u32)> {
-        self.dimensions.get(&media.path).copied()
+impl Drop for MediaSession {
+    fn drop(&mut self) {
+        // Cancel any in-flight decode and disconnect the single worker before
+        // waiting for it, so no stale thread outlives the session.
+        self.stop_animation();
+        self.animation_tx = None;
+        if let Some(handle) = self.animation_thread.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -811,6 +917,200 @@ mod tests {
             "lookahead thumbnail should be requested asynchronously"
         );
         assert!(session.grid_thumbs.contains_key(&look));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn session_with_channel(name: &str) -> (MediaSession, mpsc::Receiver<ThumbResult>, PathBuf) {
+        let dir = crate::test_root().join(format!("foto-session-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = Arc::new(ThumbCache::new(
+            dir.join("thumbs"),
+            1024 * 1024,
+            Duration::from_secs(60),
+        ));
+        let (tx, rx) = mpsc::channel();
+        let scheduler = ThumbScheduler::new(
+            cache,
+            Arc::new(move |result| {
+                let _ = tx.send(result);
+            }),
+            1,
+        );
+        let session = MediaSession::new(ImagesConfig::default(), scheduler);
+        (session, rx, dir)
+    }
+
+    fn image_entry(path: PathBuf, index: usize, format: &str) -> Entry {
+        Entry {
+            text: path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            extra: None,
+            info: None,
+            icon: None,
+            selectable: true,
+            source_index: index,
+            action: Action::None,
+            bias: 0,
+            frecency_key: None,
+            origin: ModeId::Images,
+            media: Some(MediaInfo {
+                path,
+                is_dir: false,
+                file_size: 1,
+                modified_secs: None,
+                format: Some(format.to_string()),
+                width: None,
+                height: None,
+                random_rank: 0,
+            }),
+        }
+    }
+
+    fn write_gif(path: &Path, colors: &[[u8; 4]]) {
+        use image::{ImageBuffer, Rgba};
+        let mut encoder = image::codecs::gif::GifEncoder::new(std::fs::File::create(path).unwrap());
+        for color in colors {
+            let frame: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_pixel(2, 2, Rgba(*color));
+            encoder
+                .encode_frame(image::Frame::from_parts(
+                    frame,
+                    0,
+                    0,
+                    image::Delay::from_numer_denom_ms(100, 1),
+                ))
+                .unwrap();
+        }
+        drop(encoder);
+    }
+
+    #[test]
+    fn prepare_animation_stops_playback_before_static_early_returns() {
+        let (mut session, _rx, dir) = session_with_channel("anim-order");
+        let frame = || AnimationFrame {
+            pixmap: Arc::new(Pixmap::new(2, 2).unwrap()),
+            delay: Duration::from_millis(50),
+        };
+        let playing = PathBuf::from("playing.gif");
+        let static_anim = PathBuf::from("still.gif");
+        session.animation_static.insert(static_anim.clone());
+
+        // Requesting the active path keeps it playing.
+        session.animation = Some(AnimationState::new(
+            playing.clone(),
+            vec![frame(), frame()],
+            Instant::now(),
+        ));
+        session.prepare_animation(Some(&playing));
+        assert!(session.animation.is_some());
+
+        // A path already known static must stop the previous animation; this
+        // used to early-return before stop_animation.
+        session.prepare_animation(Some(&static_anim));
+        assert!(session.animation.is_none());
+        assert!(!session.has_pending_animation());
+        assert!(session.animation_tx.is_none());
+
+        // A non-animated extension stops playback and starts no worker.
+        session.animation = Some(AnimationState::new(
+            playing.clone(),
+            vec![frame(), frame()],
+            Instant::now(),
+        ));
+        session.prepare_animation(Some(Path::new("still.png")));
+        assert!(session.animation.is_none());
+        assert!(!session.has_pending_animation());
+        assert!(session.animation_tx.is_none());
+
+        // The same path still loading is left alone.
+        session.animation_loading = Some(playing.clone());
+        session.animation_rx = Some(std::sync::mpsc::channel::<AnimationResult>().1);
+        session.prepare_animation(Some(&playing));
+        assert_eq!(
+            session.animation_loading.as_deref(),
+            Some(playing.as_path())
+        );
+        session.stop_animation();
+        drop(session);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn animated_gif_preview_uses_animation_worker_and_static_falls_back() {
+        let (mut session, rx, dir) = session_with_channel("anim-flow");
+        let anim = dir.join("anim.gif");
+        let still = dir.join("still.gif");
+        write_gif(&anim, &[[255, 0, 0, 255], [0, 0, 255, 255]]);
+        write_gif(&still, &[[0, 255, 0, 255]]);
+        let mut app = App::new(
+            ModeId::Images,
+            vec![
+                image_entry(anim.clone(), 0, "GIF"),
+                image_entry(still.clone(), 1, "GIF"),
+            ],
+            Default::default(),
+        );
+        app.set_sort(Some(crate::entry::SortMode::Name));
+        app.set_viewport_rows(1);
+        app.toggle_inspect();
+        assert!(app.inspect_active());
+
+        session.prepare(&app, 1.0, Preset::Grid);
+        assert!(session.has_pending_animation());
+        // Animated previews are not also sent through the thumbnail
+        // scheduler, so the file is decoded only once.
+        assert!(rx.try_recv().is_err());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while session.animation.is_none() && Instant::now() < deadline {
+            session.poll_animation(Instant::now());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let animation = session.animation.as_ref().expect("animation frames");
+        assert_eq!(animation.path, anim);
+        assert_eq!(animation.frames.len(), 2);
+        assert!(session.preview_thumb.is_some());
+        assert!(!session.has_pending_animation());
+        assert!(!session.animation_static.contains(&anim));
+        assert!(rx.try_recv().is_err());
+
+        // Selecting the single-frame GIF stops the old animation; the
+        // animation worker supplies its preview thumbnail.
+        assert!(app.select_matching("still.gif", None));
+        session.prepare(&app, 1.0, Preset::Grid);
+        assert!(session.animation.is_none());
+        assert!(session.has_pending_animation());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while session.preview_thumb.is_none() && Instant::now() < deadline {
+            session.poll_animation(Instant::now());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(session.animation_static.contains(&still));
+        assert!(session.preview_thumb.is_some());
+        assert_eq!(session.preview_path.as_deref(), Some(still.as_path()));
+        assert!(!session.has_pending_animation());
+        assert!(rx.try_recv().is_err());
+
+        // Revisiting a path already known static uses the regular preview path.
+        assert!(app.select_matching("anim.gif", None));
+        session.prepare(&app, 1.0, Preset::Grid);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while session.animation.is_none() && Instant::now() < deadline {
+            session.poll_animation(Instant::now());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(session.animation.is_some());
+        assert!(app.select_matching("still.gif", None));
+        session.prepare(&app, 1.0, Preset::Grid);
+        let result = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("static preview thumbnail");
+        assert_eq!(result.id.path, still);
+        session.on_result(result, Some(&still));
+        assert!(session.preview_thumb.is_some());
+        assert!(session.animation.is_none());
+        drop(session);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

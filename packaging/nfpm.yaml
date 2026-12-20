@@ -20,10 +20,24 @@ contents:
     dst: /usr/bin/foto
     file_info:
       mode: 0755
+  - src: packaging/foto.desktop
+    dst: /usr/share/applications/foto.desktop
+  - src: assets/logo/foto-icon-32.png
+    dst: /usr/share/icons/hicolor/32x32/apps/foto.png
+  - src: assets/logo/foto-icon-64.png
+    dst: /usr/share/icons/hicolor/64x64/apps/foto.png
+  - src: assets/logo/foto-icon-128.png
+    dst: /usr/share/icons/hicolor/128x128/apps/foto.png
+  - src: assets/logo/foto-icon-256.png
+    dst: /usr/share/icons/hicolor/256x256/apps/foto.png
+  - src: assets/logo/foto-icon-light.png
+    dst: /usr/share/icons/hicolor/512x512/apps/foto.png
   - src: README.md
     dst: /usr/share/doc/foto/README.md
   - src: LICENSE
     dst: /usr/share/licenses/foto/LICENSE
+  - src: LICENSE
+    dst: /usr/share/doc/foto/LICENSE
   - src: assets/fonts/JetBrainsMonoNerdFont-OFL.txt
     dst: /usr/share/licenses/foto/JetBrainsMonoNerdFont-OFL.txt
   - src: config.example.toml
@@ -33,6 +47,12 @@ contents:
   - src: docs
     dst: /usr/share/doc/foto/docs
     type: tree
+  - src: assets/logo
+    dst: /usr/share/doc/foto/assets/logo
+    type: tree
+  - src: assets/fonts
+    dst: /usr/share/doc/foto/assets/fonts
+    type: tree
   - src: examples/rofi
     dst: /usr/share/doc/foto/examples/rofi
     type: tree
@@ -40,10 +60,16 @@ contents:
     dst: /usr/share/doc/foto/examples/modi-demo.sh
     file_info:
       mode: 0755
+  - src: scripts/modi-demo.sh
+    dst: /usr/share/doc/foto/scripts/modi-demo.sh
+    file_info:
+      mode: 0755
   - src: scripts/install.sh
     dst: /usr/share/doc/foto/install.sh
     file_info:
       mode: 0755
+  - src: packaging/foto.desktop
+    dst: /usr/share/doc/foto/packaging/foto.desktop
 overrides:
   deb:
     depends:

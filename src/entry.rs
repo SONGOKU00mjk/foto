@@ -35,7 +35,9 @@ impl ModeId {
             "drun" => Some(ModeId::Drun),
             "run" => Some(ModeId::Run),
             "dmenu" => Some(ModeId::Dmenu),
-            "images" => Some(ModeId::Images),
+            // "wallpaper" is the images browser with entries bound to the
+            // wallpaper action; it is accepted as a CLI/config mode alias.
+            "images" | "wallpaper" => Some(ModeId::Images),
             "filebrowser" => Some(ModeId::Filebrowser),
             "window" => Some(ModeId::Window),
             "ssh" => Some(ModeId::Ssh),
@@ -43,6 +45,11 @@ impl ModeId {
             "script" | "modi" => Some(ModeId::Script),
             _ => None,
         }
+    }
+
+    /// Whether this mode browses media and directories (images/filebrowser).
+    pub fn is_browser(self) -> bool {
+        matches!(self, ModeId::Images | ModeId::Filebrowser)
     }
 
     pub fn default_prompt(self) -> &'static str {
@@ -56,6 +63,35 @@ impl ModeId {
             ModeId::Ssh => "SSH",
             ModeId::Combi => "Search",
             ModeId::Script => "Script",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ModeId;
+
+    #[test]
+    fn parse_accepts_wallpaper_as_images_alias() {
+        assert_eq!(ModeId::parse("wallpaper"), Some(ModeId::Images));
+        assert_eq!(ModeId::parse("images"), Some(ModeId::Images));
+        assert_eq!(ModeId::parse("unknown"), None);
+    }
+
+    #[test]
+    fn is_browser_only_true_for_media_browsers() {
+        assert!(ModeId::Images.is_browser());
+        assert!(ModeId::Filebrowser.is_browser());
+        for mode in [
+            ModeId::Drun,
+            ModeId::Run,
+            ModeId::Dmenu,
+            ModeId::Window,
+            ModeId::Ssh,
+            ModeId::Combi,
+            ModeId::Script,
+        ] {
+            assert!(!mode.is_browser(), "{mode:?}");
         }
     }
 }

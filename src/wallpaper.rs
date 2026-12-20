@@ -251,10 +251,7 @@ fn detect_auto() -> Result<WallpaperBackend, String> {
     let processes = scan_processes();
     let mut names = Vec::new();
     for process in &processes {
-        names.push(process.comm.clone());
-        for arg in &process.argv {
-            names.push(basename(arg).to_string());
-        }
+        names.extend(program_identity(process).into_iter().map(str::to_string));
     }
     let sockets = find_daemon_sockets();
     detect_backend(&names, &sockets).ok_or_else(|| {
@@ -412,11 +409,32 @@ fn same_session(process: &ProcInfo, display: Option<&str>, runtime: Option<&str>
     true
 }
 
-fn process_is_program(process: &ProcInfo, program: &str) -> bool {
-    if process.comm == program {
-        return true;
+/// Names that identify the program a process is actually running: the kernel
+/// `comm`, the executable basename in `argv[0]`, and the script basename for
+/// `sh`/`bash` interpreter invocations such as `/bin/sh /tmp/fakebin/swaybg`.
+/// Arguments like `man swaybg` or `ssh host wbg` are excluded, so both auto
+/// detection and spawn-and-replace ignore unrelated processes that merely
+/// mention a wallpaper tool in their command line.
+fn program_identity(process: &ProcInfo) -> Vec<&str> {
+    let executable = process.argv.first().map(|arg| basename(arg));
+    let is_shell =
+        matches!(process.comm.as_str(), "sh" | "bash") || matches!(executable, Some("sh" | "bash"));
+    let mut names = vec![process.comm.as_str()];
+    if let Some(executable) = executable {
+        names.push(executable);
     }
-    process.argv.iter().any(|arg| basename(arg) == program)
+    if is_shell {
+        if let Some(script) = process.argv.get(1) {
+            names.push(basename(script));
+        }
+    }
+    names
+}
+
+/// True when `process` is an instance of `program` rather than an unrelated
+/// process that merely mentions it in its arguments.
+fn process_is_program(process: &ProcInfo, program: &str) -> bool {
+    program_identity(process).contains(&program)
 }
 
 fn parse_output_args(argv: &[String]) -> Option<Vec<String>> {
@@ -655,22 +673,41 @@ fn awww_args(config: &WallpaperConfig, path: &Path) -> Vec<String> {
     args
 }
 
-fn swaybg_args(config: &WallpaperConfig, ctx: &PlaceholderContext) -> Vec<String> {
-    let mut args = vec![
-        "-i".to_string(),
-        ctx.path.to_string_lossy().into_owned(),
-        "-m".to_string(),
-        config.mode.clone(),
-    ];
-    if let Some(output) = &ctx.output {
-        args.push("-o".to_string());
-        args.push(output.clone());
+/// Position of `-o OUTPUT` relative to the image and mode options.
+#[derive(Debug, Clone, Copy)]
+enum OutputOrder {
+    /// swaybg accepts the image/mode options first: `-i PATH -m MODE -o OUTPUT`.
+    AfterMode,
+    /// wally requires the output selector first: `-o OUTPUT -i PATH -m MODE`.
+    BeforeImage,
+}
+
+/// Build the shared command line for swaybg-compatible single-binary setters:
+/// `[-o OUTPUT] -i PATH -m MODE [-<color_flag> COLOR]`.
+fn swaybg_style_args(
+    config: &WallpaperConfig,
+    ctx: &PlaceholderContext,
+    color_flag: &str,
+    output_order: OutputOrder,
+) -> Vec<String> {
+    let output = ctx.output.as_deref();
+    let mut args = Vec::new();
+    if matches!(output_order, OutputOrder::BeforeImage) {
+        push_option(&mut args, "-o", output);
     }
-    if let Some(color) = &config.color {
-        args.push("-c".to_string());
-        args.push(color.clone());
+    args.push("-i".to_string());
+    args.push(ctx.path.to_string_lossy().into_owned());
+    args.push("-m".to_string());
+    args.push(config.mode.clone());
+    if matches!(output_order, OutputOrder::AfterMode) {
+        push_option(&mut args, "-o", output);
     }
+    push_option(&mut args, color_flag, config.color.as_deref());
     args
+}
+
+fn swaybg_args(config: &WallpaperConfig, ctx: &PlaceholderContext) -> Vec<String> {
+    swaybg_style_args(config, ctx, "-c", OutputOrder::AfterMode)
 }
 
 fn wally_args(config: &WallpaperConfig, ctx: &PlaceholderContext) -> Vec<String> {
@@ -678,23 +715,10 @@ fn wally_args(config: &WallpaperConfig, ctx: &PlaceholderContext) -> Vec<String>
     //   wally [-o OUTPUT] -i PATH -m MODE [-b COLOR]
     // Like swaybg it stays alive while the image is shown and is replaced by
     // the generic spawn-and-replace path (SIGTERM to older matching instances).
-    let mut args = Vec::new();
-    if let Some(output) = &ctx.output {
-        args.push("-o".to_string());
-        args.push(output.clone());
-    }
-    args.push("-i".to_string());
-    args.push(ctx.path.to_string_lossy().into_owned());
-    args.push("-m".to_string());
-    args.push(config.mode.clone());
-    if let Some(color) = &config.color {
-        // In wally, -c replaces the image with a solid colour; -b is the
-        // padding/background colour for fit/center modes, so map config.color
-        // to -b to keep the wallpaper image.
-        args.push("-b".to_string());
-        args.push(color.clone());
-    }
-    args
+    // In wally, -c replaces the image with a solid colour; -b is the
+    // padding/background colour for fit/center modes, so map config.color
+    // to -b to keep the wallpaper image.
+    swaybg_style_args(config, ctx, "-b", OutputOrder::BeforeImage)
 }
 
 fn wbg_args(config: &WallpaperConfig, ctx: &PlaceholderContext) -> Result<Vec<String>, String> {
@@ -997,6 +1021,17 @@ mod tests {
             wbg_args(&wbg_no_output, &no_output).unwrap(),
             vec!["/tmp/w.png"]
         );
+        // Without an output or colour, both setters share the same minimal
+        // `-i PATH -m MODE` shape.
+        let minimal = WallpaperConfig::default();
+        assert_eq!(
+            swaybg_args(&minimal, &no_output),
+            vec!["-i", "/tmp/w.png", "-m", "fill"]
+        );
+        assert_eq!(
+            wally_args(&minimal, &no_output),
+            vec!["-i", "/tmp/w.png", "-m", "fill"]
+        );
     }
 
     #[test]
@@ -1121,6 +1156,39 @@ mod tests {
             Some("wayland-1"),
             Some("/run/user/1000")
         ));
+    }
+
+    #[test]
+    fn process_identity_ignores_program_names_in_arguments() {
+        let proc = |pid: u32, comm: &str, argv: &[&str]| ProcInfo {
+            pid,
+            comm: comm.to_string(),
+            argv: argv.iter().map(|arg| (*arg).to_string()).collect(),
+            wayland_display: Some("wayland-0".to_string()),
+            runtime_dir: Some("/run/user/1000".to_string()),
+        };
+        // A program that merely names a wallpaper tool must never match it.
+        let man = proc(43, "man", &["man", "swaybg"]);
+        assert!(!process_is_program(&man, "swaybg"));
+        assert!(!program_identity(&man).contains(&"swaybg"));
+        let ssh = proc(44, "ssh", &["ssh", "host", "wbg"]);
+        assert!(!process_is_program(&ssh, "wbg"));
+        assert!(!program_identity(&ssh).contains(&"wbg"));
+        let shell_c = proc(45, "sh", &["sh", "-c", "swaybg -i wall.png"]);
+        assert!(!process_is_program(&shell_c, "swaybg"));
+        // Real binaries match by comm or by argv[0] basename.
+        let swaybg = proc(46, "swaybg", &["swaybg", "-i", "wall.png"]);
+        assert!(process_is_program(&swaybg, "swaybg"));
+        let wbg = proc(47, "wbg", &["/usr/bin/wbg", "-o", "DP-1", "wall.png"]);
+        assert!(process_is_program(&wbg, "wbg"));
+        // A shell running a script matches the script's basename in argv[1].
+        let bash_script = proc(
+            48,
+            "bash",
+            &["bash", "/tmp/fakebin/wally", "-i", "wall.png"],
+        );
+        assert!(process_is_program(&bash_script, "wally"));
+        assert!(!process_is_program(&bash_script, "swaybg"));
     }
 
     #[test]

@@ -1,131 +1,197 @@
 # Packaging and installation
 
-`foto` is a single Rust binary. A core build links only `libxkbcommon`, libc and libm; full builds additionally link `libdav1d` for AVIF. Optional external tools (`xdg-open`, a terminal, wallpaper backends) are detected at runtime.
+`foto` is a single Rust binary. The core build links only `libxkbcommon`, libc, and libm; full builds additionally link `libdav1d` for AVIF. Optional external tools (`xdg-open`, a terminal, wallpaper backends) are detected at runtime. This page covers build features, dependencies, every install channel, the installer's options, package contents, release packaging, and CI.
 
 ## Build features
 
-| Feature | Size | What it adds |
-| --- | ---: | --- |
-| default (core) | 4.70 MB | launcher, dmenu, images, wallpapers, filebrowser, window, ssh, combi, script modes |
-| `rasi` | 4.76 MB | Rofi `.rasi` themes and configs |
-| `config-kdl` | 4.74 MB | KDL config parser |
-| `svg-text` | 5.57 MB | SVG text and embedded raster images |
-| `codec-avif` | 5.17 MB | AVIF decoding through system `libdav1d` |
-| `codec-jxl` | 6.30 MB | JPEG XL decoding |
-| `full` | 7.74 MB | all of the above |
+| Feature | What it adds |
+| --- | --- |
+| default (core) | launcher, dmenu, images, wallpapers, filebrowser, window, ssh, combi, script |
+| `rasi` | Rofi `.rasi` themes and configs |
+| `config-kdl` | KDL config parser |
+| `svg-text` | SVG text and embedded raster images |
+| `codec-avif` | AVIF decoding through system `libdav1d` |
+| `codec-jxl` | JPEG XL decoding (pure Rust) |
+| `full` | all of the above |
 
-Packaging builds use `--features full`; the CI size guard applies to the core binary (`<= 6,000,000` bytes).
+Packaging builds use `--features full`. The CI size guard applies to the core release binary and fails above 6,000,000 bytes. Binary sizes are not fixed in this document because they change with code; run `scripts/bench.sh` or inspect the built artifact for current numbers.
 
 ## Dependencies
 
 **Runtime**
 
-- `libxkbcommon` and libc/libm
-- `libdav1d` for full builds (AVIF)
-- Optional: `xdg-utils` (filebrowser `xdg-open`), `foot` or another terminal for `$TERMINAL`, and one of `awww`/`swww`, `swaybg`, `wally`, `hyprpaper`, `wbg`, `mpvpaper` for wallpapers
+- `libxkbcommon.so.0` and libc/libm.
+- `libdav1d.so.7` for full builds (AVIF).
+- Optional: `xdg-utils` (filebrowser `xdg-open`), `foot` or another terminal for terminal launches, one of `awww`/`swww`, `swaybg`, `wally`, `hyprpaper`, `wbg`, `mpvpaper` for wallpapers, and an icon theme for application/file icons.
 
 **Build**
 
-- Rust 1.88 or newer (CI uses stable Rust)
-- `pkg-config`, C compiler
-- `libxkbcommon` development headers
-- `libdav1d` development headers for `codec-avif` / `full`
-- On Debian/Ubuntu: `pkg-config libxkbcommon-dev libwayland-dev libdav1d-dev`
+- Rust 1.88 or newer (CI uses stable Rust).
+- `pkg-config`, a C compiler.
+- `libxkbcommon` development headers.
+- `libdav1d` development headers for `codec-avif` / `full`.
+- On Debian/Ubuntu: `pkg-config libxkbcommon-dev libwayland-dev libdav1d-dev build-essential`.
 
-## Installation channels
+## Install channels
 
 ### Prebuilt releases
 
-Each release on the [Releases page](https://github.com/SONGOKU00mjk/foto/releases) publishes x86_64 Linux artifacts plus a `SHA256SUMS` file:
+Each release on the [Releases page](https://github.com/SONGOKU00mjk/foto/releases) publishes x86_64 Linux artifacts plus `SHA256SUMS`. Release assets are full-feature builds.
 
 | Asset | Format | Target |
 | --- | --- | --- |
 | `foto-<version>-1-x86_64.pkg.tar.zst` | Arch package | Arch, EndeavourOS, Manjaro, ... |
-| `foto_<version>-1_amd64.deb` | Debian package | Debian/Ubuntu with `libdav1d7` |
+| `foto_<version>-1_amd64.deb` | Debian package | Debian/Ubuntu with `libdav1d7` (for example Debian 13+ / Ubuntu 24.04+) |
 | `foto-<version>-1.x86_64.rpm` | RPM package | Fedora, RHEL, Rocky, Alma, ... |
 | `foto-<version>-x86_64-unknown-linux-gnu.tar.gz` | portable tarball | any glibc x86_64 system |
 
-Install manually after verifying the checksum:
+Manual install after verifying the checksum (`sha256sum -c SHA256SUMS --ignore-missing`):
 
 ```sh
 # Arch
-sudo pacman -U foto-0.1.1-1-x86_64.pkg.tar.zst
+sudo pacman -U foto-<version>-1-x86_64.pkg.tar.zst
 
-# Debian / Ubuntu (needs libdav1d7, e.g. Ubuntu 24.04+ / Debian 13+)
-sudo apt install ./foto_0.1.1-1_amd64.deb
+# Debian / Ubuntu
+sudo apt install ./foto_<version>-1_amd64.deb
 
 # Fedora / RHEL
-sudo dnf install ./foto-0.1.1-1.x86_64.rpm
+sudo dnf install ./foto-<version>-1.x86_64.rpm
 
-# Portable, no root
-tar -xzf foto-0.1.1-x86_64-unknown-linux-gnu.tar.gz
-install -Dm755 foto-0.1.1-x86_64-unknown-linux-gnu/foto ~/.local/bin/foto
+# Portable tarball (binary only)
+tar -xzf foto-<version>-x86_64-unknown-linux-gnu.tar.gz
+install -Dm755 foto-<version>-x86_64-unknown-linux-gnu/foto ~/.local/bin/foto
 ```
 
-### Installer (`scripts/install.sh`)
+For a portable install that also lays down the desktop entry, icons, docs, and Rofi examples, use the installer with `--method portable` (or `--user`).
+
+### One-line installer (`scripts/install.sh`)
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/SONGOKU00mjk/foto/main/scripts/install.sh | bash
 ```
 
-The installer detects the distribution from `/etc/os-release` and the CPU architecture, checks for the required runtime libraries, downloads the matching prebuilt asset from GitHub Releases into a temporary directory, verifies it against the release's `SHA256SUMS`, and installs it. It never clones the repository for a release install.
+The installer detects the distribution family from `/etc/os-release` and the architecture, chooses a channel, checks runtime libraries, downloads the matching release asset into a temporary directory, verifies it against `SHA256SUMS`, and installs it. Release installs never clone or compile.
 
-Before downloading, it checks for `libxkbcommon.so.0` and, for the full build, `libdav1d.so.7`. If either is missing it installs the runtime packages with the detected package manager: `pacman -S libxkbcommon dav1d`, `apt-get install libxkbcommon0 libdav1d7` (after `apt-get update`), `dnf install libxkbcommon dav1d`, `zypper` capabilities `libxkbcommon.so.0()(64bit)` / `libdav1d.so.7()(64bit)`, `xbps-install -Sy libxkbcommon dav1d`, `emerge x11-libs/libxkbcommon media-libs/dav1d`, `eopkg install libxkbcommon dav1d` or `apk add libxkbcommon dav1d`. Missing libraries are installed before the package or portable archive is installed; `--no-deps` skips this step. Package installs are also verified with `/usr/bin/foto --version` afterwards.
+Before downloading, it checks for `libxkbcommon.so.0` and, for full builds, `libdav1d.so.7`. If a library is missing, it installs the runtime packages with the detected package manager: `pacman -S --needed --noconfirm`, `apt-get update` + `apt-get install -y`, `dnf install -y`, `zypper --non-interactive install`, `xbps-install -Sy`, `emerge --noreplace --ask=n`, `eopkg install -y`, or `apk add --no-cache`. This applies to `--user` too (it may call `sudo` for libraries). After package installs, the installer verifies `/usr/bin/foto --version` and repairs missing runtime libraries if needed.
 
-| Distribution family | Release path |
+| Distribution family | Default release path |
 | --- | --- |
-| Arch, EndeavourOS, Manjaro, ... | Arch package with `pacman -U` |
-| Debian/Ubuntu/Mint/Pop!_OS, ... | `.deb` with `apt-get install ./...` (or `dpkg -i`) |
-| Fedora/RHEL/Rocky/Alma, ... | `.rpm` with `dnf install ./...` (or `rpm -U`) |
-| other glibc x86_64 systems | portable tarball installed under `--prefix` (default `~/.local`) |
+| Arch, EndeavourOS, Manjaro, ... | Arch package with `pacman -U --noconfirm` |
+| Debian/Ubuntu/Mint/Pop!_OS, ... | `.deb` with `apt-get install -y` (or `dpkg -i`) |
+| Fedora/RHEL/Rocky/Alma, ... | `.rpm` with `dnf install -y` (or `yum`/`rpm`) |
+| other glibc x86_64 (openSUSE, Void, ...) | portable tarball installed under `--prefix` (default `~/.local`) |
 | NixOS | `nix profile install` from the flake |
-| fallback (non-x86_64, `--core`, `--from-source`, `--no-release`, or failed dependency/download/install) | local Arch package or Cargo source build |
+| fallback (non-x86_64, `--core`, `--from-source`, `--no-release`, or a failed release install in auto mode) | local Arch package or Cargo source build |
 
-Source builds install the needed build dependencies, ensure Rust via `rustup` when needed, fall back to `--features rasi,config-kdl,svg-text` when `libdav1d` headers are unavailable, and write a starter config to `~/.config/foto/config.toml` when none exists. Package installs copy the starter config from `/usr/share/doc/foto/config.example.toml`; portable installs use the example from the archive.
+Channel selection in `--method auto`: NixOS with `nix` uses Nix; `--user` prefers the portable release; Arch + `pacman` uses the Arch package; Debian + `apt-get`/`dpkg` uses the deb; Fedora + `dnf`/`rpm` uses the rpm; another x86_64 glibc system (not Alpine/Nix/musl) uses the portable tarball; everything else builds from source. `--method auto --no-release` uses a local Arch package when one exists in the checkout, otherwise source.
 
-Useful options:
+A release can be used only when releases are enabled, features are `full`, no `--package` is set, the machine is x86_64, and the channel is `arch`, `deb`, `rpm`, or `portable` (portable is not used on Alpine, NixOS, or musl). An explicit `--method deb|rpm|portable` without a usable release is an error; `--method arch` can install a local Arch package and `--method nix` uses the flake. Auto mode falls back to the local package/source path. If a release install fails in auto mode, the installer warns and falls back to source/local.
 
-- `--user` — install the portable release under `~/.local` without root (may still call `sudo` to install missing runtime libraries; falls back to a user-local source build if no release is available).
-- `--method auto|arch|deb|rpm|portable|nix|cargo` — force a channel.
-- `--prefix DIR` — install root for portable/Cargo installs (default `~/.local`).
-- `--release-version VERSION` or `FOTO_VERSION=VERSION` — download a specific release.
-- `--no-release` — skip Releases; use a local Arch package from `dist/` or build from source.
-- `--core`, `--no-deps` (skip runtime and build dependency installation), `--no-config`, `--from-source`, `--package PATH`, `--repo URL`, `--yes`, `--dry-run`.
-- `FOTO_RELEASE_BASE_URL` — override the release asset base URL (mirrors, local testing).
-- `FOTO_SRC_DIR=/path/to/checkout` — use an existing checkout for source/local builds.
+Source installs: use the script's own checkout (running `scripts/install.sh` from a checkout), or `FOTO_SRC_DIR`, or fetch from `--repo`/`FOTO_REPO_URL` via `git clone` or the archive tarball; install build dependencies unless `--no-deps`; ensure Rust ≥ 1.88 (installing stable via `rustup` when needed, or failing if `FOTO_SKIP_RUSTUP=1`); if `libdav1d` headers are unavailable, fall back to `--features rasi,config-kdl,svg-text` (no AVIF); build with `cargo install --path ROOT --locked --root PREFIX --force`; and verify the installed binary. `--core` builds without optional features.
 
-`--dry-run` prints the runtime-dependency plan, exact asset URL, checksum step, install command and fallback without downloading or cloning. Run `scripts/install.sh --help` for every option.
+A starter config is written to `$XDG_CONFIG_HOME/foto/config.toml` when none exists (unless `--no-config`). The template comes from the checkout/portable archive, or from `/usr/share/doc/foto/config.example.toml` for package installs.
+
+#### Options
+
+Run `scripts/install.sh --help` for the canonical list.
+
+| Option | Effect |
+| --- | --- |
+| `--method auto\|arch\|deb\|rpm\|portable\|nix\|cargo` | Force an install channel (default `auto`). |
+| `--user` | Prefer the portable release under `~/.local` without root (may still call `sudo` for missing runtime libraries). Falls back to a local/source install where no portable release applies. |
+| `--prefix DIR` | Install root for portable and Cargo installs (default `~/.local`; env `FOTO_PREFIX`). |
+| `--core` | Build core features from source (release assets are full; in auto mode this selects the Cargo channel). |
+| `--no-release` | Skip GitHub Releases; use a local Arch package or build from source (env `FOTO_NO_RELEASE=1`). |
+| `--release-version VERSION` | Release version to download (default is `DEFAULT_VERSION` in the script; env `FOTO_VERSION`). |
+| `--package PATH` | Install this local Arch package directly (Arch family only; no download, no source fetch). |
+| `--repo URL` | Source repository and GitHub release slug (env `FOTO_REPO_URL`). |
+| `--no-deps` | Do not install runtime or build system dependencies. Missing runtime libraries produce a warning and the install plan continues; package managers install their declared dependencies, and a portable/package binary is still verified afterward (so a truly missing library can still fail the install). Source builds skip build-dependency installation and may fail if headers/tools are absent. |
+| `--no-config` | Do not create a starter `~/.config/foto/config.toml`. |
+| `--from-source` | Alias for `--method cargo`. |
+| `--dry-run` | Print the plan without downloading, cloning, fetching, invoking a package manager, or changing files. |
+| `--help`, `-h` | Show help. |
+
+Removed options: `--yes` / `-y` (package manager commands are always non-interactive) and `--full` (full features are the default for releases and source builds; use `--core` for a core source build). Both are rejected as unknown options with status 2.
+
+**What `--dry-run` does and does not do:**
+
+- It prints the detected family, chosen method, release URL or local package, exact install command, and fallback note; it does not download the asset, does not write to `~/.config`, and does not run `git`, `curl`, or a package manager.
+- For source builds it prints the fetch plan (`git clone --depth 1` / archive fallback) and a Cargo install plan using the placeholder checkout `/tmp/foto-dry-run-placeholder`, without cloning or fetching. Rust version checks still run against local `rustc`.
+- For `--package`, it validates the file/family/method, selects the Arch plan, prints the `pacman -U` command, and does not fetch or build.
+- With `--no-deps` and missing runtime libraries, it warns and keeps the selected prebuilt plan instead of falling back to Cargo.
+- It still prints package-manager commands that would install runtime libraries, and may invoke read-only checks such as `ldconfig`, `pkg-config`, and `uname`.
+
+`--package PATH` details: with `auto`, the method becomes `arch`; the family must be Arch-like and the method must be `arch`; the file must exist. Errors exit with status 2 and explain the mismatch. When accepted, the installer installs the package directly and does not run the release download or source resolution. It still runs the runtime-dependency check (including the `--no-deps` warning) and verifies `/usr/bin/foto --version` after `pacman -U`, repairing missing runtime libraries when needed.
+
+Environment overrides: `FOTO_VERSION`, `FOTO_RELEASE_BASE_URL`, `FOTO_REPO_URL`, `FOTO_SRC_DIR`, `FOTO_OS_RELEASE_FILE`, `FOTO_PREFIX`, `FOTO_SKIP_RUSTUP=1`, `FOTO_NO_RELEASE=1`. `FOTO_RELEASE_BASE_URL` accepts an `http(s)://`, `file://`, or absolute path base URL (useful for mirrors and local testing). `FOTO_OS_RELEASE_FILE` overrides `/etc/os-release` (used by the installer tests).
+
+### Package and portable contents
+
+System packages (Arch, deb, rpm) install:
+
+| Path | Contents |
+| --- | --- |
+| `/usr/bin/foto` | The binary. |
+| `/usr/share/applications/foto.desktop` | Desktop entry (`Exec=foto`, `Icon=foto`, `Terminal=false`, `Categories=Utility;RasterGraphics;FileTools;`). |
+| `/usr/share/icons/hicolor/{32x32,64x64,128x128,256x256,512x512}/apps/foto.png` | Light icon sizes (32–256 from `assets/logo/foto-icon-<size>.png`; 512 from `foto-icon-light.png`). |
+| `/usr/share/licenses/foto/LICENSE` | GPL-3.0-or-later. |
+| `/usr/share/licenses/foto/JetBrainsMonoNerdFont-OFL.txt` | Embedded font license. |
+| `/usr/share/doc/foto/README.md`, `LICENSE`, `config.example.toml`, `config.example.kdl` | Hub, license copy (so `../LICENSE` links resolve), and config examples. |
+| `/usr/share/doc/foto/docs/` | All documentation, including `BRAND.md`, `COMPATIBILITY.md`, `PACKAGING.md`, guides, and `screenshots/`. |
+| `/usr/share/doc/foto/assets/logo/` | Logo/icon sources and derived files, so README image links resolve. |
+| `/usr/share/doc/foto/assets/fonts/` | Embedded font subset and its OFL license (for docs links and notices). |
+| `/usr/share/doc/foto/examples/rofi/` | Sample Rofi config and Nord theme. |
+| `/usr/share/doc/foto/examples/modi-demo.sh` | Sample script mode (Arch/deb/rpm). |
+| `/usr/share/doc/foto/scripts/modi-demo.sh` | Same sample at the path referenced by `docs/scripting.md` (all package layouts). |
+| `/usr/share/doc/foto/packaging/foto.desktop` | Source copy of the desktop entry, so the `../packaging/foto.desktop` link in `docs/BRAND.md` resolves (all package layouts). |
+| `/usr/share/doc/foto/install.sh` | A copy of the installer for offline/reference use (Arch/deb/rpm). |
+
+The Nix derivation installs the desktop entry, the same hicolor icons, README/config examples, `LICENSE`, docs, logo assets, font assets, Rofi examples, `scripts/modi-demo.sh`, and `packaging/foto.desktop` under the docs tree into its output prefix, plus `LICENSE` and the font OFL under `share/licenses/foto/`. It does not install `examples/modi-demo.sh` or `install.sh`.
+
+Portable installer (`--method portable` or `--user`) installs under `--prefix` (default `~/.local`):
+
+- `$PREFIX/bin/foto`
+- `$PREFIX/share/applications/foto.desktop`
+- `$PREFIX/share/icons/hicolor/{32,64,128,256,512}x{...}/apps/foto.png` when the archive contains them
+- `$PREFIX/share/doc/foto/{README.md,LICENSE,config.example.toml,config.example.kdl,docs/,assets/logo/,assets/fonts/,scripts/modi-demo.sh,packaging/foto.desktop,examples/rofi/}`
+- `$PREFIX/share/licenses/foto/LICENSE`
+
+The release tarball itself contains the binary, `README.md`, `LICENSE`, both config examples, `docs/`, `assets/logo/`, `assets/fonts/`, `packaging/foto.desktop`, `scripts/modi-demo.sh`, and `examples/rofi/`.
+
+Manifest files: `packaging/arch/PKGBUILD`, `packaging/nfpm.yaml` (deb/rpm), `packaging/nix/default.nix`, and `packaging/foto.desktop`.
 
 ### Building the Arch package locally
 
-`packaging/arch/PKGBUILD` builds the full feature set; `scripts/package-arch.sh` stages a source tarball, runs `makepkg` in a temporary directory and copies the result to `dist/`:
+`packaging/arch/PKGBUILD` builds with `--features full`; `scripts/package-arch.sh` stages a source tarball, runs `makepkg` in a temporary directory, and copies the result to `dist/`:
 
 ```sh
 ./scripts/package-arch.sh
 (cd dist && sha256sum -c SHA256SUMS)
-sudo pacman -U dist/foto-0.1.1-1-x86_64.pkg.tar.zst
+sudo pacman -U dist/foto-<version>-1-x86_64.pkg.tar.zst
 ```
 
-The package installs `/usr/bin/foto`, the license, configuration examples, documentation, Rofi examples and the sample modi script under `/usr/share/doc/foto/`. Dependencies: `libxkbcommon`, `dav1d`; optional: `xdg-utils`, `foot`, `awww`, `swaybg`, `wally`, `wbg`, `mpvpaper`.
+Runtime dependencies: `libxkbcommon`, `dav1d`; optional: `xdg-utils`, `foot`, `awww`, `swaybg`, `wally`, `wbg`, `mpvpaper`.
 
 ### Cargo
 
 ```sh
 cargo install --git https://github.com/SONGOKU00mjk/foto --locked --features full
+# or from a checkout:
+cargo install --path . --locked --features full
 ```
 
-Use `cargo install --path . --locked --features full` from a checkout. Omit `--features full` for the smaller core build.
+Omit `--features full` for the smaller core build. The installer's Cargo channel uses `--root "$PREFIX"` and the locked dependency graph.
 
 ### Nix
 
-`flake.nix` exposes `packages.<system>.foto` (and `default`) and `apps.default` for x86_64-linux and aarch64-linux; `packaging/nix/default.nix` contains the derivation.
+`flake.nix` exposes `packages.<system>.foto` (and `default`) and `apps.default` for `x86_64-linux` and `aarch64-linux`; `packaging/nix/default.nix` contains the derivation.
 
 ```sh
 nix profile install github:SONGOKU00mjk/foto
 nix build github:SONGOKU00mjk/foto
 ```
 
-CI validates the Rust build and does not build the Nix expressions; the flake and derivation are provided as a convenience. The derivation uses `doCheck = false` because the build sandbox has no Wayland session or desktop fonts.
+CI validates the Rust build and does **not** build the Nix expressions; the flake and derivation are provided as a convenience. The derivation builds with `full`, uses `doCheck = false` (the build sandbox has no Wayland session or desktop fonts; tests run in CI), and installs the desktop entry, icons, docs, logo, Rofi examples, and licenses. Update `packaging/nix/default.nix` when build features, dependencies, or installed assets change.
 
 ### From source
 
@@ -134,101 +200,75 @@ cargo build --release --locked --features full
 sudo install -Dm755 target/release/foto /usr/local/bin/foto
 ```
 
+For a user-local source install with dependency/rustup handling and docs/desktop assets, use `scripts/install.sh --from-source` (or `--user`). For the full build you need `libxkbcommon` and `libdav1d` headers; without `libdav1d`, build with `--features rasi,config-kdl,svg-text` as the installer does.
+
 ## Compositor integration
 
-Bind a key to `foto` and start a wallpaper backend from your compositor session. `foto` itself is single-shot and does not stay resident.
+`foto` is single-shot and does not stay resident. Bind a key to `foto` or a mode, and start your wallpaper daemon/setter from the compositor session. Sway, Hyprland, Niri, River 0.2.x, and Labwc startup snippets (including wally/awww/swww examples) live in [Wallpapers](wallpapers.md#compositor-startup-snippets).
 
-**Sway**
-
-```sway
-bindsym $mod+d exec foto
-bindsym $mod+Shift+d exec foto --show images
-exec_always --no-startup-id wally -i ~/Pictures/wallpaper.png
-```
-
-**Hyprland**
-
-```ini
-bind = SUPER, D, exec, foto
-bind = SUPER SHIFT, D, exec, foto --show images
-exec-once = wally -i ~/Pictures/wallpaper.png
-```
-
-**Niri**
-
-```kdl
-binds {
-    Mod+D { spawn "foto"; }
-    Mod+Shift+D { spawn "foto" "--show" "images"; }
-}
-spawn-at-startup "wally" "-i" "/home/me/Pictures/wallpaper.png"
-```
-
-**River (0.2.x)**
+Minimal bindings:
 
 ```sh
-riverctl map normal Super D spawn foto
-riverctl map normal Super+Shift D spawn foto --show images
-wally -i ~/Pictures/wallpaper.png &
+foto                     # application launcher
+foto --show images       # image/wallpaper browser
+foto wallpaper DIR       # picker on a folder
+foto wallpaper FILE      # apply one file directly
 ```
 
-**Labwc**
-
-```xml
-<keybind key="A-d"><action name="Execute" command="foto"/></keybind>
-<keybind key="A-S-d"><action name="Execute" command="foto --show images"/></keybind>
-```
-
-To keep wally running as a session component, add the same command to your compositor startup, systemd user service, or autostart file. `foto` can also spawn a replacement wallpaper process itself when you confirm an image in `images`/`wallpaper` mode.
+The desktop entry `foto.desktop` uses `Exec=foto`, so launchers and application menus can start the default mode.
 
 ## Building release assets
 
 `scripts/package-release.sh` builds every artifact published on the Releases page into `target/release-assets/`:
 
-- Arch package from `scripts/package-arch.sh` (also refreshed in `dist/`)
-- portable tarball `foto-<version>-x86_64-unknown-linux-gnu.tar.gz`
-- `.deb` and `.rpm` built with [nfpm](https://nfpm.goreleaser.com/) from `packaging/nfpm.yaml`
-- `SHA256SUMS` covering all of the above
+- Arch package from `scripts/package-arch.sh` (also refreshed in `dist/`),
+- portable tarball `foto-<version>-x86_64-unknown-linux-gnu.tar.gz`,
+- `.deb` and `.rpm` built with [nfpm](https://nfpm.goreleaser.com/) from `packaging/nfpm.yaml`,
+- `SHA256SUMS` covering all of the above (not itself).
 
-The script reads the version from `Cargo.toml` and verifies that it matches `DEFAULT_VERSION` in `scripts/install.sh`. nfpm 2.x is downloaded into `target/nfpm/` when missing; override with `NFPM=/path/to/nfpm`.
+The script reads the version from `Cargo.toml` and verifies that it matches `DEFAULT_VERSION` in `scripts/install.sh`; it does not check `PKGBUILD` or the Nix derivation, so update those when bumping the version. nfpm 2.x is downloaded into `target/nfpm/` when missing; override with `NFPM=/path/to/nfpm` or `NFPM_VERSION`.
 
 ```sh
 ./scripts/package-release.sh
-# then publish the tag and assets
-git tag -a v0.1.1 -m "foto 0.1.1"
+# then publish the tag and assets, for example:
+git tag -a v<version> -m "foto <version>"
 git push origin main --tags
-gh release create v0.1.1 target/release-assets/* --title "foto 0.1.1" --generate-notes
+gh release create v<version> target/release-assets/* --title "foto <version>" --generate-notes
 ```
 
-Package metadata in `packaging/nfpm.yaml` declares `GPL-3.0-or-later` and the runtime dependencies: `libxkbcommon0` + `libdav1d7` for Debian packages and `libxkbcommon` + `dav1d` for RPM packages. Arch package metadata lives in `packaging/arch/PKGBUILD`.
+`packaging/nfpm.yaml` declares `GPL-3.0-or-later`; Debian packages depend on `libxkbcommon0` + `libdav1d7`, RPM packages on `libxkbcommon` + `dav1d`. Arch metadata lives in `packaging/arch/PKGBUILD`.
 
-## Testing and benchmarks
+## Testing
 
 ```sh
-./scripts/ci.sh                 # fmt, clippy (core + full), tests, core size guard
-cargo test                      # 145 core tests
-cargo test --features full      # 157 tests with all features
-python3 scripts/compat-smoke.py # 35 Rofi/Fuzzel/adapter compatibility scenarios
-./scripts/bench.sh              # launcher/input/image timings (see script for fixtures)
+./scripts/ci.sh                 # installer tests, fmt, clippy, tests, release build, size guard
+./scripts/test-install.sh       # offline installer tests only
+cargo test --locked             # core unit tests
+cargo test --locked --features full
+./scripts/smoke-install.sh target/release/foto   # basic installed binary smoke (live dmenu when possible)
+python3 scripts/compat-smoke.py # live Rofi/Fuzzel/adapter smoke suite (needs Wayland)
 ```
 
-The CI workflow runs on Ubuntu and installs `pkg-config`, `libxkbcommon-dev`, `libwayland-dev` and `libdav1d-dev` before running `scripts/ci.sh`.
+`scripts/ci.sh` runs the installer test script first, then formatting, clippy for core and full, tests for core and full, a core release build, and the 6 MB guard. The GitHub Actions workflow on Ubuntu installs `pkg-config`, `libxkbcommon-dev`, `libwayland-dev`, and `libdav1d-dev` before running it. The live compatibility suite and benchmarks are manual; see [Development](development.md) for what they cover and how to run them. Test counts are intentionally not pinned here; the scripts print their own totals.
 
 ## Repository layout
 
 | Path | Purpose |
 | --- | --- |
-| `src/` | Rust implementation: Wayland client, renderer, modes, media, wallpaper adapters, `rasi` and KDL parsers |
-| `examples/` | Benchmark, virtual input helpers and sample Rofi config/theme |
-| `packaging/`, `flake.nix` | Arch PKGBUILD and Nix derivation/flake |
-| `scripts/` | Installer, Arch packager, CI, compatibility smoke suite, benchmark and demo scripts |
-| `dist/` | Prebuilt Arch package and `SHA256SUMS` used by the one-line installer on Arch |
-| `docs/` | Compatibility and packaging documentation, screenshots |
-| `config.example.toml`, `config.example.kdl` | Annotated configuration reference |
-| `assets/fonts/` | Embedded JetBrainsMono Nerd Font subset and OFL license |
-| `assets/logo/` | Logo lockup, icon sizes, favicon and original source artwork; see `docs/BRAND.md` |
-| `tests/fixtures/` | Tiny PNG/AVIF/JXL fixtures for codec tests |
+| `src/` | Rust implementation: Wayland client, renderer, modes, media engine, wallpaper adapters, `rasi` and KDL parsers. |
+| `examples/` | Benchmark, virtual keyboard/pointer helpers, and sample Rofi config/theme. |
+| `packaging/` | Arch PKGBUILD, nfpm config (deb/rpm), Nix derivation, and `foto.desktop`. |
+| `flake.nix` | Nix flake exposing the package for x86_64/aarch64 Linux. |
+| `scripts/` | Installer, offline installer tests, Arch/release packagers, CI, compatibility smoke, benchmark, demo, and install smoke scripts. |
+| `dist/` | Prebuilt Arch package and `SHA256SUMS` used by the installer's local-package fallback. |
+| `docs/` | Guides, reference, brand, screenshots. |
+| `config.example.toml`, `config.example.kdl` | Annotated configuration reference (validated by tests). |
+| `assets/fonts/` | Embedded JetBrainsMono Nerd Font subset and OFL license. |
+| `assets/logo/` | Logo lockup, icon sizes, favicon, and original source artwork; see [Brand](BRAND.md). |
+| `assets/logo/source/` | Original artwork for regenerating logo assets. |
+| `contrib/niri-rice/` | Optional Niri desktop theme/animation/wallpaper bundle built around foto. |
+| `tests/fixtures/` | Tiny PNG/AVIF/JXL fixtures for codec tests. |
 
 ## License and third-party notices
 
-`foto` is licensed under `GPL-3.0-or-later`; see [LICENSE](../LICENSE). The embedded JetBrainsMono Nerd Font subset is licensed under the SIL Open Font License, included at `assets/fonts/JetBrainsMonoNerdFont-OFL.txt`.
+`foto` is licensed under `GPL-3.0-or-later`; see [LICENSE](../LICENSE). The embedded JetBrainsMono Nerd Font subset is licensed under the SIL Open Font License, included at `assets/fonts/JetBrainsMonoNerdFont-OFL.txt`. Logo artwork is part of the project and distributed under `GPL-3.0-or-later` ([Brand](BRAND.md)).

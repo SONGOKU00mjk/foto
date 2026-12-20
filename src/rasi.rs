@@ -81,49 +81,51 @@ struct Rule {
 }
 
 fn strip_comments(input: &str) -> String {
-    let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
-    let mut index = 0usize;
-    let mut in_string: Option<u8> = None;
-    while index < bytes.len() {
-        let byte = bytes[index];
+    let mut chars = input.chars().peekable();
+    let mut in_string: Option<char> = None;
+    while let Some(ch) = chars.next() {
         if let Some(quote) = in_string {
-            out.push(byte as char);
-            if byte == b'\\' && index + 1 < bytes.len() {
-                index += 1;
-                out.push(bytes[index] as char);
-            } else if byte == quote {
+            out.push(ch);
+            if ch == '\\' {
+                if let Some(escaped) = chars.next() {
+                    out.push(escaped);
+                }
+            } else if ch == quote {
                 in_string = None;
             }
-            index += 1;
             continue;
         }
-        if byte == b'"' || byte == b'\'' {
-            in_string = Some(byte);
-            out.push(byte as char);
-            index += 1;
+        if ch == '"' || ch == '\'' {
+            in_string = Some(ch);
+            out.push(ch);
             continue;
         }
-        if byte == b'/' && index + 1 < bytes.len() {
-            if bytes[index + 1] == b'*' {
-                index += 2;
-                while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/')
-                {
-                    index += 1;
+        if ch == '/' {
+            if chars.peek() == Some(&'*') {
+                chars.next();
+                let mut prev = '\0';
+                for next in chars.by_ref() {
+                    if prev == '*' && next == '/' {
+                        break;
+                    }
+                    prev = next;
                 }
-                index = (index + 2).min(bytes.len());
                 out.push(' ');
                 continue;
             }
-            if bytes[index + 1] == b'/' {
-                while index < bytes.len() && bytes[index] != b'\n' {
-                    index += 1;
+            if chars.peek() == Some(&'/') {
+                chars.next();
+                for next in chars.by_ref() {
+                    if next == '\n' {
+                        out.push('\n');
+                        break;
+                    }
                 }
                 continue;
             }
         }
-        out.push(byte as char);
-        index += 1;
+        out.push(ch);
     }
     out
 }
@@ -511,25 +513,35 @@ fn selector_variants(selector: &str) -> Vec<String> {
 }
 
 fn prop_for(rules: &[Rule], selectors: &[&str], names: &[&str]) -> Option<String> {
-    let wants: Vec<String> = selectors
+    // `selectors` is ordered most-specific first. A rule matching an earlier
+    // selector beats rules that only match later ones; equal specificity is
+    // resolved by rule order, with the later rule winning.
+    let wants: Vec<(usize, Vec<String>)> = selectors
         .iter()
-        .flat_map(|selector| selector_variants(selector))
+        .enumerate()
+        .map(|(priority, selector)| (priority, selector_variants(selector)))
         .collect();
-    let mut result = None;
+    let mut best: Option<(usize, String)> = None;
     for rule in rules {
-        if rule
-            .selectors
-            .iter()
-            .any(|selector| wants.contains(selector))
-        {
-            for (prop, value) in &rule.props {
-                if names.iter().any(|name| name == prop) {
-                    result = Some(value.clone());
-                }
+        let Some(priority) = wants.iter().find_map(|(priority, variants)| {
+            rule.selectors
+                .iter()
+                .any(|selector| variants.iter().any(|variant| variant == selector))
+                .then_some(*priority)
+        }) else {
+            continue;
+        };
+        for (prop, value) in &rule.props {
+            if names.iter().any(|name| name == prop)
+                && best
+                    .as_ref()
+                    .is_none_or(|(best_priority, _)| priority <= *best_priority)
+            {
+                best = Some((priority, value.clone()));
             }
         }
     }
-    result
+    best.map(|(_, value)| value)
 }
 
 fn parse_rules(content: &str, warnings: &mut Vec<String>) -> (Vec<Rule>, HashMap<String, String>) {
@@ -1428,5 +1440,82 @@ mod tests {
             .iter()
             .any(|warning| warning.contains("not found")));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn strip_comments_preserves_non_ascii_and_quoted_markers() {
+        let input = "// línea comentada\n@import \"thèmes/日本語.rasi\";\n/* bloque 日本 */\nwindow { font: \"Noto Sans 日本語 14\"; /* ünï */ background-color: #101010; } // final\n";
+        let stripped = strip_comments(input);
+        assert!(stripped.contains("@import \"thèmes/日本語.rasi\";"));
+        assert!(stripped.contains("font: \"Noto Sans 日本語 14\";"));
+        assert!(stripped.contains("background-color: #101010;"));
+        assert!(!stripped.contains("comentada"));
+        assert!(!stripped.contains("bloque"));
+        assert!(!stripped.contains("final"));
+        let quoted = strip_comments("window { font: \"A // B /* C */ 日本\"; }");
+        assert_eq!(quoted, "window { font: \"A // B /* C */ 日本\"; }");
+    }
+
+    #[test]
+    fn loads_non_ascii_import_and_font() {
+        let dir = temp_dir("non-ascii");
+        fs::write(dir.join("thèmes.rasi"), "@define-color bg #123456;\n").unwrap();
+        let main = dir.join("main.rasi");
+        fs::write(
+            &main,
+            "/* thème 日本語 */\n@import \"thèmes.rasi\";\nwindow { background-color: @bg; font: \"Noto Sans 日本語 14\"; }\n",
+        )
+        .unwrap();
+        let loaded = load_theme_with_cache_dir(&main, &dir.join("cache")).unwrap();
+        assert_eq!(
+            loaded.theme.background,
+            Some(Color::parse("#123456").unwrap())
+        );
+        assert_eq!(loaded.theme.font.as_deref(), Some("Noto Sans 日本語"));
+        assert_eq!(loaded.theme.font_size, Some(14.0));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn specific_selectors_beat_later_wildcards() {
+        let mut warnings = Vec::new();
+        let theme = parse_theme(
+            r#"
+            * { background-color: #111111; text-color: #aaaaaa; font: "Wildcard 15"; }
+            window { background-color: #222222; }
+            element selected { background-color: #444444; }
+            * { background-color: #333333; }
+            "#,
+            &mut warnings,
+        );
+        // `window` and `element selected` win over the trailing wildcard.
+        assert_eq!(theme.background, Some(Color::parse("#222222").unwrap()));
+        assert_eq!(
+            theme.selection_background,
+            Some(Color::parse("#444444").unwrap())
+        );
+        assert_eq!(theme.foreground, Some(Color::parse("#aaaaaa").unwrap()));
+        assert_eq!(theme.font.as_deref(), Some("Wildcard"));
+        assert_eq!(theme.font_size, Some(15.0));
+    }
+
+    #[test]
+    fn equal_specificity_uses_later_rule() {
+        let mut warnings = Vec::new();
+        let theme = parse_theme(
+            r#"
+            window { background-color: #111111; }
+            window { background-color: #222222; }
+            * { background-color: #333333; }
+            element selected { background-color: #444444; }
+            element selected { background-color: #555555; }
+            "#,
+            &mut warnings,
+        );
+        assert_eq!(theme.background, Some(Color::parse("#222222").unwrap()));
+        assert_eq!(
+            theme.selection_background,
+            Some(Color::parse("#555555").unwrap())
+        );
     }
 }

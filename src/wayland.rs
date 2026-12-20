@@ -2,6 +2,7 @@
 
 use crate::app::{App, DmenuItem, Outcome, Selection};
 use crate::config::{Anchor, Colors, CommandTemplate, ImagesConfig, Layout, Margins};
+use crate::dmenu::DmenuBatch;
 use crate::entry::{Action, Entry, ModeId};
 use crate::keybind::{self, Action as KeyAction, Chord, Key as ChordKey, Mods};
 use crate::media::scheduler::{ThumbResult, ThumbScheduler};
@@ -171,6 +172,9 @@ pub struct Runtime {
     script_rx: Option<mpsc::Receiver<Result<ScriptOutput, String>>>,
     script_kind: Option<ScriptRequestKind>,
     script_last_info: Option<String>,
+    /// Opaque state from the script's `data` header, exported to every
+    /// subsequent invocation as ROFI_DATA/FOTO_DATA.
+    script_data: Option<String>,
 }
 
 impl Runtime {
@@ -247,6 +251,7 @@ impl Runtime {
             script_rx: None,
             script_kind: None,
             script_last_info: None,
+            script_data: None,
         })
     }
 
@@ -680,25 +685,12 @@ impl Runtime {
     }
 
     fn apply_input(&mut self, input: &KeyInput) -> bool {
-        // In the filebrowser, Left at an empty prompt navigates to the parent
-        // directory instead of moving the selection.
-        if self.app.mode == ModeId::Filebrowser && self.app.input.is_empty() {
-            if let Some(chord) = input.chord {
-                if chord.key == ChordKey::Left
-                    && !input.mods.ctrl
-                    && !input.mods.alt
-                    && !input.mods.super_
-                {
-                    if let Some(parent) = self.app.parent_directory() {
-                        self.navigate(parent);
-                        return true;
-                    }
-                }
-            }
-        }
         if let Some(chord) = input.chord {
             if let Some(action) = self.app.keymap.action_for(&chord) {
                 match action {
+                    // Inspect-only actions (h/j/k/l/t by default) fall through
+                    // to ordinary text input when the inspect view is inactive.
+                    action if action.is_inspect_only() && !self.app.inspect_active() => {}
                     KeyAction::Inspect if !self.app.supports_inspect() => {
                         // Fall through to text input so Space can be typed.
                     }
@@ -723,9 +715,7 @@ impl Runtime {
                             if let KeyAction::Custom(number) = action {
                                 self.finish(selection, 9 + number as i32);
                             }
-                        } else if self.app.mode == ModeId::Images
-                            || self.app.mode == ModeId::Filebrowser
-                        {
+                        } else if self.app.mode.is_browser() {
                             // Run configured custom image action slots in place,
                             // keeping the browser open.
                             if let KeyAction::Custom(number) = action {
@@ -754,6 +744,14 @@ impl Runtime {
                         self.handle_script_accept();
                         return true;
                     }
+                    KeyAction::AcceptTerminal
+                        if self.app.mode == ModeId::Script && !self.app.multi_select =>
+                    {
+                        // AcceptTerminal otherwise acts like Accept; in script
+                        // mode Accept may invoke the custom-input callback.
+                        self.handle_script_accept();
+                        return true;
+                    }
                     _ => {
                         let outcome = self.app.handle_action(action);
                         self.dirty = true;
@@ -769,65 +767,10 @@ impl Runtime {
             }
         }
 
-        // Shift+Enter toggles a multi-select mark; elsewhere Shift+Enter acts
-        // like Enter when the chord was not explicitly bound.
-        if let Some(chord) = input.chord {
-            if chord.key == ChordKey::Enter && input.mods.shift {
-                if self.app.multi_select {
-                    self.app.toggle_mark_current();
-                    self.dirty = true;
-                    return true;
-                } else if self.app.keymap.action_for(&chord).is_none() {
-                    // In `run` mode (and for run entries combined in combi)
-                    // Shift+Enter runs the executable in a terminal; elsewhere
-                    // it behaves like Enter.
-                    let run_entry = self.app.mode == ModeId::Run
-                        || (self.app.mode == ModeId::Combi
-                            && self
-                                .app
-                                .selected_entry()
-                                .is_some_and(|entry| entry.origin == ModeId::Run));
-                    let outcome = if run_entry {
-                        self.app.accept_terminal()
-                    } else {
-                        self.app.handle_action(KeyAction::Accept)
-                    };
-                    self.dirty = true;
-                    match outcome {
-                        Outcome::Continue => {}
-                        Outcome::Accept(selection) => self.finish(selection, 0),
-                        Outcome::Navigate(path) => self.navigate(path),
-                        Outcome::Cancel => self.cancel(),
-                    }
-                    return true;
-                }
-            }
-        }
-
+        // Inspect mode has no text entry: consume remaining keys. Bound
+        // inspect actions (including remapped h/j/k/l/t and Shift+Enter) were
+        // already dispatched through the keymap above.
         if self.app.inspect_active() {
-            if let Some(chord) = input.chord {
-                if !input.mods.ctrl && !input.mods.alt && !input.mods.super_ {
-                    match chord.key {
-                        ChordKey::Char('j') | ChordKey::Char('l') => {
-                            let _ = self.app.handle_action(KeyAction::Down);
-                            self.dirty = true;
-                            return true;
-                        }
-                        ChordKey::Char('k') | ChordKey::Char('h') => {
-                            let _ = self.app.handle_action(KeyAction::Up);
-                            self.dirty = true;
-                            return true;
-                        }
-                        ChordKey::Char('t') => {
-                            self.app.toggle_hud();
-                            self.dirty = true;
-                            return true;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            // Inspect mode has no text entry: consume remaining keys.
             return true;
         }
 
@@ -906,18 +849,28 @@ impl Runtime {
         let Some(renderer) = self.renderer.as_ref() else {
             return;
         };
-        let scale = renderer.scale as f64;
-        let y = self.pointer_position.1 * scale;
-        let list_top = (renderer.padding + renderer.header_height) as f64;
-        let row_height = renderer.row_height as f64;
-        if y < list_top || row_height <= 0.0 {
-            return;
-        }
-        let slot = ((y - list_top) / row_height).floor();
-        if slot < 0.0 || slot >= renderer.rows as f64 {
-            return;
-        }
-        let row_index = self.app.scroll + slot as usize;
+        let (x, y) = self.pointer_position;
+        let row_index = if renderer.media_grid_columns(&self.app).is_some() {
+            match renderer.media_pointer_row(&self.app, x, y) {
+                Some(row_index) => row_index,
+                // Gaps between cells, the preview pane and clipped rows select
+                // nothing in a grid.
+                None => return,
+            }
+        } else {
+            let scale = renderer.scale as f64;
+            let y = y * scale;
+            let list_top = (renderer.padding + renderer.header_height) as f64;
+            let row_height = renderer.row_height as f64;
+            if y < list_top || row_height <= 0.0 {
+                return;
+            }
+            let slot = ((y - list_top) / row_height).floor();
+            if slot < 0.0 || slot >= renderer.rows as f64 {
+                return;
+            }
+            self.app.scroll + slot as usize
+        };
         if let Some(row) = self.app.rows.get(row_index) {
             if self
                 .app
@@ -1110,7 +1063,8 @@ impl Runtime {
         if self.script_rx.is_some() {
             return;
         }
-        match script::run_async(command, retv, info, input) {
+        let data = self.script_data.clone();
+        match script::run_async(command, retv, info, input, data) {
             Ok(rx) => {
                 self.script_rx = Some(rx);
                 self.script_kind = Some(kind);
@@ -1165,11 +1119,17 @@ impl Runtime {
         for warning in &output.warnings {
             eprintln!("foto: {warning}");
         }
+        // The opaque data header is state for subsequent invocations; it never
+        // replaces the search query. A script may emit it once on the initial
+        // call and rely on it persisting, so only update when present (emit an
+        // empty data header to clear).
+        if let Some(data) = output.data.clone() {
+            self.script_data = Some(data);
+        }
         let old_key = self
             .app
             .selected_entry()
             .map(|entry| (entry.text.clone(), entry.info.clone()));
-        let has_headers = output.prompt.is_some() || output.data.is_some();
         let replace = match &kind {
             ScriptRequestKind::Initial => true,
             ScriptRequestKind::Selection | ScriptRequestKind::Custom(_) => {
@@ -1177,7 +1137,7 @@ impl Runtime {
             }
         };
         if let ScriptRequestKind::Custom(input) = &kind {
-            if !replace && !has_headers {
+            if custom_input_should_finish(&output) {
                 self.finish(
                     Selection::Dmenu(vec![DmenuItem {
                         text: input.clone(),
@@ -1203,10 +1163,7 @@ impl Runtime {
         if output.no_custom {
             self.app.only_match = true;
         }
-        if let Some(data) = output.data.clone() {
-            self.app.input = data;
-            self.app.recompute();
-        } else if matches!(kind, ScriptRequestKind::Custom(_)) && replace {
+        if matches!(kind, ScriptRequestKind::Custom(_)) && replace {
             // After a custom-input callback, show the fresh result rows.
             self.app.input.clear();
             self.app.recompute();
@@ -1409,12 +1366,38 @@ impl Runtime {
             .as_ref()
             .and_then(|media| media.animation_deadline())
             .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        // While an animation is still loading there is no deadline yet; poll
+        // the decoder so playback starts as soon as frames arrive.
+        let animation_loading = self
+            .media
+            .as_ref()
+            .filter(|media| media.has_pending_animation())
+            .map(|_| Duration::from_millis(5));
         let script = self.script_rx.is_some().then(|| Duration::from_millis(5));
-        [repeat, icons, animation, script]
+        [repeat, icons, animation, animation_loading, script]
             .into_iter()
             .flatten()
             .min()
     }
+}
+
+/// Whether a custom-input script callback (`ROFI_RETV=2`) with no rows should
+/// finish with the typed query. Only a prompt header keeps the script UI open;
+/// an opaque `data` header is state for the next invocation and must not.
+fn custom_input_should_finish(output: &ScriptOutput) -> bool {
+    output.entries.is_empty() && output.prompt.is_none()
+}
+
+/// Apply one streamed dmenu batch to the app: Rofi control headers update the
+/// prompt and custom-input policy before the rows are appended incrementally.
+fn apply_dmenu_batch(app: &mut App, batch: DmenuBatch) {
+    if let Some(prompt) = batch.prompt {
+        app.prompt = prompt;
+    }
+    if batch.no_custom {
+        app.only_match = true;
+    }
+    app.append_entries(batch.entries);
 }
 
 /// Apply an anchor preset to layer-shell anchors and margins. Margins are only
@@ -2098,7 +2081,7 @@ pub fn run_window(
     app: App,
     layout: Layout,
     colors: Colors,
-    stream: Option<Channel<Vec<Entry>>>,
+    stream: Option<Channel<DmenuBatch>>,
     image_layout: ImageLayout,
     media: Option<MediaSetup>,
 ) -> Result<(WindowOutcome, App), String> {
@@ -2139,7 +2122,7 @@ pub fn run_window(
         handle
             .insert_source(channel, |event, _, state| {
                 if let calloop::channel::Event::Msg(batch) = event {
-                    state.app.append_entries(batch);
+                    apply_dmenu_batch(&mut state.app, batch);
                     state.dirty = true;
                 }
             })
@@ -2242,5 +2225,54 @@ mod tests {
         current[(3 * 3 + 2) * 4] = 1;
         let rects = damage_rects(&previous, &current, width as u32, height as u32);
         assert_eq!(rects, vec![(0, 1, 1, 1), (2, 3, 1, 1)]);
+    }
+
+    #[test]
+    fn custom_input_data_header_does_not_keep_the_script_open() {
+        let data_only = ScriptOutput {
+            data: Some("opaque state".to_string()),
+            ..ScriptOutput::default()
+        };
+        assert!(custom_input_should_finish(&data_only));
+
+        let with_prompt = ScriptOutput {
+            prompt: Some("Pick".to_string()),
+            data: Some("opaque state".to_string()),
+            ..ScriptOutput::default()
+        };
+        assert!(!custom_input_should_finish(&with_prompt));
+
+        let with_rows = ScriptOutput {
+            entries: vec![Entry::simple("row", ModeId::Script)],
+            ..ScriptOutput::default()
+        };
+        assert!(!custom_input_should_finish(&with_rows));
+    }
+
+    #[test]
+    fn dmenu_batch_applies_headers_and_appends_entries() {
+        let mut app = App::new(ModeId::Dmenu, Vec::new(), crate::app::Settings::default());
+        apply_dmenu_batch(
+            &mut app,
+            DmenuBatch {
+                entries: vec![Entry::simple("alpha", ModeId::Dmenu)],
+                prompt: Some("Pick".to_string()),
+                no_custom: true,
+            },
+        );
+        assert_eq!(app.prompt, "Pick");
+        assert!(app.only_match);
+        assert_eq!(app.rows.len(), 1);
+        assert_eq!(app.selected_entry().unwrap().text, "alpha");
+        // A header-only batch updates the prompt without touching rows.
+        apply_dmenu_batch(
+            &mut app,
+            DmenuBatch {
+                prompt: Some("Next".to_string()),
+                ..DmenuBatch::default()
+            },
+        );
+        assert_eq!(app.prompt, "Next");
+        assert_eq!(app.rows.len(), 1);
     }
 }

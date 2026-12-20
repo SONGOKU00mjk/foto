@@ -9,7 +9,6 @@ use memmap2::Mmap;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -74,7 +73,6 @@ pub struct ThumbCache {
     max_bytes: u64,
     ttl: Duration,
     stores: Mutex<u64>,
-    bytes_written: AtomicU64,
 }
 
 impl ThumbCache {
@@ -84,20 +82,11 @@ impl ThumbCache {
             max_bytes,
             ttl,
             stores: Mutex::new(0),
-            bytes_written: AtomicU64::new(0),
         }
     }
 
     pub fn dir(&self) -> &Path {
         &self.dir
-    }
-
-    pub fn max_bytes(&self) -> u64 {
-        self.max_bytes
-    }
-
-    pub fn ttl(&self) -> Duration {
-        self.ttl
     }
 
     fn path_for(&self, key: &ThumbKey) -> PathBuf {
@@ -129,6 +118,9 @@ impl ThumbCache {
             let _ = fs::remove_file(&path);
             return None;
         }
+        // LRU bookkeeping: refresh the entry mtime so prune keeps recently
+        // loaded thumbnails ahead of older unused ones.
+        let _ = file.set_modified(SystemTime::now());
         Some(DecodedImage {
             width,
             height,
@@ -169,8 +161,6 @@ impl ThumbCache {
         let tmp = target.with_extension(format!("tmp{}", std::process::id()));
         fs::write(&tmp, &data)?;
         fs::rename(&tmp, &target)?;
-        self.bytes_written
-            .fetch_add(data.len() as u64, Ordering::Relaxed);
         let mut stores = self.stores.lock().unwrap_or_else(|e| e.into_inner());
         *stores += 1;
         let should_prune = (*stores).is_multiple_of(64);
@@ -182,7 +172,8 @@ impl ThumbCache {
     }
 
     /// Remove expired entries, then evict least-recently-used entries until
-    /// the cache is under its configured size bound.
+    /// the cache is under its configured size bound. Recency comes from the
+    /// entry mtime, which `load` refreshes on every cache hit.
     pub fn prune(&self) -> io::Result<PruneStats> {
         let mut stats = PruneStats::default();
         let entries = match fs::read_dir(&self.dir) {
@@ -231,10 +222,6 @@ impl ThumbCache {
         }
         stats.bytes_after = total;
         Ok(stats)
-    }
-
-    pub fn bytes_written(&self) -> u64 {
-        self.bytes_written.load(Ordering::Relaxed)
     }
 }
 
@@ -363,6 +350,42 @@ mod tests {
         let cache = ThumbCache::new(dir.join("thumbs"), 100, Duration::from_secs(60));
         let stats = cache.prune().unwrap();
         assert_eq!(stats, PruneStats::default());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_refreshes_lru_order_for_prune() {
+        let dir = temp_dir("lru");
+        // Every 16x16 entry is HEADER_LEN + 16 * 16 * 4 bytes; allow two.
+        let entry_bytes = HEADER_LEN + 16 * 16 * 4;
+        let cache = ThumbCache::new(
+            dir.join("thumbs"),
+            entry_bytes * 2,
+            Duration::from_secs(3600),
+        );
+        let mut keys = Vec::new();
+        for i in 0..3 {
+            let src = dir.join(format!("src{i}.png"));
+            write_source(&src, b"data");
+            let key = ThumbKey::for_path(&src, 64).unwrap();
+            cache.store(&key, &sample(16, 16, i as u8)).unwrap();
+            keys.push(key);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Loading the oldest entry makes it the most recently used.
+        assert!(cache.load(&keys[0]).is_some());
+        std::thread::sleep(Duration::from_millis(20));
+        let stats = cache.prune().unwrap();
+        assert_eq!(stats.removed_size, 1, "expected one eviction: {stats:?}");
+        assert!(
+            cache.path_for(&keys[0]).exists(),
+            "recently loaded entry must survive prune"
+        );
+        assert!(
+            !cache.path_for(&keys[1]).exists(),
+            "oldest untouched entry should be evicted"
+        );
+        assert!(cache.path_for(&keys[2]).exists());
         let _ = fs::remove_dir_all(&dir);
     }
 

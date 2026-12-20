@@ -112,7 +112,15 @@ apply_gtk() {
             dst="$CONFIG_HOME/gtk-4.0/$item"
             [[ -e "$src" || -L "$src" ]] || continue
             if [[ -e "$dst" && ! -L "$dst" ]]; then
-                cp -a "$dst" "$dst.bak-rice" 2>/dev/null || true
+                # Back up real files/directories once, then remove them so
+                # ln -sfn replaces the override instead of linking inside a
+                # real directory.
+                rm -rf "$dst.bak-rice"
+                if ! cp -a "$dst" "$dst.bak-rice" 2>/dev/null; then
+                    printf 'rice: warning: could not back up %s; leaving it in place\n' "$dst" >&2
+                    continue
+                fi
+                rm -rf "$dst"
             fi
             ln -sfn "$src" "$dst"
         done

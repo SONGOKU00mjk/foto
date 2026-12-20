@@ -12,6 +12,8 @@ use std::sync::mpsc;
 pub struct ScriptOutput {
     pub entries: Vec<Entry>,
     pub prompt: Option<String>,
+    /// Opaque state from the script's `data` header. Callers persist it and
+    /// pass it back as `data` on the next invocation; it is never a query.
     pub data: Option<String>,
     pub no_custom: bool,
     pub keep_selection: bool,
@@ -26,6 +28,10 @@ fn header_value(value: &[u8]) -> String {
 
 /// Parse script stdout: newline-delimited rows with dmenu NUL metadata plus
 /// Rofi control headers (`prompt`, `data`, `no-custom`, `keep-selection`).
+///
+/// The `data` header is returned in [`ScriptOutput::data`] only; it never
+/// replaces the search query. The caller stores it and exports it as
+/// `ROFI_DATA`/`FOTO_DATA` on subsequent invocations.
 pub fn parse_output(stdout: &[u8]) -> ScriptOutput {
     let mut output = ScriptOutput::default();
     let mut row_index = 0usize;
@@ -75,8 +81,13 @@ fn execute(
     retv: u8,
     info: Option<&str>,
     input: Option<&str>,
+    data: Option<&str>,
 ) -> Result<ScriptOutput, String> {
     let mut command = match template {
+        // A shell template cannot position the input inside the user's command
+        // string, so custom input is appended shell-quoted at the end. This is
+        // the documented exception to the argv ordering below; `ROFI_INPUT`
+        // and `FOTO_INPUT` are exported for both template forms.
         CommandTemplate::Shell(shell) => {
             let mut script = shell.clone();
             if let Some(input) = input {
@@ -87,15 +98,18 @@ fn execute(
             command.arg("-c").arg(script);
             command
         }
+        // For argv templates the custom input is inserted immediately after
+        // the program and before the configured arguments: [prog, --flag] with
+        // input "zzz" runs `prog zzz --flag`.
         CommandTemplate::Args(args) => {
             let Some((program, rest)) = args.split_first() else {
                 return Err("script.command argv must not be empty".to_string());
             };
             let mut command = Command::new(program);
-            command.args(rest);
             if let Some(input) = input {
                 command.arg(input);
             }
+            command.args(rest);
             command
         }
     };
@@ -109,6 +123,8 @@ fn execute(
         .env_remove("FOTO_INFO")
         .env_remove("ROFI_INPUT")
         .env_remove("FOTO_INPUT")
+        .env_remove("ROFI_DATA")
+        .env_remove("FOTO_DATA")
         .env("ROFI_RETV", retv.to_string())
         .env("FOTO_RETV", retv.to_string());
     if let Some(info) = info {
@@ -116,6 +132,9 @@ fn execute(
     }
     if let Some(input) = input {
         command.env("ROFI_INPUT", input).env("FOTO_INPUT", input);
+    }
+    if let Some(data) = data {
+        command.env("ROFI_DATA", data).env("FOTO_DATA", data);
     }
     let child = command
         .spawn()
@@ -135,17 +154,30 @@ fn execute(
 }
 
 /// Run the script on a background thread and deliver its parsed output once.
+///
+/// `input` is the current query (custom-input callbacks send it; argv templates
+/// insert it right after the program, before configured arguments, while shell
+/// templates append it shell-quoted). `data` is the opaque value returned by
+/// the script's previous `data` header: it is exported as `ROFI_DATA`/`FOTO_DATA`
+/// for this and later invocations and is never used as the search query.
 pub fn run_async(
     template: CommandTemplate,
     retv: u8,
     info: Option<String>,
     input: Option<String>,
+    data: Option<String>,
 ) -> Result<mpsc::Receiver<Result<ScriptOutput, String>>, String> {
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
         .name("foto-modi".to_string())
         .spawn(move || {
-            let result = execute(&template, retv, info.as_deref(), input.as_deref());
+            let result = execute(
+                &template,
+                retv,
+                info.as_deref(),
+                input.as_deref(),
+                data.as_deref(),
+            );
             let _ = tx.send(result);
         })
         .map_err(|err| format!("cannot start script worker: {err}"))?;
@@ -208,38 +240,52 @@ mod tests {
     }
 
     #[test]
-    fn argv_script_receives_retv_info_and_custom_input() {
+    fn argv_script_gets_data_env_and_inserts_input_before_configured_args() {
         let dir = temp_dir("argv");
         let path = write_script(
             &dir,
             "modi.sh",
-            "printf 'RETV=%s INFO=%s ARG=%s\\n' \"$ROFI_RETV\" \"$ROFI_INFO\" \"${1:-}\"",
+            r#"printf 'RETV=%s INFO=%s IN=%s DATA=%s FOTO_DATA=%s ARG1=%s ARG2=%s\n' "${ROFI_RETV:-}" "${ROFI_INFO:-}" "${ROFI_INPUT:-}" "${ROFI_DATA-unset}" "${FOTO_DATA-unset}" "${1:-}" "${2:-}""#,
         );
-        // Selection change: ROFI_RETV=1 with info.
+        let args = || CommandTemplate::Args(vec![path.clone(), "--demo".to_string()]);
+        // Selection change: ROFI_RETV=1 carries info and stored data; configured
+        // arguments stay in place when there is no custom input.
         let rx = run_async(
-            CommandTemplate::Args(vec![path.clone()]),
+            args(),
             1,
             Some("item-info".to_string()),
             None,
+            Some("stored data".to_string()),
         )
         .unwrap();
         let output = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
-        assert_eq!(output.entries[0].text, "RETV=1 INFO=item-info ARG=");
-        // Custom input: ROFI_RETV=2 and input appended as the first argument.
+        assert_eq!(
+            output.entries[0].text,
+            "RETV=1 INFO=item-info IN= DATA=stored data FOTO_DATA=stored data ARG1=--demo ARG2="
+        );
+        // Custom input: ROFI_RETV=2 inserts the input before configured args and
+        // exports the data returned by the previous invocation.
         let rx = run_async(
-            CommandTemplate::Args(vec![path.clone()]),
+            args(),
             2,
             None,
             Some("hello world".to_string()),
+            Some("next data".to_string()),
         )
         .unwrap();
         let output = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
-        assert_eq!(output.entries[0].text, "RETV=2 INFO= ARG=hello world");
-        let f = |name: &str| {
-            let _ = fs::remove_dir_all(&dir);
-            let _ = name;
-        };
-        f("argv");
+        assert_eq!(
+            output.entries[0].text,
+            "RETV=2 INFO= IN=hello world DATA=next data FOTO_DATA=next data ARG1=hello world ARG2=--demo"
+        );
+        // Initial invocation: no data header yet, so ROFI_DATA/FOTO_DATA are unset.
+        let rx = run_async(args(), 0, None, None, None).unwrap();
+        let output = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        assert_eq!(
+            output.entries[0].text,
+            "RETV=0 INFO= IN= DATA=unset FOTO_DATA=unset ARG1=--demo ARG2="
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -248,7 +294,7 @@ mod tests {
         let path = write_script(
             &dir,
             "modi.sh",
-            "printf '\\000prompt\\037Result\\n\\000keep-selection\\037true\\n%s\\n' \"$1\"",
+            "printf '\\000prompt\\037Result\\n\\000keep-selection\\037true\\n%s|%s|%s\\n' \"$1\" \"$ROFI_INPUT\" \"$ROFI_DATA\"",
         );
         let shell = format!("'{}'", path);
         let rx = run_async(
@@ -256,20 +302,31 @@ mod tests {
             2,
             None,
             Some("a b'c".to_string()),
+            Some("shell data".to_string()),
         )
         .unwrap();
         let output = rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
         assert_eq!(output.prompt.as_deref(), Some("Result"));
         assert!(output.keep_selection);
-        assert_eq!(output.entries[0].text, "a b'c");
+        // Input is appended shell-quoted; ROFI_INPUT and ROFI_DATA are exported.
+        assert_eq!(output.entries[0].text, "a b'c|a b'c|shell data");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn data_header_is_returned_not_applied_as_query() {
+        let output = parse_output(b"\0data\x1fstored state\n\0prompt\x1fPick\nAlpha\n");
+        assert_eq!(output.data.as_deref(), Some("stored state"));
+        assert_eq!(output.prompt.as_deref(), Some("Pick"));
+        let names: Vec<&str> = output.entries.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(names, vec!["Alpha"]);
     }
 
     #[test]
     fn failing_script_reports_stderr() {
         let dir = temp_dir("fail");
         let path = write_script(&dir, "bad.sh", "echo 'boom' >&2; exit 4");
-        let rx = run_async(CommandTemplate::Args(vec![path]), 0, None, None).unwrap();
+        let rx = run_async(CommandTemplate::Args(vec![path]), 0, None, None, None).unwrap();
         let err = rx
             .recv_timeout(Duration::from_secs(5))
             .unwrap()

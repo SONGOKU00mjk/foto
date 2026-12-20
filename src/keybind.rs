@@ -159,6 +159,10 @@ pub enum Action {
     ModeNext,
     ModePrev,
     Inspect,
+    InspectUp,
+    InspectDown,
+    InspectHud,
+    AcceptTerminal,
     SortNext,
     ToggleHidden,
     Favorite(u8),
@@ -181,6 +185,10 @@ impl Action {
             "mode-next" => Ok(Action::ModeNext),
             "mode-prev" => Ok(Action::ModePrev),
             "inspect" => Ok(Action::Inspect),
+            "inspect-up" => Ok(Action::InspectUp),
+            "inspect-down" => Ok(Action::InspectDown),
+            "inspect-hud" | "toggle-hud" | "hud" => Ok(Action::InspectHud),
+            "accept-terminal" => Ok(Action::AcceptTerminal),
             "sort-next" | "sort-cycle" => Ok(Action::SortNext),
             "toggle-hidden" | "hidden" => Ok(Action::ToggleHidden),
             other if other.starts_with("favorite-") => {
@@ -205,6 +213,14 @@ impl Action {
                 Err(format!("unknown action '{other}'"))
             }
         }
+    }
+
+    /// Whether this action only applies while the inspect view is open.
+    pub fn is_inspect_only(self) -> bool {
+        matches!(
+            self,
+            Action::InspectUp | Action::InspectDown | Action::InspectHud
+        )
     }
 }
 
@@ -231,6 +247,10 @@ impl KeyMap {
         map.bind_list(Action::ModeNext, &["Tab", "ctrl+Tab"]);
         map.bind_list(Action::ModePrev, &["shift+Tab", "ctrl+shift+Tab"]);
         map.bind_list(Action::Inspect, &["Space"]);
+        map.bind_list(Action::InspectUp, &["h", "k"]);
+        map.bind_list(Action::InspectDown, &["j", "l"]);
+        map.bind_list(Action::InspectHud, &["t"]);
+        map.bind_list(Action::AcceptTerminal, &["shift+Enter"]);
         map.bind_list(Action::SortNext, &["ctrl+s"]);
         map.bind_list(Action::ToggleHidden, &["ctrl+h"]);
         for n in 1..=9u8 {
@@ -408,6 +428,20 @@ mod tests {
             map.action_for(&Chord::parse("Space").unwrap()),
             Some(Action::Inspect)
         );
+        for (binding, action) in [
+            ("h", Action::InspectUp),
+            ("k", Action::InspectUp),
+            ("j", Action::InspectDown),
+            ("l", Action::InspectDown),
+            ("t", Action::InspectHud),
+            ("shift+Enter", Action::AcceptTerminal),
+        ] {
+            assert_eq!(
+                map.action_for(&Chord::parse(binding).unwrap()),
+                Some(action),
+                "binding {binding}"
+            );
+        }
         assert_eq!(
             map.action_for(&Chord::parse("ctrl+s").unwrap()),
             Some(Action::SortNext)
@@ -454,12 +488,37 @@ mod tests {
             Action::ToggleHidden
         );
         assert_eq!(Action::parse("hidden").unwrap(), Action::ToggleHidden);
+        assert_eq!(Action::parse("inspect-up").unwrap(), Action::InspectUp);
+        assert_eq!(Action::parse("inspect-down").unwrap(), Action::InspectDown);
+        assert_eq!(Action::parse("inspect-hud").unwrap(), Action::InspectHud);
+        assert_eq!(Action::parse("toggle-hud").unwrap(), Action::InspectHud);
+        assert_eq!(
+            Action::parse("accept-terminal").unwrap(),
+            Action::AcceptTerminal
+        );
         assert_eq!(Action::parse("favorite-3").unwrap(), Action::Favorite(3));
         assert!(Action::parse("favorite-10").is_err());
         assert_eq!(Action::parse("custom-19").unwrap(), Action::Custom(19));
         assert!(Action::parse("custom-20").is_err());
         assert!(Action::parse("custom-0").is_err());
         assert!(Action::parse("wat").is_err());
+    }
+
+    #[test]
+    fn inspect_only_actions_are_flagged() {
+        for action in [Action::InspectUp, Action::InspectDown, Action::InspectHud] {
+            assert!(action.is_inspect_only(), "{action:?}");
+        }
+        for action in [
+            Action::Inspect,
+            Action::Accept,
+            Action::AcceptTerminal,
+            Action::Up,
+            Action::Down,
+            Action::Custom(1),
+        ] {
+            assert!(!action.is_inspect_only(), "{action:?}");
+        }
     }
 
     #[test]

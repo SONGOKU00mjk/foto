@@ -1,112 +1,264 @@
 # Compatibility reference
 
-`foto` is designed as a drop-in replacement for the common Rofi `dmenu` and Fuzzel picker workflows, with extra modes for images, wallpapers, files, windows and SSH. This document lists the supported flags, protocols, theme properties and backends.
+`foto` is designed as a drop-in replacement for common Rofi `dmenu` and Fuzzel picker workflows, with extra modes for images, wallpapers, files, windows, SSH hosts, and scripts. This page lists flags, modes, input/output protocols, script callbacks, theme mappings, wallpaper backends, and compositor support. For task-oriented instructions, see [Scripting and protocols](scripting.md), [Themes](themes.md), and [Wallpapers](wallpapers.md).
+
+## Modes
+
+| Mode | Notes |
+| --- | --- |
+| `drun` | Applications from XDG application directories, frecency-ranked. |
+| `run` | Executables from `$PATH`, cached. |
+| `dmenu` | Stdin picker; one-shot, never in the Tab cycle. |
+| `images` | Image browser; `Enter` applies a wallpaper. |
+| `wallpaper` | Alias for `images`. `--show wallpaper` / `default_mode = "wallpaper"` open the picker. |
+| `filebrowser` | Directory browser; files open with `xdg-open`. |
+| `window` | Foreign-toplevel list/activation. |
+| `ssh` | Hosts from `~/.ssh/config` and `known_hosts`. |
+| `combi` | Combined search over configured modes. |
+| `script` | External Rofi `modi`-style script. `modi` is accepted as a mode-name alias. |
+
+Every mode can be selected with `--show <mode>` and as `default_mode`. `dmenu` is a one-shot stdin picker: `--dmenu`, `--show dmenu`, and `default_mode = "dmenu"` all run the stdin path, and `dmenu` is never in the Tab cycle. `general.modes` sets the Tab order; `script` is appended when configured and `general.modes` is unset. Mode switching is disabled for `--dmenu`, `--image-preview`, `dmenu`, and the `images`/`wallpaper` subcommands.
 
 ## Flags
 
-Both Rofi-style single-dash flags and Fuzzel-style double-dash flags are accepted for picker options.
+Both Rofi-style single-dash and Fuzzel-style double-dash flags are accepted. Unknown flags are rejected with a message.
 
 | Purpose | Rofi-style | Fuzzel-style | Notes |
 | --- | --- | --- | --- |
-| Stdin dmenu | `-dmenu` | `--dmenu` | reads lines; `--` is not required |
-| Prompt | `-p PROMPT` | `--prompt PROMPT` | Rofi also uses `-p` |
-| Lines | `-lines N` | `--lines N` | visible rows |
-| Width | `-width PX` or `%` | `--width PX` or `%` | percentage of focused output |
-| Anchor | `-location 0..8` or name | `--anchor NAME` | `--location` alias |
-| Theme | `-theme PATH` | `--theme PATH` | `.rasi` file or Rofi `config.rasi` |
-| Image preview | `-image-preview` | `--image-preview` | stdin entries are image paths |
-| Print index | `-index` / `-format i` | `--index` / `--format i` | `s` prints selected text |
-| Accept Nth field | `-accept-nth N` | `--accept-nth N` | whitespace-separated field of the selection |
-| Multi-select | `-multi-select` | `--multi-select` | one result per line, in source order |
-| Case handling | `-ignore-case` | `--ignore-case` | smart-case is the default |
-| Only match | `-no-custom` | `--only-match` | Enter requires an existing row |
-| Password | `-password` | `--password` | input is masked |
-| Sort | `-sort MODE` | `--sort MODE` | `name`, `name-desc`, `newest`, `oldest`, `largest`, `smallest`, `random` |
+| Stdin dmenu | `-dmenu` | `--dmenu` | Reads lines; `--` is not required. |
+| Prompt | `-p PROMPT`, `-prompt PROMPT` | `--prompt PROMPT` | A `prompt` header can replace it later. |
+| Lines | `-lines N` | `--lines N` | Visible rows; N ≥ 1. |
+| Width | `-width PX` or `%` | `--width PX` or `%` | Positive pixels or percentage of the output. |
+| Anchor | `-location 0..8`, `-anchor NAME` | `--anchor NAME`, `--location NAME` | Numeric Rofi locations and names are accepted (see [Configuration](configuration.md#anchor-values)). |
+| Theme | `-theme PATH` | `--theme PATH` | `.rasi` file or Rofi `config.rasi`; needs the `rasi` feature. |
+| Image preview | `-image-preview` | `--image-preview` | Stdin entries are image paths; opens the image browser. |
+| Print index | `-index`, `-format i` | `--index`, `--format i` | `s` prints selected text; last of index/format wins. |
+| Accept Nth field | `-accept-nth N` | `--accept-nth N` | N-th whitespace-separated field of the display text (1-based); takes precedence over `--index`. |
+| Multi-select | `-multi-select` | `--multi-select` | `Shift+Enter` marks; `Enter` prints marked rows in source order. |
+| Case handling | `-i` | `--ignore-case` | Forces case-insensitive matching for the run. |
+| Only match | `-no-custom`, `-only-match` | `--only-match`, `--no-custom` | Enter requires an existing row; custom input disabled. |
+| Password | `-password` | `--password` | Masks typed input. |
+| Sort | `-sort MODE` | `--sort MODE` | **Different from Rofi:** takes a sort mode: `name`, `name-desc`, `newest`, `oldest`, `largest`, `smallest`, `random`. |
+| Config | `-config PATH` | `--config PATH` | Read a specific config file. |
+| Mode | `-show NAME` | `--show NAME` | Open a specific mode. |
+| Help / version | `-h` | `--help`, `-v`, `--version` | `--help` lists every mode and the direct-wallpaper rule. |
 
-Global options: `--show <mode>`, `--config <path>`, `--help`, `--version`.
+`--flag=value` / `-flag=value` forms are accepted for value options. `--` ends option parsing; remaining arguments are positional. `--lines 0`, `--accept-nth 0`, and unknown sort/anchor/format values are errors.
 
-## Input and output formats
+Subcommands:
 
-Plain lines are shown as entries. Rofi metadata can be appended to a line after a NUL byte, with fields separated by `0x1f` (`\x1f`):
+```sh
+foto images [PATH...]      # image browser; "-" reads image paths from stdin
+foto wallpaper [PATH...]   # direct apply for one file; picker otherwise
+```
+
+- `foto wallpaper PATH` applies `PATH` **directly** only when it is the single path, is not `-`, and is not a directory. It exits 0 on success and prints the adapter error on failure. No window opens, so there is no focused output; `{output}` requires `[wallpaper] output`.
+- With no path, a directory, multiple paths, or `-`, `foto wallpaper` opens the image picker.
+- Flags may appear before or after paths; relative paths are resolved from the current directory.
+
+Intentional differences from Rofi/Fuzzel:
+
+- Rofi's boolean `-sort` (sort matches) is not supported; `foto --sort` requires a sort mode and applies to image/file ordering.
+- Rofi's `-show-icons`, `-markup-rows`, `-theme-str`, `-dump-theme`, and `-matching` flags are not accepted; icons come from row metadata/mode logic, and `.rasi` is a style subset.
+- Rofi `-normal-window` / X11 window modes do not exist; `foto` is Wayland layer-shell only.
+- Rofi `-location` 0–8 follows Rofi's numeric positions; centered axes ignore margins.
+
+## dmenu protocol
+
+Input is newline-delimited; rows are streamed as they arrive (an unterminated last line is a row; `\r\n` is accepted). The first screen appears before EOF.
+
+### Row metadata
+
+Append NUL-separated `key\x1fvalue` records after the display text:
 
 ```text
 Launch Firefox\0icon\x1ffirefox\0info\x1fsecret\0meta\x1fweb browser\0nonselectable\x1ftrue
 ```
 
-- `icon` names an icon-theme icon (resolved at runtime).
-- `info` is returned to scripts as `ROFI_INFO`.
-- `meta` keywords participate in matching.
-- `nonselectable` rows are skipped by navigation and acceptance.
-- With `--accept-nth N`, Enter prints the N-th field of the chosen line instead of the full line.
+| Record | Meaning |
+| --- | --- |
+| `\0icon\x1f<name>` | Icon-theme icon name resolved at runtime (fallback generic icon). |
+| `\0info\x1f<text>` | Opaque value returned with the row for protocol consumers; not printed by dmenu. |
+| `\0meta\x1f<text>` | Extra searchable keywords; multiple records are joined with spaces. |
+| `\0nonselectable\x1ftrue` | Row is shown but skipped by navigation and acceptance. |
 
-## Script (`modi`) protocol
+`nonselectable` with any value other than `true` leaves the row selectable. Unknown keys are ignored. `icon`, `info`, `meta`, and `nonselectable` are the same row fields used by script mode.
 
-`[script] command = ["/path/to/script"]` (or a shell template) runs an external Rofi modi-style program. The script receives:
+### Control headers
 
-- `ROFI_RETV=0` for initial invocation
-- `ROFI_RETV=1` with `ROFI_INFO` when the selection changes
-- `ROFI_RETV=2` with custom input as the first argument when Enter is pressed on an unmatched query
+A line whose first byte is NUL is a header, not a row (headers never create empty rows and do not advance source indexes). Supported keys in dmenu mode:
 
-Output is a stream of NUL-prefixed headers followed by rows:
+| Header | Effect |
+| --- | --- |
+| `\0prompt\x1fText` | Set or replace the prompt label. |
+| `\0no-custom\x1ftrue` | Same as `--only-match`: disable custom input. |
+
+Unknown headers are ignored. Headers may arrive at any point in the stream and update the live window:
+
+```sh
+printf '\000prompt\037Choose a project\n\000no-custom\037true\nalpha\nbeta\ngamma\n' | foto --dmenu
+```
+
+### Output and exit codes
+
+| Case | Output | Exit |
+| --- | --- | --- |
+| Accept a row | Display text, its source index (`--index`/`--format i`), or the Nth field (`--accept-nth`), one per line. | 0 |
+| Multi-select | Marked rows in source order, one per line; with no marks, the selected row. | 0 |
+| Custom input (non-empty query with no selectable row selected, Enter, custom input allowed) | Typed text; `--index` falls back to the text; `--accept-nth` still applies. | 0 |
+| `Escape` / cancel | Nothing. | 1 |
+| `custom-N` action key | Current selection, if any (respecting the output flags). | `10 + N` (custom-1 → 10, ... custom-19 → 28) |
+| Unreadable stdin / write error | Error on stderr. | 1 |
+
+Source indexes are 0-based and count only rows, not headers. `--only-match` / `-no-custom` or a `no-custom` header disables custom-input acceptance. In script mode, custom input is offered only when no row at all matches (handle_script_accept checks for an empty row list), so a matching `nonselectable` row does not open the custom-input callback.
+
+### Image pipelines
+
+`--image-preview` (with or without `--dmenu`), `foto images -`, and `foto wallpaper -` read image paths from stdin and open the browser; `Enter` applies the wallpaper. `foto images PATH...` and `foto wallpaper PATH1 PATH2...` open the browser on those paths; directories are scanned per `[images]` recursion settings. A single file with `foto wallpaper FILE` applies immediately (no window).
+
+## Script protocol (`modi`)
+
+`[script] command` runs once per callback and must exit; `foto` waits for it and parses stdout. It is not a long-running Rofi modi process. Only one invocation runs at a time: selection changes are suppressed during an invocation and re-checked after the result; an `Enter` for custom input while a callback is in flight is dropped.
+
+### Environment
+
+| Variable | Alias | Value |
+| --- | --- | --- |
+| `ROFI_RETV` | `FOTO_RETV` | `0` initial, `1` selection changed, `2` custom input |
+| `ROFI_INFO` | `FOTO_INFO` | Selected row's `info` on callback 1 (unset if none) |
+| `ROFI_INPUT` | `FOTO_INPUT` | Typed query on callback 2 |
+| `ROFI_DATA` | `FOTO_DATA` | Stored opaque `data` from an earlier response |
+
+Before each invocation the optional variables (`ROFI_INFO`/`FOTO_INFO`, `ROFI_INPUT`/`FOTO_INPUT`, `ROFI_DATA`/`FOTO_DATA`) are removed from the environment. `ROFI_RETV`/`FOTO_RETV` are always cleared and then set to the current callback value, so inherited or stale values from the caller never leak through. The script's stdin is `/dev/null`; stderr is captured and included in the error if the process exits non-zero.
+
+### Callbacks
+
+- **0 (initial):** run before the first frame. Rows replace the list. If the selected row has `info`, callback 1 follows immediately.
+- **1 (selection):** run when the selected row's `info` value changes. If the response has rows, they replace the list and the prompt updates; with no rows, only the prompt can update and the current list stays. `keep-selection` restores the previous row by display text and `info`.
+- **2 (custom input):** run when `Enter` is pressed with a non-empty query that matches no row, unless custom input is disabled (`--only-match`/`-no-custom` or a `no-custom` header). The query is `ROFI_INPUT`/`FOTO_INPUT`; for argv templates it is inserted immediately after the program and before configured arguments; for shell templates it is appended shell-quoted at the end.
+
+### Custom-input response handling
+
+- No rows and no `prompt` header: accept the typed text, print it per output rules, exit 0. A `data` header alone does not keep the window open.
+- Rows present: replace the list, clear the query, keep the window open so a row can be confirmed.
+- `prompt` header without rows: update the prompt and keep the window open with the query intact.
+
+### Output headers and rows
+
+Rows use the dmenu metadata format. A NUL-leading line is a header:
 
 | Header | Meaning |
 | --- | --- |
-| `\0prompt\x1fText` | prompt label |
-| `\0no-custom\x1ftrue` | disable custom input |
-| `\0keep-selection\x1ftrue` | keep the selected row after custom input |
-| `\0data\x1f...` | opaque data returned with the selection |
-| `\0markup-rows\x1ftrue` | accepted, but Pango markup is not rendered |
-| rows with `icon` / `info` / `meta` | same metadata format as dmenu |
+| `\0prompt\x1fText` | Prompt label. Omitted means keep the current prompt. |
+| `\0data\x1f<opaque>` | Store state for later invocations. Never assigned to the query, never printed. Omitted preserves the stored value; an empty value clears it (later exported as an empty string). |
+| `\0no-custom\x1ftrue` | Disable custom input (sticky for the session). |
+| `\0keep-selection\x1ftrue` | Restore the previous selection after callbacks 1/2 when the row still exists. |
+| `\0markup-rows\x1ftrue` | Accepted with a warning: plain text is drawn, Pango markup is not rendered. |
 
-Custom input is sent when Enter is pressed with a query that does not match an existing row. A script that returns rows keeps the window open so the new row can be confirmed. `markup-rows` triggers a warning; plain text is drawn.
+Unknown script headers warn on stderr (`foto: unsupported script header '...'`) and are ignored. Rows may use `icon`, `info`, `meta`, and `nonselectable` as in dmenu.
+
+### Output and exit codes
+
+Accepting a row (or custom input) prints with the same rules as dmenu: display text by default, `--index`/`--format i` for row index (custom input falls back to text), `--accept-nth` for a field, and `--multi-select` marks. `foto --show script` exits 0 on accept and on `Escape`; it prints only on accept. An initial script failure shows a `Script error: ...` notice row; later failures print to stderr and leave the list usable. A missing `[script] command` is a startup error.
+
+See [Scripting and protocols](scripting.md#script-mode-modi) for a complete stateful example.
 
 ## Rofi `.rasi` themes and configs
 
-Pass a theme with `--theme path.rasi` or set `[general] theme_rasi`. A Rofi `config.rasi` can be used directly; `@import` and `@theme "name"` are resolved. Theme lookup order:
+Pass a theme with `--theme path.rasi` or set `[general] theme_rasi` (`--theme` wins). A Rofi `config.rasi` can be used directly. Requires the `rasi` feature; in a core build, setting a theme is an error.
 
-1. `FOTO_ROFI_THEME_DIRS` (colon-separated extra directories)
+Lookup order for `@theme "name"`:
+
+1. `FOTO_ROFI_THEME_DIRS` (colon-separated extra directories, searched first)
 2. `$XDG_CONFIG_HOME/rofi/themes` (default `~/.config/rofi/themes`)
-3. `~/.local/share/rofi/themes`
-4. `$XDG_DATA_DIRS/rofi/themes`
+3. `$XDG_DATA_HOME/rofi/themes` (default `~/.local/share/rofi/themes`)
+4. `$XDG_DATA_DIRS/rofi/themes` (defaults `/usr/local/share/rofi/themes`, `/usr/share/rofi/themes`)
 5. `/usr/share/rofi/themes`
 
-Supported mappings include:
+`@import "path"` resolves relative to the importing file (or absolute / `~`). Imports are deduplicated by canonical path; nesting is limited to 8 levels. A missing imported theme/file warns and is skipped; a missing main theme file is fatal.
 
-- Colors: `background-color`, `text-color`, `border-color`, `@define-color`, `@theme` / `@import` variables.
-- Font family and size (`font: "Family 15"`), padding, margins and element spacing.
-- Borders (`border`, `border-color`, `border-radius`), window `width` / `height`, `lines`.
-- `element selected` / `element-text selected` selection colors.
-- Widget-tree blocks such as `window`, `mainbox`, `inputbar`, `prompt`, `entry`, `listview`, `element`, `element-text`, `mode-switcher`, `textbox` and `icon-current-entry` are accepted.
+Supported mappings (full table and selector order in [Themes](themes.md#supported-mappings)):
 
-Unsupported properties (for example `background-image`, `modi`, `show-icons`, `columns`, `orientation`, `children`) are ignored with one warning each. `.rasi` support is a style-mapping subset, not a complete Rofi layout engine. Theme files are fingerprinted into the compiled theme cache, so editing a theme or an imported file invalidates the cache.
+- Colors: window background, text/foreground (element-text/element/window), selected-row background/text, window border color, prompt/highlight, `@define-color` variables.
+- Style: font family/size, window padding, element padding + list spacing (derived row height), border width (numeric `border`), border radius, `lines`, `width`, `height`.
+- Selectors: `window`, `mainbox`, `inputbar`, `prompt`, `entry`, `listview`, `element`, `element-text`, `element selected`, `mode-switcher`, `textbox`, `icon-current-entry`, comma lists, and variants with `.`/trailing `normal`.
+
+Precedence:
+
+- A rule matching a more specific selector beats a later rule matching a broader selector (`window` beats a trailing `*`; `element selected` beats `*`).
+- Equal specificity: the later rule wins.
+- Within a rule, the later declaration wins.
+
+The compiled cache lives at `$XDG_CACHE_HOME/foto/themes/<sha256>.bin` and is invalidated when the main file or any imported file changes (mtime/size fingerprint). A corrupt cache is ignored. Theme warnings are printed to stderr as `foto: theme: ...`.
+
+Non-ASCII: comment parsing is UTF-8-safe; non-ASCII text in comments, font names, and `@import` paths is preserved. `//` and `/* */` markers inside quoted strings are not treated as comments.
+
+Unsupported properties (for example `background-image`, `modi`, `show-icons`, `columns`, `orientation`, `children`) are ignored with one warning per property; unsupported `@`-rules warn once and are skipped. `margin` and `cursor` are accepted without effect. `.rasi` support is a style-mapping subset, not a complete Rofi layout engine; see [Themes](themes.md#limitations).
 
 ## Wallpaper backends
 
 | Backend | Invocation | Notes |
 | --- | --- | --- |
-| `auto` | probes processes and sockets | order: `awww`/`swww-daemon` → `hyprpaper` → `wally` → `swaybg` → `wbg` → `mpvpaper` |
-| `awww` | `awww img <path>` + options | falls back to `swww` when `awww` is absent |
-| `swww` | `swww img <path>` | alias of the same option set |
-| `swaybg` | `swaybg -i <path> -m <mode> [-o <output>] [-c <color>]` | spawn-and-replace; `wait_ms` grace period |
-| `wally` | `wally [-o <output>] -i <path> -m <mode> [-b <color>]` | Rust `swaybg`-style setter; same lifecycle as swaybg |
-| `hyprpaper` | `hyprctl hyprpaper ...` | legacy reload/compat requests; automatic fallback to hyprpaper ≥ 0.8 `wallpaper ,<path>` |
-| `wbg` | `wbg` + `wbg_args` | extra argv appended before the path |
-| `mpvpaper` | `mpvpaper` + `mpvpaper_args` | output name / `all` appended after options |
-| `custom` | `[wallpaper] command` | shell template or argv array |
+| `auto` | probes `/proc` and sockets in `$XDG_RUNTIME_DIR`/`/tmp` | order: `awww`/`swww-daemon` → `hyprpaper` → `wally` → `swaybg` → `wbg` → `mpvpaper`; errors if none |
+| `awww` | `awww img PATH [options]` | falls back to `swww` when `awww` is absent; waits and reports failure |
+| `swww` | `swww img PATH [options]` | falls back to `awww` when `swww` is absent |
+| `swaybg` | `swaybg -i PATH -m MODE [-o OUTPUT] [-c COLOR]` | spawn-and-replace; `wait_ms` grace |
+| `wally` | `wally [-o OUTPUT] -i PATH -m MODE [-b COLOR]` | swaybg-style setter; same lifecycle; `color` maps to `-b` |
+| `hyprpaper` | `hyprctl hyprpaper ...` | `reload` or `compat`; automatic fallback to `hyprctl hyprpaper wallpaper ,PATH` when the legacy reload/preload request is rejected on hyprpaper ≥ 0.8 |
+| `wbg` | `wbg [-o OUTPUT] <wbg_args...> PATH` | spawn-and-replace; `wbg_args` expanded; `mode`/`color` are not injected |
+| `mpvpaper` | `mpvpaper <mpvpaper_args...> OUTPUT PATH` | spawn-and-replace; output is the focused/configured output or `all` |
+| `custom` | `[wallpaper] command` | shell string or argv list; takes precedence over `backend` |
 
-Empty `awww`/`swww` fallbacks, missing binaries and failed `awww`/`hyprctl` commands surface a non-zero exit with the adapter error. Spawn-and-replace backends start the replacement in its own session, wait `wait_ms`, then SIGTERM only older matching processes in the same Wayland session and target output.
+Placeholders for `command`, `[custom]`, and `wbg_args`/`mpvpaper_args`: `{path}`, `{raw_path}`, `{filename}`, `{dir}`, `{output}`, `{width}`, `{height}` (shell-quoted in shell templates, raw in argv; `{path}` raw in argv). Missing `{output}` or unreadable dimensions fail before running the command.
 
-`wally` is a foreground process like `swaybg`, so `auto` detects it only when an instance is already running. Set `backend = "wally"` in `[wallpaper]` to use it as the wallpaper setter. `config.color` maps to wally `-b` (padding color for `fit`/`center`); wally `-c` replaces the image with a solid color.
+Failure behavior: missing binaries, empty/invalid options, failed `awww`/`swww`/`hyprctl` requests, and spawn errors surface a non-zero exit with the adapter's error (including stderr when available). The only automatic retry is the hyprpaper legacy-to-new request fallback.
 
-## Window and compositor support
+Spawn-and-replace safety: after starting the new process detached (`setsid`) and waiting `wait_ms` (default 120 ms), `foto` SIGTERMs only older processes in the same Wayland session (`WAYLAND_DISPLAY`, `XDG_RUNTIME_DIR`) whose identity matches the backend program — kernel `comm`, `argv[0]` basename, or an `sh`/`bash` interpreter script (`argv[1]`) basename — and whose output matches (or that have no output flag; `mpvpaper` must mention the output or `all`). Arguments that merely mention a backend name (`man swaybg`, `ssh host wbg`) are ignored. The new PID and `foto` itself are excluded; old instances get up to 400 ms to exit.
 
-- `foto` requires `zwlr_layer_shell_v1`: Sway, Hyprland, Niri, River 0.2.x / wlroots 0.16, Labwc and similar compositors.
-- `window` mode lists toplevels via `zwlr_foreign_toplevel_manager_v1`. Activation requires the wlr manager; compositors exposing only `ext-foreign-toplevel-list-v1` can list windows but not activate them. Neither protocol exposes an urgent flag.
-- River ≥ 0.5 uses `river_layer_shell_v1` and is not supported by the current wlr-layer-shell backend.
-- X11, GNOME/Mutter and non-layer-shell desktops are not supported.
+## Image formats
+
+| Format | Availability |
+| --- | --- |
+| PNG, JPEG, WebP, GIF, BMP, ICO, SVG | always (core) |
+| SVGZ (gzip-compressed SVG) | always; gzip is inflated with a 64 MiB cap; raw gzip payloads are also sniffed as SVG after raster decode fails |
+| AVIF | `codec-avif` / `full` (system `libdav1d`); ignored in core |
+| JPEG XL | `codec-jxl` / `full`; ignored in core |
+
+Animated GIF and WebP play in split preview and inspect. Animation decoding is bounded: dimension limit 16,384 px, allocation limit 512 MiB, at most 512 frames and 64 MiB decoded frames per animation; static WebP is decoded once and used as its own preview. GIF and still images use the same dimension/allocation limits. SVG text and embedded raster images require `svg-text`/`full`; vector SVG renders in core. Hidden entries are skipped in image walks; symlinked files/directories are followed and deduplicated, and symlink loops are skipped via canonical-directory tracking. In the file browser, unsupported files are still listed and can be opened with `xdg-open`.
+
+## Windows and compositors
+
+- Requires `zwlr_layer_shell_v1`: Sway, Hyprland, Niri, River 0.2.x (wlroots 0.16), Labwc, and similar.
+- River ≥ 0.5 uses `river_layer_shell_v1` and is not supported by the current layer-shell backend.
+- X11, GNOME/Mutter, and other non-layer-shell desktops are not supported.
+- `window` mode lists toplevels via `zwlr_foreign_toplevel_manager_v1` and activates through it. Compositors exposing only `ext_foreign_toplevel_list_v1` can list windows, but activation exits with an explanatory error. Neither protocol exposes an urgent flag; `foto` marks active, minimized, and fullscreen states.
+- Multi-output: output names come from `zxdg_output_manager_v1`; fractional scaling uses `wp_fractional_scale_v1` + `wp_viewporter` when available, otherwise integer buffer scale.
+- Pointer: left-click selects a row or the clicked grid cell (including captions and scrolled rows; gaps, the preview pane, and clipped rows select nothing). There is no double-click action; use `Enter` to open. Wheel moves selection.
+- Key map: xkbcommon; `Tab`/`Shift+Tab` switching, key repeat from the compositor's rate/delay.
 
 ## Tested compatibility
 
-The repository includes `scripts/compat-smoke.py`, a self-contained suite with mock executables that covers 35 scenarios: Rofi/Fuzzel dmenu flags, multi-select, custom placeholders, image-preview and `images -` pipelines, `images`/`wallpaper` subcommands, `default_mode`, `--show wallpaper`, run/ssh/combi/mode switching, script selection and custom input, `.rasi` compile and cache hits, every wallpaper adapter, auto-detection priority, failure surfacing and filebrowser `xdg-open`.
+What is covered in CI:
 
-Live checks are also part of development: real `swaybg` and `wally` under nested Sway, real `hyprpaper` 0.8.5 under nested Hyprland, Rofi config/theme selection, and window activation on wlroots and Hyprland.
+- Unit tests for CLI parsing, config/KDL, Rofi theme imports/cache/selectors/non-ASCII, dmenu headers/metadata, script callbacks/data/custom-input placement, drun/run cache invalidation, keybindings, app navigation/grid math/favorites/inspect, wallpaper args/detection/process matching, media decoding (SVGZ, animation limits/cancellation, static WebP), cache LRU/TTL, scheduler generations, symlink loops, and Wayland helpers.
+- `scripts/test-install.sh` runs offline and verifies installer syntax, removed options, dry-run plans without clone/fetch, `--package` validation, and `--no-deps` handling.
+
+What the live compatibility suite covers (`scripts/compat-smoke.py`, run manually in a Wayland session with `wp_virtual_keyboard` support and mock wallpaper tools):
+
+- Rofi/Fuzzel dmenu flags and `--format i`/`--index`; multi-select with `Shift+Enter`.
+- Custom placeholders; direct `foto wallpaper FILE`; `--dmenu --image-preview`, `images -`, `images PATH...`, `wallpaper PATH...`, `wallpaper` with no path, `default_mode = "wallpaper"`, and `--show wallpaper`.
+- `run` launch and `Shift+Enter` terminal launch; `ssh` terminal launch; `combi` action preservation; `Tab`/`Shift+Tab` state; script selection callback and custom input (`ROFI_RETV=2`); `.rasi` first compile and cache hit.
+- Every wallpaper adapter (awww, swww, hyprpaper reload and compat preload/wallpaper/unload, swaybg, wally, wbg, mpvpaper), auto-detection priority (awww-daemon, swww socket, swaybg over wbg, wally over swaybg), actionable no-daemon error, adapter failure surfacing, and filebrowser `xdg-open`.
+
+The suite prints its own pass/fail count; it is not pinned in this document. It is not part of CI because it needs a live compositor. Run it when changing Wayland, input, media, theme, or wallpaper code; use `FOTO_SMOKE_FEATURES=full` to cover optional features.
+
+## Known limitations
+
+- `.rasi` is a style subset; Pango markup, widget layout, images, icon rows, and `modi` config semantics are not implemented.
+- `window` activation requires the wlr foreign-toplevel manager; the ext protocol is list-only.
+- Script mode is callback-per-invocation, not a long-running modi process; selection updates are coalesced while a callback runs and custom input during a callback is dropped.
+- Custom actions run only in `images`/`filebrowser` (detached, browser stays open) and `dmenu` (exit code + optional selection); they are no-ops in other modes.
+- Direct `foto wallpaper FILE` has no focused output; set `[wallpaper] output` for `{output}`/`-o`.
+- Prebuilt releases are x86_64 only; other architectures use the source/package paths.
+- Nix expressions are provided as a convenience and are not built in CI.
+- Pango markup, Rofi urgent rows, and Rofi icon-row settings are not rendered; row `icon` metadata is resolved from the icon theme.

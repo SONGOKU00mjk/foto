@@ -5,12 +5,17 @@
 
 use fast_image_resize::images::Image as FirImage;
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
+use flate2::read::GzDecoder;
+use image::ImageDecoder;
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 
 /// Largest image dimension we decode, to bound memory on hostile inputs.
 pub const MAX_DIMENSION: u32 = 16_384;
 pub const MAX_ALLOC: u64 = 512 * 1024 * 1024;
+/// Largest decompressed gzip SVG we will parse, guarding against gzip bombs.
+const MAX_SVG_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedImage {
@@ -20,12 +25,6 @@ pub struct DecodedImage {
     /// Natural dimensions of the source image (before thumbnail scaling).
     pub source_width: u32,
     pub source_height: u32,
-}
-
-impl DecodedImage {
-    pub fn byte_len(&self) -> usize {
-        self.rgba.len()
-    }
 }
 
 pub fn premultiply(data: &mut [u8]) {
@@ -81,11 +80,7 @@ fn decode_raster(bytes: &[u8]) -> Result<DecodedImage, String> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|e| format!("cannot inspect image format: {e}"))?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_DIMENSION);
-    limits.max_image_height = Some(MAX_DIMENSION);
-    limits.max_alloc = Some(MAX_ALLOC);
-    reader.limits(limits);
+    reader.limits(image_limits());
     let image = reader
         .decode()
         .map_err(|e| format!("cannot decode image: {e}"))?;
@@ -115,6 +110,14 @@ fn decode_svg(bytes: &[u8], max_w: u32, max_h: u32) -> Result<DecodedImage, Stri
     let scale = (max_w as f32 / src_w).min(max_h as f32 / src_h);
     let width = ((src_w * scale).round() as u32).clamp(1, max_w.max(1));
     let height = ((src_h * scale).round() as u32).clamp(1, max_h.max(1));
+    let pixmap_bytes = u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(4);
+    if pixmap_bytes > MAX_ALLOC {
+        return Err(format!(
+            "cannot allocate {width}x{height} pixmap for SVG: exceeds memory limit"
+        ));
+    }
     let mut pixmap = tiny_skia::Pixmap::new(width, height)
         .ok_or_else(|| format!("cannot allocate {width}x{height} pixmap for SVG"))?;
     let transform = tiny_skia::Transform::from_scale(width as f32 / src_w, height as f32 / src_h);
@@ -144,7 +147,6 @@ fn is_jxl(bytes: &[u8], path: Option<&Path>) -> bool {
 
 #[cfg(feature = "codec-jxl")]
 fn decode_jxl(bytes: &[u8]) -> Result<DecodedImage, String> {
-    use image::ImageDecoder;
     let decoder = jxl_oxide::integration::JxlDecoder::new(std::io::Cursor::new(bytes))
         .map_err(|e| format!("cannot decode JXL: {e}"))?;
     let (width, height) = decoder.dimensions();
@@ -174,12 +176,13 @@ pub fn decode_file_fit(path: &Path, max_w: u32, max_h: u32) -> Result<DecodedIma
     let max_w = max_w.clamp(1, MAX_DIMENSION);
     let max_h = max_h.clamp(1, MAX_DIMENSION);
     let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    let is_svg = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz"));
-    if is_svg {
-        return decode_svg(&bytes, max_w, max_h);
+    if is_svg_extension(path) {
+        let svg = if is_gzip(&bytes) {
+            gunzip_svg(path, &bytes)?
+        } else {
+            bytes
+        };
+        return decode_svg(&svg, max_w, max_h);
     }
     #[cfg(feature = "codec-jxl")]
     if is_jxl(&bytes, Some(path)) {
@@ -187,12 +190,51 @@ pub fn decode_file_fit(path: &Path, max_w: u32, max_h: u32) -> Result<DecodedIma
     }
     let decoded = match decode_raster(&bytes) {
         Ok(decoded) => decoded,
-        Err(_) if bytes.starts_with(b"\x1f\x8b") || looks_like_svg(&bytes) => {
-            decode_svg(&bytes, max_w, max_h)?
+        Err(raster_err) => {
+            // Raw gzip is only treated as an SVG after inflating it; anything
+            // else keeps the original raster decode error.
+            let svg = if is_gzip(&bytes) {
+                let inflated = gunzip_svg(path, &bytes)?;
+                if !looks_like_svg(&inflated) {
+                    return Err(raster_err);
+                }
+                inflated
+            } else if looks_like_svg(&bytes) {
+                bytes
+            } else {
+                return Err(raster_err);
+            };
+            decode_svg(&svg, max_w, max_h)?
         }
-        Err(err) => return Err(err),
     };
     resize_image(decoded, max_w, max_h)
+}
+
+fn is_svg_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz"))
+}
+
+fn is_gzip(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0x1f, 0x8b])
+}
+
+/// Inflate gzip-compressed SVG data (`.svgz`). Output is capped so a gzip bomb
+/// cannot exhaust memory before the XML parser sees it.
+fn gunzip_svg(path: &Path, bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let mut output = Vec::new();
+    GzDecoder::new(bytes)
+        .take(MAX_SVG_BYTES + 1)
+        .read_to_end(&mut output)
+        .map_err(|e| format!("cannot decompress {}: {e}", path.display()))?;
+    if output.len() as u64 > MAX_SVG_BYTES {
+        return Err(format!(
+            "decompressed {} exceeds the {MAX_SVG_BYTES} byte SVG limit",
+            path.display()
+        ));
+    }
+    Ok(output)
 }
 
 fn looks_like_svg(bytes: &[u8]) -> bool {
@@ -206,6 +248,14 @@ pub fn resize_image(image: DecodedImage, max_w: u32, max_h: u32) -> Result<Decod
     let (target_w, target_h) = fit_within(image.width, image.height, max_w, max_h);
     if target_w == image.width && target_h == image.height {
         return Ok(image);
+    }
+    let target_bytes = u64::from(target_w)
+        .saturating_mul(u64::from(target_h))
+        .saturating_mul(4);
+    if target_bytes > MAX_ALLOC {
+        return Err(format!(
+            "cannot resize image to {target_w}x{target_h}: exceeds memory limit"
+        ));
     }
     let src = FirImage::from_vec_u8(image.width, image.height, image.rgba, PixelType::U8x4)
         .map_err(|e| format!("cannot prepare image for resizing: {e}"))?;
@@ -229,12 +279,13 @@ pub fn resize_image(image: DecodedImage, max_w: u32, max_h: u32) -> Result<Decod
 
 /// Read only the natural dimensions of an image without decoding all pixels.
 pub fn image_dimensions(path: &Path) -> Result<(u32, u32), String> {
-    let is_svg = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("svg") || e.eq_ignore_ascii_case("svgz"));
-    if is_svg {
+    if is_svg_extension(path) {
         let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let bytes = if is_gzip(&bytes) {
+            gunzip_svg(path, &bytes)?
+        } else {
+            bytes
+        };
         let options = resvg::usvg::Options::default();
         let tree = resvg::usvg::Tree::from_data(&bytes, &options)
             .map_err(|e| format!("invalid SVG: {e}"))?;
@@ -250,7 +301,6 @@ pub fn image_dimensions(path: &Path) -> Result<(u32, u32), String> {
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("jxl"))
     {
-        use image::ImageDecoder;
         let file =
             fs::File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
         let decoder = jxl_oxide::integration::JxlDecoder::new(file)
@@ -274,13 +324,39 @@ pub fn image_dimensions(path: &Path) -> Result<(u32, u32), String> {
     Ok((width, height))
 }
 
+/// Limits applied to still and animated raster decoding.
+fn image_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DIMENSION);
+    limits.max_image_height = Some(MAX_DIMENSION);
+    limits.max_alloc = Some(MAX_ALLOC);
+    limits
+}
+
 /// Decode an animated GIF/WebP into frames (premultiplied RGBA) and delays.
 pub fn decode_animation(
     path: &Path,
     max_w: u32,
     max_h: u32,
 ) -> Result<Vec<(DecodedImage, u32)>, String> {
+    decode_animation_cancellable(path, max_w, max_h, || false)
+}
+
+/// Decode an animated image, polling `cancelled` between frames so a stale
+/// animation stops promptly instead of decoding to completion. Returns an
+/// error once cancellation is requested.
+pub(crate) fn decode_animation_cancellable(
+    path: &Path,
+    max_w: u32,
+    max_h: u32,
+    cancelled: impl Fn() -> bool,
+) -> Result<Vec<(DecodedImage, u32)>, String> {
     use image::AnimationDecoder;
+    if cancelled() {
+        return Err("animation decode cancelled".to_string());
+    }
+    let max_w = max_w.clamp(1, MAX_DIMENSION);
+    let max_h = max_h.clamp(1, MAX_DIMENSION);
     let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let is_gif = path
         .extension()
@@ -294,19 +370,47 @@ pub fn decode_animation(
     let mut total_bytes = 0usize;
     let cursor = std::io::Cursor::new(bytes);
     let iter: Box<dyn Iterator<Item = image::ImageResult<image::Frame>>> = if is_gif {
-        Box::new(
-            image::codecs::gif::GifDecoder::new(cursor)
-                .map_err(|e| e.to_string())?
-                .into_frames(),
-        )
+        let mut decoder = image::codecs::gif::GifDecoder::new(cursor).map_err(|e| e.to_string())?;
+        decoder
+            .set_limits(image_limits())
+            .map_err(|e| e.to_string())?;
+        Box::new(decoder.into_frames())
     } else {
-        Box::new(
-            image::codecs::webp::WebPDecoder::new(cursor)
-                .map_err(|e| e.to_string())?
-                .into_frames(),
-        )
+        let decoder = image::codecs::webp::WebPDecoder::new(cursor).map_err(|e| e.to_string())?;
+        let (width, height) = decoder.dimensions();
+        check_animation_dimensions(width, height)?;
+        if !decoder.has_animation() {
+            // Static WebP: decode it once as a still image so the caller can
+            // use the frame as the preview thumbnail instead of decoding the
+            // file a second time through the regular thumbnail path.
+            let still = image::DynamicImage::from_decoder(decoder)
+                .map_err(|e| format!("cannot decode WebP: {e}"))?;
+            let rgba = still.to_rgba8();
+            let (width, height) = rgba.dimensions();
+            if width == 0 || height == 0 {
+                return Err("image has zero dimensions".to_string());
+            }
+            let mut data = rgba.into_raw();
+            premultiply(&mut data);
+            let image = resize_image(
+                DecodedImage {
+                    width,
+                    height,
+                    rgba: data,
+                    source_width: width,
+                    source_height: height,
+                },
+                max_w,
+                max_h,
+            )?;
+            return Ok(vec![(image, 100)]);
+        }
+        Box::new(decoder.into_frames())
     };
     for frame in iter {
+        if cancelled() {
+            return Err("animation decode cancelled".to_string());
+        }
         let frame = frame.map_err(|e| e.to_string())?;
         let delay = frame.delay().numer_denom_ms();
         let delay_ms = if delay.0 == 0 {
@@ -339,10 +443,35 @@ pub fn decode_animation(
             break;
         }
     }
+    if cancelled() {
+        return Err("animation decode cancelled".to_string());
+    }
     if frames.is_empty() {
         return Err("animation has no frames".to_string());
     }
     Ok(frames)
+}
+
+/// Reject animation canvases that would exceed the dimension or allocation
+/// limits before a frame decoder allocates its buffer.
+fn check_animation_dimensions(width: u32, height: u32) -> Result<(), String> {
+    if width == 0 || height == 0 {
+        return Err("image has zero dimensions".to_string());
+    }
+    if width > MAX_DIMENSION || height > MAX_DIMENSION {
+        return Err(format!(
+            "animation dimensions {width}x{height} exceed the {MAX_DIMENSION} pixel limit"
+        ));
+    }
+    let bytes = u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(4);
+    if bytes > MAX_ALLOC {
+        return Err(format!(
+            "animation dimensions {width}x{height} exceed the {MAX_ALLOC} byte allocation limit"
+        ));
+    }
+    Ok(())
 }
 
 // Small helper so the resize options builder stays readable.
@@ -477,6 +606,109 @@ mod tests {
         assert_eq!(frames[0].1, 100);
         assert_eq!(frames[1].1, 200);
         assert_eq!(&frames[0].0.rgba[..4], &[255, 0, 0, 255]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(data).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn decodes_gzip_compressed_svg_and_rejects_bad_gzip() {
+        let dir = temp_dir("svgz");
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50" viewBox="0 0 100 50"><rect width="100" height="50" fill="#00ff00"/></svg>"##;
+        let path = dir.join("icon.svgz");
+        fs::write(&path, gzip(svg.as_bytes())).unwrap();
+        let img = decode_file_fit(&path, 64, 64).unwrap();
+        assert_eq!((img.width, img.height), (64, 32));
+        assert_eq!(&img.rgba[..4], &[0, 255, 0, 255]);
+        assert_eq!(image_dimensions(&path).unwrap(), (100, 50));
+
+        // Raw gzip is only treated as SVG after it is inflated.
+        let sniffed = dir.join("compressed.bin");
+        fs::write(&sniffed, gzip(svg.as_bytes())).unwrap();
+        let img = decode_file_fit(&sniffed, 64, 64).unwrap();
+        assert_eq!((img.width, img.height), (64, 32));
+
+        // Corrupt gzip errors without panicking.
+        let bad = dir.join("bad.svgz");
+        fs::write(&bad, [0x1f, 0x8b, 0x08, 0x00, 0xde, 0xad, 0xbe, 0xef]).unwrap();
+        assert!(decode_file_fit(&bad, 64, 64).is_err());
+        assert!(image_dimensions(&bad).is_err());
+
+        // Valid gzip that does not contain an SVG still fails to decode.
+        let not_svg = dir.join("not-svg.svgz");
+        fs::write(&not_svg, gzip(b"plain text, not svg")).unwrap();
+        assert!(decode_file_fit(&not_svg, 64, 64).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn static_webp_is_returned_as_a_single_frame() {
+        use image::ImageEncoder;
+        let dir = temp_dir("webp-still");
+        let path = dir.join("still.webp");
+        let img: ImageBuffer<Rgba<u8>, Vec<u8>> =
+            ImageBuffer::from_pixel(4, 2, Rgba([10, 20, 30, 255]));
+        let file = fs::File::create(&path).unwrap();
+        image::codecs::webp::WebPEncoder::new_lossless(file)
+            .write_image(img.as_raw(), 4, 2, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        let frames = decode_animation(&path, 16, 16).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!((frames[0].0.width, frames[0].0.height), (4, 2));
+        assert_eq!(&frames[0].0.rgba[..4], &[10, 20, 30, 255]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn animation_limits_reject_oversized_canvases() {
+        assert!(check_animation_dimensions(0, 10).is_err());
+        assert!(check_animation_dimensions(MAX_DIMENSION + 1, 10).is_err());
+        assert!(check_animation_dimensions(MAX_DIMENSION, MAX_DIMENSION).is_err());
+        assert!(check_animation_dimensions(64, 64).is_ok());
+
+        let dir = temp_dir("gif-huge");
+        let path = dir.join("huge.gif");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"GIF89a");
+        bytes.extend_from_slice(&((MAX_DIMENSION + 1) as u16).to_le_bytes());
+        bytes.extend_from_slice(&10u16.to_le_bytes());
+        bytes.extend_from_slice(&[0x00, 0x00, 0x00, 0x3b]);
+        fs::write(&path, bytes).unwrap();
+        assert!(decode_animation(&path, 64, 64).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn animation_decoding_stops_between_frames_when_cancelled() {
+        let dir = temp_dir("cancel");
+        let path = dir.join("anim.gif");
+        let mut encoder = image::codecs::gif::GifEncoder::new(fs::File::create(&path).unwrap());
+        for color in [[255, 0, 0, 255], [0, 0, 255, 255], [0, 255, 0, 255]] {
+            let frame: ImageBuffer<Rgba<u8>, Vec<u8>> = ImageBuffer::from_pixel(2, 2, Rgba(color));
+            encoder
+                .encode_frame(image::Frame::from_parts(
+                    frame,
+                    0,
+                    0,
+                    image::Delay::from_numer_denom_ms(100, 1),
+                ))
+                .unwrap();
+        }
+        drop(encoder);
+        let calls = AtomicUsize::new(0);
+        // Let the first frame decode, then cancel before the second.
+        let result = decode_animation_cancellable(&path, 16, 16, || {
+            calls.fetch_add(1, Ordering::SeqCst) >= 2
+        });
+        assert!(result.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
         let _ = fs::remove_dir_all(&dir);
     }
 

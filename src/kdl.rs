@@ -591,6 +591,7 @@ pub fn parse_config(input: &str) -> Result<ConfigFile, String> {
 mod tests {
     use super::*;
     use crate::config::Config;
+    use crate::entry::ModeId;
 
     const SAMPLE_KDL: &str = r##"
         // foto KDL configuration sample
@@ -665,7 +666,7 @@ mod tests {
     fn parses_kdl_into_equivalent_config() {
         let kdl = parse_config(SAMPLE_KDL).unwrap();
         let cfg = Config::from_file(kdl).unwrap();
-        assert_eq!(cfg.default_mode, "images");
+        assert_eq!(cfg.default_mode, ModeId::Images);
         assert_eq!(cfg.terminal, vec!["foot", "--hold"]);
         assert_eq!(cfg.mode_order.len(), 3);
         assert!(cfg.mode_switcher);
@@ -714,7 +715,7 @@ mod tests {
     fn example_kdl_config_is_valid_and_matches_defaults() {
         let kdl = parse_config(include_str!("../config.example.kdl")).unwrap();
         let cfg = Config::from_file(kdl).unwrap();
-        assert_eq!(cfg.default_mode, "drun");
+        assert_eq!(cfg.default_mode, ModeId::Drun);
         assert_eq!(
             cfg.layout_for("drun").unwrap().font,
             "JetBrainsMono Nerd Font"
@@ -735,6 +736,16 @@ mod tests {
             cfg.keymap
                 .action_for(&crate::keybind::Chord::parse("ctrl+s").unwrap()),
             Some(crate::keybind::Action::SortNext)
+        );
+    }
+
+    #[test]
+    fn invalid_default_mode_is_rejected() {
+        let kdl = parse_config("general { default_mode \"bogus\" }").unwrap();
+        let err = Config::from_file(kdl).unwrap_err();
+        assert!(
+            err.starts_with("general.default_mode: unknown mode 'bogus'"),
+            "unexpected error: {err}"
         );
     }
 }

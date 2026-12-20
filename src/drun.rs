@@ -12,21 +12,22 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-const MAGIC: &[u8] = b"FOTODRUN1";
+const MAGIC: &[u8] = b"FOTODRUN2";
 const MAX_DEPTH: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct SourceFingerprint {
+struct FileFingerprint {
     path: String,
     secs: i64,
     nanos: u32,
+    size: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct CacheKey {
     locale: String,
     desktop: String,
-    sources: Vec<SourceFingerprint>,
+    files: Vec<FileFingerprint>,
 }
 
 #[derive(Debug, Clone)]
@@ -45,31 +46,44 @@ pub struct LoadedDrun {
     pub warnings: Vec<String>,
 }
 
+fn file_fingerprint(path: &Path) -> FileFingerprint {
+    let meta = fs::metadata(path).ok();
+    let (secs, nanos) = meta
+        .as_ref()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| (duration.as_secs() as i64, duration.subsec_nanos()))
+        .unwrap_or((0, 0));
+    FileFingerprint {
+        path: path.to_string_lossy().into_owned(),
+        secs,
+        nanos,
+        size: meta.map(|meta| meta.len()).unwrap_or(0),
+    }
+}
+
 fn current_key(
     app_dirs: &[PathBuf],
     locale_candidates: &[String],
     current_desktops: &[String],
 ) -> CacheKey {
-    let mut sources = Vec::new();
+    // Fingerprint every desktop file rather than the top directory mtime so
+    // in-place edits (same filename, changed content) invalidate the cache.
+    let mut files = Vec::new();
     for dir in app_dirs {
-        let Ok(meta) = fs::metadata(dir) else {
-            continue;
-        };
-        if !meta.is_dir() {
+        if !dir.is_dir() {
             continue;
         }
-        let modified = meta.modified().unwrap_or(UNIX_EPOCH);
-        let dur = modified.duration_since(UNIX_EPOCH).unwrap_or_default();
-        sources.push(SourceFingerprint {
-            path: dir.to_string_lossy().into_owned(),
-            secs: dur.as_secs() as i64,
-            nanos: dur.subsec_nanos(),
-        });
+        let mut found = Vec::new();
+        collect_recursive(dir, dir, 0, &mut found);
+        for (path, _) in found {
+            files.push(file_fingerprint(&path));
+        }
     }
     CacheKey {
         locale: locale_candidates.join("\x1f"),
         desktop: current_desktops.join(":"),
-        sources,
+        files,
     }
 }
 
@@ -228,11 +242,12 @@ fn encode_cache(key: &CacheKey, records: &[DrunRecord]) -> Vec<u8> {
     enc.bytes(MAGIC);
     enc.str(&key.locale);
     enc.str(&key.desktop);
-    enc.u32(key.sources.len() as u32);
-    for source in &key.sources {
-        enc.str(&source.path);
-        enc.i64(source.secs);
-        enc.u32(source.nanos);
+    enc.u32(key.files.len() as u32);
+    for file in &key.files {
+        enc.str(&file.path);
+        enc.i64(file.secs);
+        enc.u32(file.nanos);
+        enc.u64(file.size);
     }
     enc.u32(records.len() as u32);
     for record in records {
@@ -251,31 +266,33 @@ fn encode_cache(key: &CacheKey, records: &[DrunRecord]) -> Vec<u8> {
 }
 
 fn decode_cache(data: &[u8]) -> Result<(CacheKey, Vec<DrunRecord>), &'static str> {
-    let mut dec = Decoder::new(data);
-    let mut magic = [0u8; 9];
-    for slot in &mut magic {
-        *slot = dec.u8()?;
-    }
-    if magic != MAGIC {
+    if data.len() < MAGIC.len() || &data[..MAGIC.len()] != MAGIC {
         return Err("bad drun cache magic");
     }
+    let mut dec = Decoder::new(&data[MAGIC.len()..]);
     let locale = dec.str()?;
     let desktop = dec.str()?;
-    let source_count = dec.u32()? as usize;
-    if source_count > 1024 {
-        return Err("too many cache sources");
+    let file_count = dec.u32()? as usize;
+    if file_count > 200_000 {
+        return Err("too many cache files");
     }
-    let mut sources = Vec::with_capacity(source_count);
-    for _ in 0..source_count {
+    let mut files = Vec::with_capacity(file_count);
+    for _ in 0..file_count {
         let path = dec.str()?;
         let secs = dec.i64()?;
         let nanos = dec.u32()?;
-        sources.push(SourceFingerprint { path, secs, nanos });
+        let size = dec.u64()?;
+        files.push(FileFingerprint {
+            path,
+            secs,
+            nanos,
+            size,
+        });
     }
     let key = CacheKey {
         locale,
         desktop,
-        sources,
+        files,
     };
     let record_count = dec.u32()? as usize;
     if record_count > 200_000 {
@@ -416,11 +433,15 @@ mod tests {
     }
 
     fn write_desktop(path: &Path, name: &str, extra: &str) {
+        write_desktop_exec(path, name, "/bin/true", extra);
+    }
+
+    fn write_desktop_exec(path: &Path, name: &str, exec: &str, extra: &str) {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).unwrap();
         }
         let content =
-            format!("[Desktop Entry]\nType=Application\nName={name}\nExec=/bin/true\n{extra}\n");
+            format!("[Desktop Entry]\nType=Application\nName={name}\nExec={exec}\n{extra}\n");
         fs::write(path, content).unwrap();
     }
 
@@ -522,47 +543,74 @@ mod tests {
     }
 
     #[test]
-    fn directory_mtime_change_rebuilds_cache() {
+    fn editing_desktop_file_in_place_invalidates_cache() {
         let dir = temp_dir("invalidate");
         let apps = dir.join("applications");
         fs::create_dir_all(&apps).unwrap();
         let app = apps.join("app.desktop");
         write_desktop(&app, "Alpha", "");
         let cache = dir.join("cache.bin");
-        let first = load(
-            std::slice::from_ref(&apps),
-            &[],
-            &[],
-            &Frecency::empty(),
-            &cache,
-        );
+        let load_once = || {
+            load(
+                std::slice::from_ref(&apps),
+                &[],
+                &[],
+                &Frecency::empty(),
+                &cache,
+            )
+        };
+        let key = |locale: &[String], desktops: &[String]| {
+            current_key(std::slice::from_ref(&apps), locale, desktops)
+        };
+        let first = load_once();
         assert_eq!(first.entries[0].text, "Alpha");
+        assert!(read_cache(&cache, &key(&[], &[])).is_some());
 
-        // Changing file content does not change the directory mtime, so the
-        // cached index is reused.
+        // Editing Name in place (without adding/removing a directory entry)
+        // changes the file fingerprint and invalidates the cache.
+        std::thread::sleep(Duration::from_millis(20));
         write_desktop(&app, "Beta", "");
-        let second = load(
-            std::slice::from_ref(&apps),
-            &[],
-            &[],
-            &Frecency::empty(),
-            &cache,
-        );
-        assert_eq!(second.entries[0].text, "Alpha");
+        assert!(read_cache(&cache, &key(&[], &[])).is_none());
+        assert_eq!(load_once().entries[0].text, "Beta");
 
-        // Adding a directory entry changes the directory mtime and forces a
-        // rebuild which now sees the edited file.
-        std::thread::sleep(Duration::from_millis(10));
+        // Editing Exec in place invalidates too; the rebuilt index uses the
+        // new command even though the displayed name is unchanged.
+        std::thread::sleep(Duration::from_millis(20));
+        write_desktop_exec(&app, "Beta", "/bin/echo", "");
+        assert!(read_cache(&cache, &key(&[], &[])).is_none());
+        let second = load_once();
+        match &second.entries[0].action {
+            Action::Launch(spec) => assert_eq!(spec.program, "/bin/echo"),
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        // Adding a file changes the fingerprint and the rebuilt index sees it.
+        std::thread::sleep(Duration::from_millis(20));
         write_desktop(&apps.join("new.desktop"), "New App", "");
-        let third = load(
-            std::slice::from_ref(&apps),
-            &[],
-            &[],
-            &Frecency::empty(),
-            &cache,
-        );
+        assert!(read_cache(&cache, &key(&[], &[])).is_none());
+        let third = load_once();
         let names: Vec<&str> = third.entries.iter().map(|e| e.text.as_str()).collect();
         assert_eq!(names, vec!["Beta", "New App"]);
+
+        // Removing a file invalidates as well.
+        std::thread::sleep(Duration::from_millis(20));
+        fs::remove_file(&app).unwrap();
+        assert!(read_cache(&cache, &key(&[], &[])).is_none());
+        let fourth = load_once();
+        let names: Vec<&str> = fourth.entries.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(names, vec!["New App"]);
+        assert!(read_cache(&cache, &key(&[], &[])).is_some());
+
+        // A nested desktop file is fingerprinted as well.
+        let nested = apps.join("sub").join("nested.desktop");
+        write_desktop(&nested, "Nested One", "");
+        let fifth = load_once();
+        assert!(fifth.entries.iter().any(|e| e.text == "Nested One"));
+        std::thread::sleep(Duration::from_millis(20));
+        write_desktop(&nested, "Nested Two", "");
+        assert!(read_cache(&cache, &key(&[], &[])).is_none());
+        let sixth = load_once();
+        assert!(sixth.entries.iter().any(|e| e.text == "Nested Two"));
         let _ = fs::remove_dir_all(&dir);
     }
 

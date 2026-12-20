@@ -1,6 +1,6 @@
 #!/bin/sh
 # Smoke-test an installed foto binary (Cargo, Arch, or Nix package).
-# Usage: scripts/smoke-install.sh /path/to/foto [--full]
+# Usage: scripts/smoke-install.sh /path/to/foto
 # Checks --version/--help, then runs a live --dmenu selection when a Wayland
 # session and target/debug/examples/vkbd are available.
 set -eu

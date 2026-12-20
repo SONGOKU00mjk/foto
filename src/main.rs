@@ -3,7 +3,7 @@
 use foto::app::{App, DmenuItem, Selection, Settings};
 use foto::cli::{self, Cli};
 use foto::config::{Config, Layout};
-use foto::dmenu;
+use foto::dmenu::{self, DmenuBatch};
 use foto::drun;
 use foto::entry::{Entry, ModeId, SortMode};
 use foto::exec;
@@ -77,25 +77,30 @@ fn run() -> Result<ExitCode, String> {
             );
         }
     }
-    let requested = cli
-        .mode()
-        .unwrap_or(config.default_mode.as_str())
-        .to_string();
-    // `--show wallpaper` (and a `default_mode = "wallpaper"`) is the images
-    // browser with entries bound to the wallpaper action.
-    let requested_mode = if requested == "wallpaper" {
-        "images"
-    } else {
-        requested.as_str()
-    };
-    let mode = ModeId::parse(requested_mode).ok_or_else(|| {
-        format!(
-            "unknown mode '{requested}' (available: drun, dmenu, images, filebrowser, wallpaper)"
-        )
-    })?;
+    // `foto wallpaper PATH` with a single concrete file applies it directly
+    // without opening the picker; config, theme and [wallpaper] still apply.
+    if let Some(path) = cli.wallpaper_direct_path() {
+        wallpaper::apply(&config.wallpaper, path, config.wallpaper.output.as_deref())
+            .map_err(|err| format!("wallpaper action failed: {err}"))?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    let mode = resolve_mode(cli.mode(), config.default_mode)?;
     match mode {
         ModeId::Dmenu => run_dmenu(&cli, config),
         other => run_session(&cli, config, other),
+    }
+}
+
+/// Resolve the requested mode: an explicit CLI mode wins over
+/// `general.default_mode`. `wallpaper` is accepted as an alias for `images`.
+fn resolve_mode(requested: Option<&str>, default_mode: ModeId) -> Result<ModeId, String> {
+    match requested {
+        Some(name) => ModeId::parse(name).ok_or_else(|| {
+            format!(
+                "unknown mode '{name}' (available: drun, run, dmenu, images, filebrowser, wallpaper, window, ssh, combi, script)"
+            )
+        }),
+        None => Ok(default_mode),
     }
 }
 
@@ -173,7 +178,7 @@ fn load_mode_entries(
             }
             Ok((loaded.entries, None))
         }
-        ModeId::Images | ModeId::Filebrowser => initial_media_entries(mode, cli, config, seed),
+        mode if mode.is_browser() => initial_media_entries(mode, cli, config, seed),
         ModeId::Window => Ok((Vec::new(), None)),
         ModeId::Script => {
             if config.script.command.is_none() {
@@ -249,7 +254,7 @@ fn build_mode_instance(
     };
     let settings = build_settings(config, cli, &layout, prompt);
     let mut app = App::new(mode, entries, settings);
-    if matches!(mode, ModeId::Images | ModeId::Filebrowser) {
+    if mode.is_browser() {
         app.set_sort(Some(sort_mode(cli, config)));
     }
     app.set_current_dir(current_dir.clone());
@@ -386,6 +391,8 @@ fn run_session(cli: &Cli, config: Config, initial_mode: ModeId) -> Result<ExitCo
                         .app
                         .replace_mode(ModeId::Filebrowser, entries, prompt);
                     current.app.set_current_dir(current.current_dir.clone());
+                    // Navigating starts a fresh view; drop the old filter.
+                    current.app.clear_input();
                 }
                 ModeId::Combi => {
                     // A directory entry from a combined filebrowser switches
@@ -409,6 +416,8 @@ fn run_session(cli: &Cli, config: Config, initial_mode: ModeId) -> Result<ExitCo
                             build_mode_instance(target, cli, &config, seed, &frecency, Some(path))?
                         }
                     };
+                    // Navigating starts a fresh view; drop the old filter.
+                    current.app.clear_input();
                     if !modes.contains(&target) {
                         modes.push(target);
                     }
@@ -430,6 +439,8 @@ fn run_session(cli: &Cli, config: Config, initial_mode: ModeId) -> Result<ExitCo
                     current.app.set_sort(Some(sort_mode(cli, &config)));
                     current.app.set_current_dir(None);
                     current.current_dir = None;
+                    // Navigating starts a fresh view; drop the old filter.
+                    current.app.clear_input();
                 }
             },
             WindowOutcome::SwitchMode { forward } => {
@@ -459,7 +470,7 @@ fn run_dmenu(cli: &Cli, config: Config) -> Result<ExitCode, String> {
     let settings = build_settings(&config, cli, &layout, prompt);
     let app = App::new(ModeId::Dmenu, Vec::new(), settings);
 
-    let (sender, channel) = calloop::channel::channel::<Vec<Entry>>();
+    let (sender, channel) = calloop::channel::channel::<DmenuBatch>();
     let _reader = dmenu::spawn_stdin_reader(move |batch| {
         let _ = sender.send(batch);
     });
@@ -656,4 +667,40 @@ fn write_dmenu_output(
     out.flush()
         .map_err(|err| format!("cannot flush selection: {err}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_mode_accepts_wallpaper_alias_and_lists_all_modes_on_error() {
+        assert_eq!(
+            resolve_mode(Some("wallpaper"), ModeId::Drun),
+            Ok(ModeId::Images)
+        );
+        assert_eq!(
+            resolve_mode(Some("script"), ModeId::Drun),
+            Ok(ModeId::Script)
+        );
+        assert_eq!(
+            resolve_mode(None, ModeId::Filebrowser),
+            Ok(ModeId::Filebrowser)
+        );
+        let err = resolve_mode(Some("nope"), ModeId::Drun).unwrap_err();
+        for mode in [
+            "drun",
+            "run",
+            "dmenu",
+            "images",
+            "filebrowser",
+            "wallpaper",
+            "window",
+            "ssh",
+            "combi",
+            "script",
+        ] {
+            assert!(err.contains(mode), "error is missing mode '{mode}': {err}");
+        }
+    }
 }

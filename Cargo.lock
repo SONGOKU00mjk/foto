@@ -409,11 +409,12 @@ dependencies = [
 
 [[package]]
 name = "foto"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "calloop",
  "calloop-wayland-source",
  "fast_image_resize",
+ "flate2",
  "fontdb 0.24.0",
  "fontdue",
  "image",

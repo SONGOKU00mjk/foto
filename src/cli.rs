@@ -5,7 +5,7 @@
 
 use crate::entry::SortMode;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Command {
@@ -53,9 +53,14 @@ USAGE:
     foto wallpaper [PATH...]
 
 MODES:
-    --show <mode>, -show <mode>    Open a specific mode (drun, dmenu, images,
-                                 filebrowser, wallpaper)
+    --show <mode>, -show <mode>    Open a specific mode: drun, run, dmenu,
+                                 images, filebrowser, wallpaper, window, ssh,
+                                 combi, script
     --dmenu, -dmenu               Run in stdin dmenu mode
+
+    `foto wallpaper PATH` applies PATH directly as the wallpaper when it is the
+    only path and is not \"-\" or a directory. Otherwise the wallpaper picker
+    opens; a \"-\" path reads paths from stdin.
 
 OPTIONS:
     --prompt <str>, -p <str>      Prompt label
@@ -263,6 +268,28 @@ impl Cli {
             }
         }
     }
+
+    /// Resolve a direct wallpaper target from `foto wallpaper PATH`.
+    ///
+    /// Returns `Some` only when the command is [`Command::Wallpaper`] with
+    /// exactly one path that is neither `-` (stdin) nor a directory. With no
+    /// path, multiple paths, a directory, or a conflicting picker mode flag the
+    /// wallpaper picker runs instead.
+    pub fn wallpaper_direct_path(&self) -> Option<&Path> {
+        if self.dmenu || self.image_preview {
+            return None;
+        }
+        let Command::Wallpaper { paths } = &self.command else {
+            return None;
+        };
+        let [path] = paths.as_slice() else {
+            return None;
+        };
+        if path == Path::new("-") || path.is_dir() {
+            return None;
+        }
+        Some(path)
+    }
 }
 
 #[cfg(test)]
@@ -459,5 +486,99 @@ mod tests {
                 paths: vec![PathBuf::from("--weird-name")]
             }
         );
+    }
+
+    fn wallpaper_temp_root(name: &str) -> PathBuf {
+        let root =
+            crate::test_root().join(format!("foto-cli-wallpaper-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn parse_wallpaper(args: &[&str]) -> Cli {
+        let mut all = vec!["wallpaper"];
+        all.extend_from_slice(args);
+        Cli::parse_from(all.iter().map(|s| s.to_string())).unwrap()
+    }
+
+    #[test]
+    fn wallpaper_direct_path_accepts_a_single_file() {
+        let root = wallpaper_temp_root("file");
+        let image = root.join("picture.png");
+        std::fs::write(&image, b"image").unwrap();
+        let cli = parse_wallpaper(&[image.to_str().unwrap()]);
+        assert_eq!(cli.wallpaper_direct_path(), Some(image.as_path()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wallpaper_direct_path_rejects_a_directory() {
+        let root = wallpaper_temp_root("dir");
+        let cli = parse_wallpaper(&[root.to_str().unwrap()]);
+        assert_eq!(cli.wallpaper_direct_path(), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wallpaper_direct_path_rejects_multiple_or_missing_paths() {
+        let root = wallpaper_temp_root("multi");
+        let first = root.join("first.png");
+        let second = root.join("second.png");
+        std::fs::write(&first, b"image").unwrap();
+        std::fs::write(&second, b"image").unwrap();
+        let multiple = parse_wallpaper(&[first.to_str().unwrap(), second.to_str().unwrap()]);
+        assert_eq!(multiple.wallpaper_direct_path(), None);
+        let missing = parse_wallpaper(&[]);
+        assert_eq!(missing.wallpaper_direct_path(), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wallpaper_direct_path_rejects_stdin_dash_and_other_commands() {
+        let root = wallpaper_temp_root("other");
+        let image = root.join("picture.png");
+        std::fs::write(&image, b"image").unwrap();
+        let via_stdin = parse_wallpaper(&["-"]);
+        assert_eq!(via_stdin.wallpaper_direct_path(), None);
+        let images =
+            Cli::parse_from(["images", image.to_str().unwrap()].map(|s| s.to_string())).unwrap();
+        assert_eq!(images.wallpaper_direct_path(), None);
+        let launcher = Cli::parse_from(Vec::<String>::new()).unwrap();
+        assert_eq!(launcher.wallpaper_direct_path(), None);
+        // A conflicting picker mode flag keeps the picker semantics even when
+        // a wallpaper subcommand path is also present.
+        let dmenu_preview = Cli::parse_from(
+            [
+                "--dmenu",
+                "--image-preview",
+                "wallpaper",
+                image.to_str().unwrap(),
+            ]
+            .map(|s| s.to_string()),
+        )
+        .unwrap();
+        assert_eq!(dmenu_preview.wallpaper_direct_path(), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn help_lists_every_mode_and_direct_wallpaper_behavior() {
+        for mode in [
+            "drun",
+            "run",
+            "dmenu",
+            "images",
+            "filebrowser",
+            "wallpaper",
+            "window",
+            "ssh",
+            "combi",
+            "script",
+        ] {
+            assert!(HELP.contains(mode), "HELP is missing mode '{mode}'");
+        }
+        assert!(HELP.contains("foto wallpaper PATH"));
+        assert!(HELP.contains("applies PATH directly"));
     }
 }

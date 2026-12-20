@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=foto
+GenericName=Launcher and Image Browser
+Comment=Keyboard-driven Wayland launcher, dmenu replacement, and image/wallpaper browser
+Exec=foto
+Icon=foto
+Terminal=false
+Categories=Utility;RasterGraphics;FileTools;
+Keywords=launcher;dmenu;run;wallpaper;images;wayland;
+StartupNotify=false

@@ -336,6 +336,21 @@ pub enum CommandTemplate {
     Args(Vec<String>),
 }
 
+impl CommandTemplate {
+    /// Reject empty shell templates and argv arrays without a leading program.
+    pub fn validate(&self, label: &str) -> Result<(), String> {
+        match self {
+            CommandTemplate::Shell(shell) if shell.trim().is_empty() => {
+                Err(format!("{label} must not be empty"))
+            }
+            CommandTemplate::Args(args) if args.is_empty() || args[0].trim().is_empty() => {
+                Err(format!("{label} argv must start with a program"))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct WallpaperFile {
@@ -782,7 +797,7 @@ impl Colors {
 
 #[derive(Debug, Clone)]
 pub struct Config {
-    pub default_mode: String,
+    pub default_mode: ModeId,
     pub terminal: Vec<String>,
     pub keymap: KeyMap,
     pub matching_mode: MatchMode,
@@ -866,10 +881,10 @@ impl Config {
             .map(str::trim)
             .filter(|path| !path.is_empty())
             .map(expand_configured_path);
-        let default_mode = file
-            .general
-            .default_mode
-            .unwrap_or_else(|| "drun".to_string());
+        let default_mode = match file.general.default_mode.as_deref() {
+            Some(raw) => Self::parse_mode(raw, "general.default_mode")?,
+            None => ModeId::Drun,
+        };
         let terminal_text = match file.general.terminal {
             Some(t) => t,
             None => std::env::var("TERMINAL")
@@ -1058,15 +1073,8 @@ impl Config {
                 WallpaperBackend::parse(backend).map_err(|e| format!("wallpaper.backend: {e}"))?;
         }
         if let Some(command) = &file.command {
-            match command {
-                CommandTemplate::Shell(shell) if shell.trim().is_empty() => {
-                    return Err("wallpaper.command must not be empty".to_string());
-                }
-                CommandTemplate::Args(args) if args.is_empty() || args[0].trim().is_empty() => {
-                    return Err("wallpaper.command argv must start with a program".to_string());
-                }
-                _ => config.command = Some(command.clone()),
-            }
+            command.validate("wallpaper.command")?;
+            config.command = Some(command.clone());
         }
         if config.backend == WallpaperBackend::Custom && config.command.is_none() {
             return Err(
@@ -1163,6 +1171,18 @@ impl Config {
         Ok(config)
     }
 
+    fn parse_mode(raw: &str, field: &str) -> Result<ModeId, String> {
+        let cleaned = raw.trim();
+        if cleaned.is_empty() {
+            return Err(format!("{field} must not be empty"));
+        }
+        ModeId::parse(&cleaned.to_ascii_lowercase()).ok_or_else(|| {
+            format!(
+                "{field}: unknown mode '{cleaned}' (expected drun, run, dmenu, images, filebrowser, wallpaper, window, ssh, combi, script)"
+            )
+        })
+    }
+
     fn parse_mode_list(raw: &[String], field: &str) -> Result<Vec<ModeId>, String> {
         let mut modes = Vec::new();
         for entry in raw {
@@ -1170,12 +1190,7 @@ impl Config {
             if cleaned.is_empty() {
                 continue;
             }
-            let mode = if cleaned.eq_ignore_ascii_case("wallpaper") {
-                ModeId::Images
-            } else {
-                ModeId::parse(&cleaned.to_ascii_lowercase())
-                    .ok_or_else(|| format!("{field}: unknown mode '{cleaned}'"))?
-            };
+            let mode = Self::parse_mode(cleaned, field)?;
             if !modes.contains(&mode) {
                 modes.push(mode);
             }
@@ -1209,15 +1224,8 @@ impl Config {
     fn resolve_script(file: &ScriptFile) -> Result<ScriptConfig, String> {
         let mut config = ScriptConfig::default();
         if let Some(command) = &file.command {
-            match command {
-                CommandTemplate::Shell(shell) if shell.trim().is_empty() => {
-                    return Err("script.command must not be empty".to_string());
-                }
-                CommandTemplate::Args(args) if args.is_empty() || args[0].trim().is_empty() => {
-                    return Err("script.command argv must start with a program".to_string());
-                }
-                _ => config.command = Some(command.clone()),
-            }
+            command.validate("script.command")?;
+            config.command = Some(command.clone());
         }
         config.prompt = file
             .prompt
@@ -1240,15 +1248,7 @@ impl Config {
                     ));
                 }
             };
-            match command {
-                CommandTemplate::Shell(shell) if shell.trim().is_empty() => {
-                    return Err(format!("custom.{name} must not be empty"));
-                }
-                CommandTemplate::Args(args) if args.is_empty() || args[0].trim().is_empty() => {
-                    return Err(format!("custom.{name} argv must start with a program"));
-                }
-                _ => {}
-            }
+            command.validate(&format!("custom.{name}"))?;
             actions.insert(slot, command.clone());
         }
         Ok(actions)
@@ -1405,7 +1405,7 @@ mod tests {
         let layout = cfg.layout_for("drun").unwrap();
         assert_eq!(layout.width, Dimension::Percent(50.0));
         assert_eq!(layout.lines, 8);
-        assert_eq!(cfg.default_mode, "drun");
+        assert_eq!(cfg.default_mode, ModeId::Drun);
         assert!(!cfg.terminal.is_empty());
         assert_eq!(
             cfg.layout_for("drun").unwrap().font,
@@ -1468,6 +1468,7 @@ mod tests {
         assert_eq!(cfg.matching_mode, MatchMode::Prefix);
         assert_eq!(cfg.case_mode, CaseMode::Insensitive);
         assert_eq!(cfg.terminal, vec!["foot", "--hold"]);
+        assert_eq!(cfg.default_mode, ModeId::Images);
         assert_eq!(
             cfg.keymap.action_for(&Chord::parse("ctrl+Return").unwrap()),
             Some(Action::Accept)
@@ -1508,6 +1509,86 @@ mod tests {
         assert!(Config::from_file_str("[keybindings]\naccept = [\"ctrl\"]").is_err());
         assert!(Config::from_file_str("[layout]\nlines = 0").is_err());
         assert!(Config::from_file_str("[layout]\nbackground_opacity = 2").is_err());
+    }
+
+    #[test]
+    fn rejects_unknown_and_empty_default_mode() {
+        let err = Config::from_file_str("[general]\ndefault_mode = \"nope\"").unwrap_err();
+        assert!(
+            err.starts_with("general.default_mode: unknown mode 'nope'"),
+            "unexpected error: {err}"
+        );
+        assert!(err.contains("wallpaper"), "unexpected error: {err}");
+        assert_eq!(
+            Config::from_file_str("[general]\ndefault_mode = \" \"").unwrap_err(),
+            "general.default_mode must not be empty"
+        );
+        // "wallpaper" is a ModeId alias for images, matching the CLI.
+        assert_eq!(
+            Config::from_file_str("[general]\ndefault_mode = \"wallpaper\"")
+                .unwrap()
+                .default_mode,
+            ModeId::Images
+        );
+        assert_eq!(
+            Config::from_file_str("[general]\ndefault_mode = \"Images\"")
+                .unwrap()
+                .default_mode,
+            ModeId::Images
+        );
+        let cfg =
+            Config::from_file_str("[general]\nmodes = [\"wallpaper\", \"images\", \"drun\"]\n")
+                .unwrap();
+        assert_eq!(cfg.mode_order, vec![ModeId::Images, ModeId::Drun]);
+    }
+
+    #[test]
+    fn command_template_validate_reports_consistent_errors() {
+        assert_eq!(
+            CommandTemplate::Shell("   ".to_string()).validate("wallpaper.command"),
+            Err("wallpaper.command must not be empty".to_string())
+        );
+        assert_eq!(
+            CommandTemplate::Args(vec![]).validate("script.command"),
+            Err("script.command argv must start with a program".to_string())
+        );
+        assert_eq!(
+            CommandTemplate::Args(vec![" ".to_string(), "x".to_string()])
+                .validate("custom.custom-1"),
+            Err("custom.custom-1 argv must start with a program".to_string())
+        );
+        assert!(CommandTemplate::Shell("swaybg -i {path}".to_string())
+            .validate("wallpaper.command")
+            .is_ok());
+        assert!(
+            CommandTemplate::Args(vec!["swaybg".to_string(), "{path}".to_string()])
+                .validate("wallpaper.command")
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn resolve_errors_use_consistent_labels() {
+        assert_eq!(
+            Config::from_file_str("[wallpaper]\ncommand = \"   \"").unwrap_err(),
+            "wallpaper.command must not be empty"
+        );
+        assert_eq!(
+            Config::from_file_str("[wallpaper]\ncommand = [\"  \"]").unwrap_err(),
+            "wallpaper.command argv must start with a program"
+        );
+        assert_eq!(
+            Config::from_file_str("[script]\ncommand = \"   \"").unwrap_err(),
+            "script.command must not be empty"
+        );
+        assert_eq!(
+            Config::from_file_str("[custom]\ncustom-1 = []").unwrap_err(),
+            "custom.custom-1 argv must start with a program"
+        );
+        assert_eq!(
+            Config::from_file_str("[custom]\ncustom-2 = \"  \"").unwrap_err(),
+            "custom.custom-2 must not be empty"
+        );
     }
 
     #[test]
@@ -1703,7 +1784,7 @@ mod tests {
         )
         .unwrap();
         let cfg = Config::load_from_dir(&dir).unwrap();
-        assert_eq!(cfg.default_mode, "images");
+        assert_eq!(cfg.default_mode, ModeId::Images);
         assert_eq!(cfg.layout_for("drun").unwrap().lines, 4);
         assert!(cfg.loaded_from.as_ref().unwrap().ends_with("config.kdl"));
         // TOML wins when both files exist.
@@ -1713,7 +1794,7 @@ mod tests {
         )
         .unwrap();
         let cfg = Config::load_from_dir(&dir).unwrap();
-        assert_eq!(cfg.default_mode, "drun");
+        assert_eq!(cfg.default_mode, ModeId::Drun);
         assert!(cfg.loaded_from.as_ref().unwrap().ends_with("config.toml"));
         let _ = std::fs::remove_dir_all(&dir);
     }

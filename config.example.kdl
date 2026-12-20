@@ -1,18 +1,31 @@
 // foto example configuration in KDL (feature: config-kdl, included in full).
-// Discovery order: config.toml, then config.kdl, then built-in defaults.
-// theme_rasi additionally requires the rasi feature (full includes both).
+// Discovery order: config.toml, then config.kdl (only in a config-kdl build),
+// then built-in defaults. Without config-kdl, discovery ignores config.kdl and
+// an explicit --config file.kdl is parsed as TOML and errors.
+// See docs/configuration.md for every key and config.example.toml for TOML.
 
 general {
+    // Modes accepted as default: drun, run, dmenu, images, filebrowser,
+    // wallpaper, window, ssh, combi, script. "wallpaper" aliases "images" and
+    // opens the picker; use "foto wallpaper PATH" to apply one file directly.
     default_mode "drun"
+    // $TERMINAL is used when unset; fallback is "foot".
     terminal "foot"
+    // Tab/Shift+Tab order; default: drun run images filebrowser window ssh combi
+    // (script is added automatically when configured). dmenu is never cycled.
     // modes "drun" "run" "images" "filebrowser" "window" "ssh" "combi"
-    // mode_switcher true
-    // theme_rasi "~/themes/nord.rasi"
+    // mode_switcher false
+    // theme_rasi "~/.config/rofi/config.rasi"
 }
 
 layout {
+    // Browser modes default to width 80%, height 70%, lines 6 and preset
+    // grid-split (images) / list-split (filebrowser) when not set.
     width "50%"
+    // height "70%"
     lines 8
+    // 0-8 or a name: center, top-left, top, top-right, left, right,
+    // bottom-left, bottom, bottom-right (aliases nw/n/ne/w/e/sw/s/se).
     anchor "center"
     preset "list"
     font "JetBrainsMono Nerd Font"
@@ -21,14 +34,15 @@ layout {
     border_width 1.0
     border_radius 8.0
     background_opacity 0.95
-    // height 320
-    // output "DP-1"
+    // Only anchored edges use their margin; unanchored axes are centered.
     // margins {
     //     top 0
     //     right 0
     //     bottom 0
     //     left 0
     // }
+    // output "DP-1"
+    // row_height 24.0
 }
 
 colors {
@@ -41,14 +55,20 @@ colors {
 }
 
 matching {
+    // fuzzy | prefix | exact | regex
     mode "fuzzy"
+    // smart | insensitive | sensitive
     case "smart"
 }
 
 images {
+    // Default image sources and Alt+1..Alt+9 favorites ("~" is expanded).
+    // In filebrowser a non-directory (file or missing) favorite opens its parent directory.
     // favorites "~/Pictures/Wallpapers" "~/Pictures/Screenshots"
+    // root "~/Pictures/Wallpapers"
     recursive true
     max_depth 8
+    // Preferred columns (1-16; reduced when narrow) and cell aspect ratio.
     columns 4
     aspect "1:1"
     show_captions true
@@ -61,39 +81,77 @@ images {
 
 wallpaper {
     // Backends: auto, awww, swww, swaybg, wally, hyprpaper, wbg, mpvpaper, custom.
+    // auto priority: awww/swww daemon or socket -> hyprpaper -> wally ->
+    // swaybg -> wbg -> mpvpaper.
     backend "auto"
+    // command "swaybg -i {path} -m fill -o {output}"
+    // output "DP-1"
     // transition_type "grow"
     // transition_step 90
-    // outputs "DP-1"
-    // mode "fill"
-    // wait_ms 120
-    // command "awww img {path}"
+    // transition_fps 60
+    // transition_duration 0.5
+    // transition_bezier ".43,1.19,1,.4"
+    // resize_mode "crop"
+    // outputs "DP-1" "HDMI-A-1"
+    // mode "fill"              // swaybg / wally scaling mode
+    // color "000000"           // swaybg -c; wally -b (padding color)
+    // wait_ms 120              // grace before replacing older instances
+    // hyprpaper_mode "reload"  // reload | compat
+    // wbg_args "--foo"
+    // mpvpaper_args "-o" "fps=30"
 }
 
 combi {
+    // drun, run, ssh, images, filebrowser (wallpaper aliases images);
+    // combi, dmenu, script, and window are not allowed here.
     modes "drun" "run" "images"
     badges true
 }
 
 // script {
+//     // Shell string runs through "sh -c" (~ and $VARS expand); argv runs
+//     // directly. ROFI_RETV/FOTO_RETV (0 initial, 1 selection change,
+//     // 2 custom input), ROFI_INFO/FOTO_INFO, ROFI_INPUT/FOTO_INPUT and
+//     // ROFI_DATA/FOTO_DATA are exported. Custom input (retv 2) is inserted
+//     // after the program and before configured args for argv templates, and
+//     // appended shell-quoted for shell templates. The data header is stored
+//     // for later invocations, not assigned to the query and not printed; a
+//     // response without data keeps the stored value, an empty data clears it.
+//     // Rows use dmenu metadata; headers: prompt, data, no-custom,
+//     // keep-selection (markup-rows warns; plain text is used).
 //     command "~/bin/modi-demo.sh"
 //     prompt "Demo"
 // }
 
 // custom {
+//     // Custom action slots custom-1..custom-19 with {path}, {raw_path},
+//     // {filename}, {dir}, {output}, {width}, {height}. In images/filebrowser
+//     // they run detached and keep the browser open; in dmenu they exit 10..28
+//     // (10 + slot) and print the selection.
 //     custom-1 "wl-copy {path}"
+//     custom-2 "foot -e imv {raw_path}"
 // }
 
+// Per-mode layout overrides (same keys as layout). Use modes.images for both
+// images and the wallpaper alias.
 // modes {
 //     images {
 //         preset "grid-split"
+//         width "80%"
+//         height "70%"
 //         lines 4
+//     }
+//     filebrowser {
+//         preset "list-split"
 //     }
 // }
 
 keybindings {
     up "Up" "ctrl+p" "ctrl+k"
     down "Down" "ctrl+n" "ctrl+j"
+    // Grid: Left/Right move one cell; Up/Down move one row. In list/inspect,
+    // Left/Right are previous/next. Filebrowser Left at an empty query goes to
+    // the parent directory.
     left "Left"
     right "Right"
     page-up "PageUp"
@@ -102,10 +160,18 @@ keybindings {
     end "End"
     accept "Enter"
     cancel "Escape"
+    // Shift+Enter: mark in multi-select, terminal launch for run/combi-run,
+    // otherwise Accept (and Accept in script mode including custom input).
+    accept-terminal "shift+Enter"
     mode-next "Tab" "ctrl+Tab"
     mode-prev "shift+Tab" "ctrl+shift+Tab"
     inspect "Space"
+    // Inspect-only: ignored outside inspect, so h/j/k/l/t type normally.
+    inspect-up "h" "k"
+    inspect-down "j" "l"
+    inspect-hud "t"
     sort-next "ctrl+s"
     toggle-hidden "ctrl+h"
+    // favorite-1..favorite-9 default to alt+1..alt+9 (images/filebrowser only).
     // custom-1 "ctrl+o"
 }

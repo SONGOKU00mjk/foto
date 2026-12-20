@@ -18,11 +18,10 @@
 #   --prefix DIR                   Install root for portable/Cargo (default: ~/.local)
 #   --core                         Build core features from source (release assets are full)
 #   --no-release                   Skip GitHub Releases; use local packages or source
-#   --release-version VERSION      Release version to download (default: 0.1.1)
-#   --package PATH                 Install this local Arch package (no download)
+#   --release-version VERSION      Release version to download (default: 0.2.0)
+#   --package PATH                 Install this local Arch package (Arch only; no download)
 #   --repo URL                     Source repository and GitHub release slug
 #   --no-deps                      Do not install runtime or build system dependencies
-#   --yes, -y                      Non-interactive package manager invocations
 #   --no-config                    Do not create a starter ~/.config/foto/config.toml
 #   --from-source                  Alias for --method cargo
 #   --dry-run                      Print the plan without downloading or changing anything
@@ -33,7 +32,7 @@
 # FOTO_NO_RELEASE=1.
 set -euo pipefail
 
-DEFAULT_VERSION=0.1.1
+DEFAULT_VERSION=0.2.0
 VERSION=${FOTO_VERSION:-$DEFAULT_VERSION}
 REPO_URL=${FOTO_REPO_URL:-https://github.com/SONGOKU00mjk/foto.git}
 ROOT=""
@@ -43,7 +42,6 @@ RELEASE_BASE=""
 METHOD=auto
 PREFIX=${FOTO_PREFIX:-$HOME/.local}
 FEATURES=full
-ASSUME_YES=0
 DRY_RUN=0
 NO_DEPS=0
 NO_CONFIG=0
@@ -75,11 +73,10 @@ Usage: scripts/install.sh [options]
   --prefix DIR                   Install root for portable/Cargo (default: ~/.local)
   --core                         Build core features from source (release assets are full)
   --no-release                   Skip GitHub Releases; use local packages or source
-  --release-version VERSION      Release version to download (default: 0.1.1)
-  --package PATH                 Install this local Arch package (no download)
+  --release-version VERSION      Release version to download (default: 0.2.0)
+  --package PATH                 Install this local Arch package (Arch only; no download)
   --repo URL                     Source repository and GitHub release slug
   --no-deps                      Do not install runtime or build system dependencies
-  --yes, -y                      Non-interactive package manager invocations
   --no-config                    Do not create a starter ~/.config/foto/config.toml
   --from-source                  Alias for --method cargo
   --dry-run                      Print the plan without downloading or changing anything
@@ -98,9 +95,7 @@ while [ $# -gt 0 ]; do
         --prefix) PREFIX=${2:?--prefix needs a value}; shift 2 ;;
         --prefix=*) PREFIX=${1#*=}; shift ;;
         --core) FEATURES=core; shift ;;
-        --full) FEATURES=full; shift ;;
         --no-deps) NO_DEPS=1; shift ;;
-        --yes|-y) ASSUME_YES=1; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
         --package) PACKAGE=${2:?--package needs a value}; shift 2 ;;
         --package=*) PACKAGE=${1#*=}; shift ;;
@@ -275,7 +270,8 @@ release_plan() {
         portable)
             echo "  [dry-run] extract $asset"
             echo "  [dry-run] install -m 755 foto $PREFIX/bin/foto"
-            echo "  [dry-run] install docs and license under $PREFIX/share"
+            echo "  [dry-run] install foto.desktop to $PREFIX/share/applications and hicolor icons to $PREFIX/share/icons/hicolor"
+            echo "  [dry-run] install docs, assets/logo, examples and license under $PREFIX/share"
             ;;
     esac
     if [ "$DRY_RUN" -eq 1 ]; then
@@ -284,9 +280,27 @@ release_plan() {
 }
 
 install_portable() {
-    local root="$1" f
-    run_cmd mkdir -p "$PREFIX/bin" "$PREFIX/share/doc/foto" "$PREFIX/share/licenses/foto"
+    local root="$1" f size
+    run_cmd mkdir -p "$PREFIX/bin" "$PREFIX/share/applications" \
+        "$PREFIX/share/doc/foto" "$PREFIX/share/licenses/foto"
     run_cmd install -m 755 "$root/foto" "$PREFIX/bin/foto"
+    if [ -f "$root/packaging/foto.desktop" ]; then
+        run_cmd install -m 644 "$root/packaging/foto.desktop" "$PREFIX/share/applications/foto.desktop"
+    elif [ -f "$root/foto.desktop" ]; then
+        run_cmd install -m 644 "$root/foto.desktop" "$PREFIX/share/applications/foto.desktop"
+    fi
+    for size in 32 64 128 256; do
+        if [ -f "$root/assets/logo/foto-icon-$size.png" ]; then
+            run_cmd mkdir -p "$PREFIX/share/icons/hicolor/${size}x${size}/apps"
+            run_cmd install -m 644 "$root/assets/logo/foto-icon-$size.png" \
+                "$PREFIX/share/icons/hicolor/${size}x${size}/apps/foto.png"
+        fi
+    done
+    if [ -f "$root/assets/logo/foto-icon-light.png" ]; then
+        run_cmd mkdir -p "$PREFIX/share/icons/hicolor/512x512/apps"
+        run_cmd install -m 644 "$root/assets/logo/foto-icon-light.png" \
+            "$PREFIX/share/icons/hicolor/512x512/apps/foto.png"
+    fi
     for f in README.md config.example.toml config.example.kdl; do
         if [ -f "$root/$f" ]; then
             run_cmd install -m 644 "$root/$f" "$PREFIX/share/doc/foto/$f"
@@ -294,10 +308,27 @@ install_portable() {
     done
     if [ -f "$root/LICENSE" ]; then
         run_cmd install -m 644 "$root/LICENSE" "$PREFIX/share/licenses/foto/LICENSE"
+        run_cmd install -m 644 "$root/LICENSE" "$PREFIX/share/doc/foto/LICENSE"
     fi
     if [ -d "$root/docs" ]; then
         run_cmd mkdir -p "$PREFIX/share/doc/foto/docs"
         run_cmd cp -R "$root/docs/." "$PREFIX/share/doc/foto/docs/"
+    fi
+    if [ -d "$root/assets/logo" ]; then
+        run_cmd mkdir -p "$PREFIX/share/doc/foto/assets/logo"
+        run_cmd cp -R "$root/assets/logo/." "$PREFIX/share/doc/foto/assets/logo/"
+    fi
+    if [ -d "$root/assets/fonts" ]; then
+        run_cmd mkdir -p "$PREFIX/share/doc/foto/assets/fonts"
+        run_cmd cp -R "$root/assets/fonts/." "$PREFIX/share/doc/foto/assets/fonts/"
+    fi
+    if [ -f "$root/scripts/modi-demo.sh" ]; then
+        run_cmd mkdir -p "$PREFIX/share/doc/foto/scripts"
+        run_cmd install -m 755 "$root/scripts/modi-demo.sh" "$PREFIX/share/doc/foto/scripts/modi-demo.sh"
+    fi
+    if [ -f "$root/packaging/foto.desktop" ]; then
+        run_cmd mkdir -p "$PREFIX/share/doc/foto/packaging"
+        run_cmd install -m 644 "$root/packaging/foto.desktop" "$PREFIX/share/doc/foto/packaging/foto.desktop"
     fi
     if [ -d "$root/examples/rofi" ]; then
         run_cmd mkdir -p "$PREFIX/share/doc/foto/examples/rofi"
@@ -312,6 +343,25 @@ install_portable() {
         else
             warn "foto was installed to $PREFIX/bin/foto but failed to start; runtime libraries (libxkbcommon, libdav1d) may be missing"
             return 1
+        fi
+    fi
+    return 0
+}
+
+# Verify a package-installed /usr/bin/foto and repair missing runtime libraries
+# if the binary cannot start. Local Arch packages and release packages use the
+# same check; portable installs verify $PREFIX/bin/foto in install_portable.
+verify_package_binary() {
+    [ "$DRY_RUN" -eq 0 ] || return 0
+    local bin=/usr/bin/foto
+    if [ -x "$bin" ]; then
+        if ! "$bin" --version >/dev/null 2>&1; then
+            warn "installed /usr/bin/foto failed to start; checking runtime dependencies"
+            install_runtime_deps || return 1
+            if ! "$bin" --version >/dev/null 2>&1; then
+                warn "installed /usr/bin/foto still cannot start; install libxkbcommon and libdav1d manually"
+                return 1
+            fi
         fi
     fi
     return 0
@@ -368,17 +418,7 @@ install_release() {
     # Package installs normally pull runtime libraries themselves; verify the
     # installed binary and repair missing libraries if needed.
     if [ "$method" != portable ]; then
-        local bin=/usr/bin/foto
-        if [ -x "$bin" ]; then
-            if ! "$bin" --version >/dev/null 2>&1; then
-                warn "installed /usr/bin/foto failed to start; checking runtime dependencies"
-                install_runtime_deps || return 1
-                if ! "$bin" --version >/dev/null 2>&1; then
-                    warn "installed /usr/bin/foto still cannot start; install libxkbcommon and libdav1d manually"
-                    return 1
-                fi
-            fi
-        fi
+        verify_package_binary || return 1
     fi
     return 0
 }
@@ -402,20 +442,18 @@ resolve_source() {
         ROOT=$(cd "$FOTO_SRC_DIR" && pwd)
         return 0
     fi
-    if [ "$DRY_RUN" -eq 1 ] && [ "${FOTO_DRY_RUN_NO_CLONE:-0}" = 1 ]; then
+    if [ "$DRY_RUN" -eq 1 ]; then
         ROOT="/tmp/foto-dry-run-placeholder"
+        say "Fetch plan (dry-run): no local checkout found; sources would come from $REPO_URL"
+        echo "  [dry-run] git clone --depth 1 $REPO_URL <tmp>/foto"
+        echo "  [dry-run] or download ${REPO_URL%.git}/archive/refs/heads/main.tar.gz"
+        echo "  [dry-run] using placeholder checkout $ROOT for the cargo plan"
         return 0
     fi
     say "Fetching foto sources from $REPO_URL"
     CLONE_TMP=$(mktemp -d "${TMPDIR:-/tmp}/foto-install.XXXXXX")
     if command -v git >/dev/null 2>&1; then
-        if [ "$DRY_RUN" -eq 1 ]; then
-            echo "  [dry-run] git clone --depth 1 $REPO_URL $CLONE_TMP/foto"
-            if git clone --depth 1 "$REPO_URL" "$CLONE_TMP/foto" >/dev/null 2>&1; then
-                ROOT="$CLONE_TMP/foto"
-                return 0
-            fi
-        elif run_cmd git clone --depth 1 "$REPO_URL" "$CLONE_TMP/foto"; then
+        if run_cmd git clone --depth 1 "$REPO_URL" "$CLONE_TMP/foto"; then
             ROOT="$CLONE_TMP/foto"
             return 0
         fi
@@ -598,15 +636,30 @@ install_system_deps() {
 
 install_arch() {
     local pkg
-    resolve_source || return 1
-    pkg=$(find_arch_pkg)
-    if [ -z "$pkg" ] || [ ! -f "$pkg" ]; then
-        echo "ERROR: no local Arch package found under dist/ or target/arch-pkg/; use the prebuilt release (omit --no-release) or run scripts/package-arch.sh first" >&2
-        return 1
+    if [ -n "$PACKAGE" ]; then
+        pkg=$PACKAGE
+        if [ ! -f "$pkg" ]; then
+            echo "ERROR: --package file not found: $pkg" >&2
+            return 1
+        fi
+    else
+        resolve_source || return 1
+        pkg=$(find_arch_pkg)
+        if [ -z "$pkg" ] || [ ! -f "$pkg" ]; then
+            echo "ERROR: no local Arch package found under dist/ or target/arch-pkg/; use the prebuilt release (omit --no-release) or run scripts/package-arch.sh first" >&2
+            return 1
+        fi
     fi
-    command -v pacman >/dev/null 2>&1 || { echo "ERROR: pacman not found" >&2; return 1; }
+    if [ "$DRY_RUN" -eq 0 ]; then
+        command -v pacman >/dev/null 2>&1 || { echo "ERROR: pacman not found" >&2; return 1; }
+    fi
+    # Local packages declare their runtime dependencies, but a missing library
+    # still needs --no-deps semantics (warn and continue) and post-install
+    # verification, matching the release package paths.
+    install_runtime_deps || return 1
     say "Installing local Arch package $pkg"
-    run_priv pacman -U --noconfirm "$pkg"
+    run_priv pacman -U --noconfirm "$pkg" || return 1
+    verify_package_binary || return 1
 }
 
 install_nix() {
@@ -715,6 +768,26 @@ detect_family() {
 
 FAMILY=$(detect_family)
 
+# A local Arch package is installed as-is: no release download and no source
+# checkout. Reject incompatible requests early with a clear error.
+if [ -n "$PACKAGE" ]; then
+    if [ "$METHOD" = auto ]; then
+        METHOD=arch
+    fi
+    if [ "$METHOD" != arch ]; then
+        echo "ERROR: --package installs a local Arch package and requires --method arch (got --method $METHOD)" >&2
+        exit 2
+    fi
+    if [ "$FAMILY" != arch ]; then
+        echo "ERROR: --package requires an Arch-family system, but detected $OS_NAME (family=$FAMILY)" >&2
+        exit 2
+    fi
+    if [ ! -f "$PACKAGE" ]; then
+        echo "ERROR: --package file not found: $PACKAGE" >&2
+        exit 2
+    fi
+fi
+
 is_musl() {
     if command -v ldd >/dev/null 2>&1; then
         ldd --version 2>&1 | grep -qi musl && return 0
@@ -745,10 +818,6 @@ runtime_deps_missing() {
     return 1
 }
 
-runtime_libs_ready() {
-    ! runtime_deps_missing
-}
-
 # Detect missing shared-library dependencies and install them with the
 # distribution's package manager. Called before every release install so
 # prebuilt packages and the portable tarball work on minimal systems.
@@ -760,9 +829,11 @@ install_runtime_deps() {
         missing+=(libdav1d)
     fi
     if [ "$NO_DEPS" -eq 1 ]; then
-        warn "Runtime dependencies are missing (${missing[*]}) and --no-deps was given; skipping installation"
-        [ "$DRY_RUN" -eq 1 ] && return 0
-        return 1
+        # Package managers install declared runtime dependencies themselves, and
+        # portable/package installs verify the binary afterwards, so a warning
+        # must not abort the install plan.
+        warn "Runtime dependencies are missing (${missing[*]}) and --no-deps was given; skipping runtime dependency installation and continuing"
+        return 0
     fi
     say "Missing runtime dependencies: ${missing[*]}"
     case "$FAMILY" in
