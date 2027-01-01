@@ -1,11 +1,26 @@
 //! XDG base directory helpers.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// Parse a path from an environment variable. Only absolute, non-empty paths
+/// are accepted: relative values (including "." and "..") are ignored so a
+/// hostile or accidental value cannot redirect config/cache/state lookups
+/// into the current directory or a parent.
+fn parse_absolute_env_path(value: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let value = value?;
+    if value.is_empty() {
+        return None;
+    }
+    let path = Path::new(value);
+    if path.is_absolute() {
+        Some(path.to_path_buf())
+    } else {
+        None
+    }
+}
 
 fn env_path(var: &str) -> Option<PathBuf> {
-    std::env::var_os(var)
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+    parse_absolute_env_path(std::env::var_os(var).as_deref())
 }
 
 pub fn home() -> PathBuf {
@@ -74,4 +89,34 @@ pub fn drun_cache_path() -> PathBuf {
 
 pub fn thumbs_dir() -> PathBuf {
     cache_home().join("foto").join("thumbs")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_paths_must_be_absolute() {
+        assert_eq!(
+            parse_absolute_env_path(Some(std::ffi::OsStr::new("/run/user/1000"))),
+            Some(PathBuf::from("/run/user/1000"))
+        );
+        assert_eq!(
+            parse_absolute_env_path(Some(std::ffi::OsStr::new("relative/dir"))),
+            None
+        );
+        assert_eq!(
+            parse_absolute_env_path(Some(std::ffi::OsStr::new(".."))),
+            None
+        );
+        assert_eq!(
+            parse_absolute_env_path(Some(std::ffi::OsStr::new("."))),
+            None
+        );
+        assert_eq!(
+            parse_absolute_env_path(Some(std::ffi::OsStr::new(""))),
+            None
+        );
+        assert_eq!(parse_absolute_env_path(None), None);
+    }
 }

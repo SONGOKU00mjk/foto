@@ -3,6 +3,7 @@
 //! All pixel buffers produced here are **premultiplied RGBA8**, ready for
 //! `tiny-skia` and `wl_shm` conversion.
 
+use crate::util::{self, ReadFileError, MAX_FILE_BYTES};
 use fast_image_resize::images::Image as FirImage;
 use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
 use flate2::read::GzDecoder;
@@ -16,6 +17,26 @@ pub const MAX_DIMENSION: u32 = 16_384;
 pub const MAX_ALLOC: u64 = 512 * 1024 * 1024;
 /// Largest decompressed gzip SVG we will parse, guarding against gzip bombs.
 const MAX_SVG_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Read an image source with the shared bounded regular-file reader. The
+/// 256 MiB compressed cap is applied before allocating, non-regular files
+/// (FIFOs, sockets, devices) are rejected, and existing format limits still
+/// apply afterwards.
+fn read_image_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    util::read_regular_bounded(path, MAX_FILE_BYTES).map_err(|err| match err {
+        ReadFileError::Io(io_err) => format!("cannot read {}: {io_err}", path.display()),
+        other => format!("cannot read {}: {}", path.display(), other.describe()),
+    })
+}
+
+/// Open an image source as a verified regular file for streamed inspection
+/// (JXL dimensions, raster headers).
+fn open_image_regular(path: &Path) -> Result<fs::File, String> {
+    util::open_regular_file(path).map_err(|err| match err {
+        ReadFileError::Io(io_err) => format!("cannot open {}: {io_err}", path.display()),
+        other => format!("cannot open {}: {}", path.display(), other.describe()),
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodedImage {
@@ -175,7 +196,7 @@ fn decode_jxl(bytes: &[u8]) -> Result<DecodedImage, String> {
 pub fn decode_file_fit(path: &Path, max_w: u32, max_h: u32) -> Result<DecodedImage, String> {
     let max_w = max_w.clamp(1, MAX_DIMENSION);
     let max_h = max_h.clamp(1, MAX_DIMENSION);
-    let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let bytes = read_image_bytes(path)?;
     if is_svg_extension(path) {
         let svg = if is_gzip(&bytes) {
             gunzip_svg(path, &bytes)?
@@ -280,7 +301,7 @@ pub fn resize_image(image: DecodedImage, max_w: u32, max_h: u32) -> Result<Decod
 /// Read only the natural dimensions of an image without decoding all pixels.
 pub fn image_dimensions(path: &Path) -> Result<(u32, u32), String> {
     if is_svg_extension(path) {
-        let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let bytes = read_image_bytes(path)?;
         let bytes = if is_gzip(&bytes) {
             gunzip_svg(path, &bytes)?
         } else {
@@ -301,8 +322,7 @@ pub fn image_dimensions(path: &Path) -> Result<(u32, u32), String> {
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("jxl"))
     {
-        let file =
-            fs::File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+        let file = open_image_regular(path)?;
         let decoder = jxl_oxide::integration::JxlDecoder::new(file)
             .map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
         let (width, height) = decoder.dimensions();
@@ -311,8 +331,11 @@ pub fn image_dimensions(path: &Path) -> Result<(u32, u32), String> {
         }
         return Ok((width, height));
     }
-    let reader = image::ImageReader::open(path)
-        .map_err(|e| format!("cannot open {}: {e}", path.display()))?
+    let reader = image::ImageReader::with_format(
+        std::io::BufReader::new(open_image_regular(path)?),
+        image::ImageFormat::from_path(path).unwrap_or(image::ImageFormat::Png),
+    );
+    let reader = reader
         .with_guessed_format()
         .map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
     let (width, height) = reader
@@ -357,7 +380,7 @@ pub(crate) fn decode_animation_cancellable(
     }
     let max_w = max_w.clamp(1, MAX_DIMENSION);
     let max_h = max_h.clamp(1, MAX_DIMENSION);
-    let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let bytes = read_image_bytes(path)?;
     let is_gif = path
         .extension()
         .and_then(|e| e.to_str())
@@ -571,6 +594,43 @@ mod tests {
         assert!(decode_file_fit(&path, 64, 64).is_err());
         assert!(decode_file_fit(&dir.join("missing.png"), 64, 64).is_err());
         assert!(image_dimensions(&path).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_non_regular_and_oversized_image_sources() {
+        let dir = temp_dir("bounded");
+        let fifo = dir.join("pipe.png");
+        let c_path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: c_path is a valid NUL-terminated path inside our temp dir.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let err = decode_file_fit(&fifo, 64, 64).unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
+        let err = image_dimensions(&fifo).unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
+        let err = decode_animation(&fifo, 64, 64).unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
+
+        // A sparse file past the 256 MiB compressed cap is rejected from its
+        // metadata before any allocation happens.
+        let huge = dir.join("huge.png");
+        let file = fs::File::create(&huge).unwrap();
+        file.set_len(MAX_FILE_BYTES + 1).unwrap();
+        drop(file);
+        let err = decode_file_fit(&huge, 64, 64).unwrap_err();
+        assert!(err.contains("byte limit"), "{err}");
+        let err = decode_animation(&huge, 64, 64).unwrap_err();
+        assert!(err.contains("byte limit"), "{err}");
+        // SVG/Z dimensions share the same bounded whole-file read path.
+        let huge_svg = dir.join("huge.svg");
+        let file = fs::File::create(&huge_svg).unwrap();
+        file.set_len(MAX_FILE_BYTES + 1).unwrap();
+        drop(file);
+        let err = image_dimensions(&huge_svg).unwrap_err();
+        assert!(err.contains("byte limit"), "{err}");
+        let err = decode_file_fit(&huge_svg, 64, 64).unwrap_err();
+        assert!(err.contains("byte limit"), "{err}");
         let _ = fs::remove_dir_all(&dir);
     }
 

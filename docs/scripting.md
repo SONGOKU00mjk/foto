@@ -132,7 +132,7 @@ The program's stdin is `/dev/null`. Stdout is parsed as rows and headers; stderr
 | `1` | The selected row's `info` value changed | The selected row's `info` | unset | Stored data, if any |
 | `2` | `Enter` was pressed with a non-empty query that matches no row and custom input is allowed | unset (no row is selected) | The typed query | Stored data, if any |
 
-Every variable has a `FOTO_` alias with the same value: `FOTO_RETV`, `FOTO_INFO`, `FOTO_INPUT`, `FOTO_DATA`. Before each invocation all six variables are removed from the environment, so inherited or stale values never leak between calls. A variable is present only in the cases in the table; `ROFI_DATA`/ `FOTO_DATA` is present only after the script has returned a `data` header, and `ROFI_INPUT`/`FOTO_INPUT` only on callback 2.
+Every variable has a `FOTO_` alias with the same value: `FOTO_RETV`, `FOTO_INFO`, `FOTO_INPUT`, `FOTO_DATA`. Before each invocation all eight variables are removed from the environment: `ROFI_RETV`, `FOTO_RETV`, `ROFI_INFO`, `FOTO_INFO`, `ROFI_INPUT`, `FOTO_INPUT`, `ROFI_DATA`, and `FOTO_DATA`, so inherited or stale values never leak between calls. A variable is present only in the cases in the table; `ROFI_DATA`/`FOTO_DATA` is present only after the script has returned a `data` header, and `ROFI_INPUT`/`FOTO_INPUT` only on callback 2.
 
 `ROFI_RETV=1` fires when the selected row's `info` changes, including the initial selection once the first rows are loaded. Moving between rows without `info` does not invoke the callback; moving from a row with `info` to one without resets the selection callback state, and moving to a row with `info` triggers it again.
 

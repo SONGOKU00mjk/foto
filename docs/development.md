@@ -32,7 +32,7 @@ Features:
 | `codec-jxl` | JPEG XL decoding (pure Rust) |
 | `full` | all of the above |
 
-Packaging builds use `--features full`; the core build is what the CI size guard measures. The guard fails if the release core binary exceeds 6,000,000 bytes. Do not hard-code binary sizes or test counts in documentation unless you measured them on the final tree.
+Packaging builds use `--features full`. CI enforces two release-binary size budgets: the core release binary must not exceed 6,000,000 bytes, and the full-feature release binary must not exceed 10,000,000 bytes. Run the gate with `./scripts/ci.sh`; it builds the core binary first and records its size, then builds `--features full --bin foto` and measures that, so the core size is captured before the full build overwrites `target/release/foto`. Do not hard-code measured binary sizes or test counts in documentation unless you measured them on the final tree.
 
 For a quick build without release optimization:
 
@@ -55,7 +55,7 @@ cargo test --locked --features full
 
 - `cargo test --locked` runs the core unit tests (library and binary targets).
 - `cargo test --locked --features full` additionally covers Rofi theme parsing/cache, KDL config, SVG text, AVIF, and JPEG XL code paths.
-- `scripts/ci.sh` is the authoritative local gate: it runs `scripts/test-install.sh`, `cargo fmt --check`, clippy for core and full, tests for core and full, a core release build, and the 6 MB size guard. Do not bypass the guard by changing it; reduce size or justify the change.
+- `scripts/ci.sh` is the authoritative local gate: it runs `scripts/test-install.sh`, `cargo fmt --check`, clippy for core and full, tests for core and full, a core release build with the 6 MB size guard, and a full-feature release build with the 10 MB size guard. Do not bypass the guards by changing them; reduce size or justify the change.
 
 Tests are colocated with their modules and use `target/test-tmp` under the manifest directory for temporary files, keeping system `/tmp` cleaners out of test runs. Feature-gated tests are compiled only with their feature.
 
@@ -69,7 +69,7 @@ Tests are colocated with their modules and use `target/test-tmp` under the manif
 
 It copies the installer to a temporary directory, puts fake `git`, `curl`, `wget`, `pacman`, `ldconfig`, `cargo`, `rustc`, `pkg-config`, `cc`, `ldd`, and `uname` commands first on `PATH`, and uses OS-release fixtures for Arch and Debian. Every call is logged, so the tests assert both output plans and that no unexpected command ran. Coverage includes:
 
-- syntax checks (`bash -n`) for the installer, this test script, release packaging, PKGBUILD, and the Niri RICE scripts;
+- syntax checks (`bash -n`) for the installer, this test script, the Arch/release packaging scripts, PKGBUILD, and `sh -n scripts/ci.sh`;
 - help output and removed options (`--yes`, `-y`, `--full`) rejected with status 2;
 - dry-run source and auto-fallback installs: fetch plan printed, placeholder checkout used, no `git` or `curl` call;
 - `--package` on Arch (dry-run plans `pacman -U`, no fetch/clone), on Debian (status 2 with family explanation), with `--method cargo` (status 2), and with a missing file (status 2);
@@ -117,12 +117,12 @@ cargo build --example vkbd --example vptr
 
 `scripts/package-release.sh` builds everything on the Releases page into `target/release-assets/`:
 
-- the Arch package (via `scripts/package-arch.sh`, also refreshed in `dist/`),
-- the portable tarball `foto-<version>-x86_64-unknown-linux-gnu.tar.gz` (binary, README, LICENSE, config examples, docs, logo assets, `packaging/foto.desktop`, Rofi examples),
+- the Arch package (via `scripts/package-arch.sh`, staged in `target/arch-pkg/`),
+- the portable tarball `foto-<version>-x86_64-unknown-linux-gnu.tar.gz` (binary, README, LICENSE, config examples, docs, font assets, `scripts/modi-demo.sh`, Rofi examples),
 - `.deb` and `.rpm` built with nfpm from `packaging/nfpm.yaml`,
 - `SHA256SUMS`.
 
-The script reads the version from `Cargo.toml` and fails if it does not match `DEFAULT_VERSION` in `scripts/install.sh`. nfpm 2.x is downloaded into `target/nfpm/` when missing; override with `NFPM=/path/to/nfpm`. Publishing steps are printed at the end (tag, push, `gh release create`). See [Packaging](PACKAGING.md) for formats, contents, and options.
+The script reads the version from `Cargo.toml` and fails if it does not match `DEFAULT_VERSION` in `scripts/install.sh`. nfpm 2.x is downloaded into `target/nfpm/` when missing and verified against the embedded `NFPM_SHA256` pin before it is extracted; override the binary with `NFPM=/path/to/nfpm`, the version with `NFPM_VERSION`, or the digest with `NFPM_SHA256`. Publishing steps are printed at the end (tag, push, `gh release create`). See [Packaging](PACKAGING.md) for formats, contents, and options.
 
 Before a release, check that version values agree in `Cargo.toml`, `scripts/install.sh` (`DEFAULT_VERSION`), `packaging/arch/PKGBUILD` (`pkgver`), and `packaging/nix/default.nix` (`version`). `package-release.sh` checks only the first two.
 
@@ -132,7 +132,7 @@ Before a release, check that version values agree in `Cargo.toml`, `scripts/inst
 
 1. checkout and stable Rust with `rustfmt` and `clippy`;
 2. `apt-get install pkg-config libxkbcommon-dev libwayland-dev libdav1d-dev`;
-3. `./scripts/ci.sh` (installer tests, fmt, clippy core + full, tests core + full, core release build, 6 MB guard).
+3. `./scripts/ci.sh` (installer tests, fmt, clippy core + full, tests core + full, core release build + 6 MB guard, full release build + 10 MB guard).
 
 Live Wayland compatibility tests and benchmarks are not in CI; run them locally when changing the Wayland, input, media, or wallpaper code.
 
@@ -145,7 +145,7 @@ nix build github:SONGOKU00mjk/foto
 nix profile install github:SONGOKU00mjk/foto
 ```
 
-The Nix expressions are provided as a convenience and are **not** built in CI. The derivation builds with `full`, sets `doCheck = false` (the build sandbox has no Wayland session or desktop fonts; unit tests run in CI), and installs the desktop entry, hicolor icons, docs, logo, and Rofi examples. If you change build features, dependencies, or installed assets, update the derivation and note that it is untested in CI unless you build it with Nix locally.
+The Nix expressions are provided as a convenience and are **not** built in CI. The derivation builds with `full`, sets `doCheck = false` (the build sandbox has no Wayland session or desktop fonts; unit tests run in CI), and installs docs, font assets, Rofi examples, and licenses. If you change build features, dependencies, or installed assets, update the derivation and note that it is untested in CI unless you build it with Nix locally.
 
 ## Documentation structure
 
@@ -163,13 +163,12 @@ The docs follow Diátaxis, with the existing reference pages kept at their estab
 | [Development](development.md) | How-to | Build, tests, compatibility suite, packages, CI, docs maintenance. |
 | [Compatibility](COMPATIBILITY.md) | Reference | Flags, modes, dmenu/script protocol, wallpapers, compositors, tested matrix. |
 | [Packaging](PACKAGING.md) | Reference | Install channels, installer options, package contents, release process. |
-| [Brand](BRAND.md) | Reference | Logo/icon assets, palette, usage, where assets are installed. |
 | [config.example.toml](../config.example.toml), [config.example.kdl](../config.example.kdl) | Reference | Annotated configuration examples. |
 
 Maintenance notes:
 
 - `config.example.toml` and `config.example.kdl` are parsed by unit tests (`example_config_is_valid`, `example_kdl_config_is_valid_and_matches_defaults`). Keep them valid; add new keys with defaults and comments.
-- Keep relative links valid. README image links must resolve inside the installed package layout too: packages install `docs/` and `assets/logo/` under `/usr/share/doc/foto/` so links like `docs/...` and `assets/logo/...` work from the installed README.
+- Keep relative links valid. README image links must resolve inside the installed package layout too: packages install `docs/` and `assets/fonts/` under `/usr/share/doc/foto/` so links like `docs/...` work from the installed README.
 - Update [Compatibility](COMPATIBILITY.md), [Configuration](configuration.md), and [Packaging](PACKAGING.md) whenever flags, config keys, defaults, installer options, or package contents change.
 - Do not state test counts or binary sizes unless measured on the final tree; prefer describing what is covered.
 - Terminology: `foto` lowercase; Rofi and Fuzzel capitalized; modes lowercase (`drun`, `run`, ...); key names as in the config (`Up`, `ctrl+p`, `shift+Enter`).
@@ -194,7 +193,7 @@ To check links locally, a quick script can extract Markdown links and verify rel
 | Old wallpaper process survives | It belongs to another Wayland session/output or does not match the program identity rules; `foto` deliberately avoids killing unrelated processes. See [Spawn-and-replace safety](wallpapers.md#spawn-and-replace-safety). |
 | Live smoke test fails to inject keys | The compositor does not expose `zwp_virtual_keyboard_v1` / `zwlr_virtual_pointer_v1`, or `WAYLAND_DISPLAY` is missing. Use a nested Sway/Hyprland session. |
 | Cargo build fails on `libdav1d` | Install the dav1d development package, or build without AVIF using `--features rasi,config-kdl,svg-text`. |
-| Core binary exceeds the 6 MB guard | Check that optional features are not enabled by default and review new dependencies/assets; the guard is intentional. |
+| Core binary exceeds the 6 MB guard (or full binary exceeds 10 MB) | Check that optional features are not enabled by default and review new dependencies/assets; the guards are intentional. |
 | `... cannot start ... runtime libraries may be missing` after install | Install `libxkbcommon` (`libxkbcommon0` on Debian) and `libdav1d7` for full builds, or rerun the installer without `--no-deps`. |
 
 For diagnostics, `FOTO_DEBUG=1` prints surface sizing, `FOTO_DEBUG_MEDIA=1` prints media scheduling/preview state, and `FOTO_DEBUG_TIMING=1` prints theme cache and source walk timings to stderr.

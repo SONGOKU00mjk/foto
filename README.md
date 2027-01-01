@@ -1,15 +1,6 @@
-<p align="center">
-  <img src="assets/logo/foto-lockup-dark.png" alt="foto — keyboard-driven Wayland launcher and image browser" width="700">
-</p>
+# foto
 
-<p align="center">A fast, keyboard-driven Wayland launcher, <code>dmenu</code> replacement, and image / wallpaper browser written in Rust.</p>
-
-<p align="center">
-  <a href="https://github.com/SONGOKU00mjk/foto/actions/workflows/ci.yml"><img src="https://github.com/SONGOKU00mjk/foto/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg" alt="License: GPL-3.0-or-later"></a>
-  <img src="https://img.shields.io/badge/rust-1.88%2B-orange.svg" alt="Rust 1.88+">
-  <img src="https://img.shields.io/badge/Wayland-layer--shell-2e3440" alt="Wayland layer-shell">
-</p>
+**A fast, keyboard-driven Wayland launcher, `dmenu` replacement, and image / wallpaper browser written in Rust.**
 
 <p align="center">
   <img src="docs/screenshots/images.png" alt="foto image browser showing a wallpaper preview and thumbnail grid" width="100%">
@@ -41,7 +32,7 @@ It is built around three ideas:
 - **Wallpapers:** `awww`/`swww`, `swaybg`, `wally`, `hyprpaper`, `wbg`, `mpvpaper`, or a custom command; `foto wallpaper FILE` applies one file directly; auto-detection and safe spawn-and-replace.
 - **File browser and windows:** directory navigation, hidden-file toggle, previews, `xdg-open` launches; foreign-toplevel listing and activation via `zwlr_foreign_toplevel_manager_v1`, with list-only support through `ext-foreign-toplevel-list-v1`.
 - **Themes and config:** TOML config (optional KDL via feature), remappable keys, per-mode layouts, and Rofi `.rasi` themes/configs with imports, `@theme`, a compiled cache, selector precedence, and UTF-8 support.
-- **Packaging:** prebuilt Arch/deb/rpm/portable releases, a one-line installer, desktop entry, hicolor icons, and a Nix flake.
+- **Packaging:** prebuilt Arch/deb/rpm/portable releases, a one-line installer, and a Nix flake.
 
 ## Installation
 
@@ -111,35 +102,25 @@ Images: `Left`/`Right` move a grid cell, `Up`/`Down` move a row, `Space` opens i
 
 - **Tutorial:** [Getting started](docs/getting-started.md) — install and walk through launcher, dmenu, images, wallpapers, files, themes, and script mode.
 - **How-to guides:** [Wallpapers](docs/wallpapers.md) · [Themes](docs/themes.md) · [Scripting and protocols](docs/scripting.md) · [Development](docs/development.md)
-- **Reference:** [Configuration](docs/configuration.md) · [Compatibility](docs/COMPATIBILITY.md) · [Packaging](docs/PACKAGING.md) · [Brand](docs/BRAND.md) · [config.example.toml](config.example.toml) · [config.example.kdl](config.example.kdl)
+- **Reference:** [Configuration](docs/configuration.md) · [Compatibility](docs/COMPATIBILITY.md) · [Packaging](docs/PACKAGING.md) · [config.example.toml](config.example.toml) · [config.example.kdl](config.example.kdl)
 - **Explanation:** [Architecture](docs/architecture.md) — event loop, media pipeline, modes, install/packaging flow, design constraints.
-- **Examples:** [examples/rofi/](examples/rofi/) — a sample Rofi config and Nord theme; [scripts/modi-demo.sh](scripts/modi-demo.sh) — a sample script mode; [contrib/niri-rice/](https://github.com/SONGOKU00mjk/foto/blob/main/contrib/niri-rice/README.md) — a full Niri desktop bundle built around foto; [docs/screenshots/](docs/screenshots/) — screenshots used here.
+- **Examples:** [examples/rofi/](examples/rofi/) — a sample Rofi config and Nord theme; [scripts/modi-demo.sh](scripts/modi-demo.sh) — a sample script mode; [docs/screenshots/](docs/screenshots/) — screenshots used here.
 
 ## Building and testing
 
 ```sh
 cargo build --release --locked --features full
-./scripts/ci.sh                 # installer tests, fmt, clippy, tests, core size guard
+./scripts/ci.sh                 # installer tests, fmt, clippy, tests, core + full size guards
 cargo test --locked             # core unit tests
 cargo test --locked --features full
 python3 scripts/compat-smoke.py # live Rofi/Fuzzel/adapter smoke suite (needs Wayland)
 ```
 
-CI runs on Ubuntu with `rustfmt`, clippy and tests for core and full features, and a hard 6 MB core-binary guard. See [Development](docs/development.md) for build features, installer tests, compatibility smoke, benchmarks, release packaging, and the Nix caveat.
+CI runs on Ubuntu with `rustfmt`, clippy and tests for core and full features, and hard size budgets: 6 MB for the core release binary and 10 MB for the full-feature release binary. See [Development](docs/development.md) for build features, installer tests, compatibility smoke, benchmarks, release packaging, and the Nix caveat.
 
 ## Compositors
 
 `foto` targets Wayland compositors implementing `zwlr_layer_shell_v1`, including Sway, Hyprland, Niri, River 0.2.x, Labwc, and other wlr-layer-shell compositors. River ≥ 0.5 (`river_layer_shell_v1`), X11, GNOME/Mutter, and other non-layer-shell desktops are not supported. Window activation requires `zwlr_foreign_toplevel_manager_v1`; compositors exposing only `ext-foreign-toplevel-list-v1` can list windows but not activate them. The Rofi `.rasi` layer is a style-mapping subset, not a full layout engine. See [Compatibility](docs/COMPATIBILITY.md) for details.
-
-## Brand
-
-The foto mark is a camera aperture with an amber cursor on a Nordic palette. Asset files, sizes, palette, and usage notes live in [docs/BRAND.md](docs/BRAND.md) and [assets/logo/](assets/logo/).
-
-<p align="center">
-  <img src="assets/logo/foto-icon-dark.png" alt="foto icon on dark background" width="88">
-  &nbsp;&nbsp;
-  <img src="assets/logo/foto-icon-light.png" alt="foto icon on light background" width="88">
-</p>
 
 ## License
 

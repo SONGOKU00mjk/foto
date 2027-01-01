@@ -41,7 +41,7 @@ Both Rofi-style single-dash and Fuzzel-style double-dash flags are accepted. Unk
 | Sort | `-sort MODE` | `--sort MODE` | **Different from Rofi:** takes a sort mode: `name`, `name-desc`, `newest`, `oldest`, `largest`, `smallest`, `random`. |
 | Config | `-config PATH` | `--config PATH` | Read a specific config file. |
 | Mode | `-show NAME` | `--show NAME` | Open a specific mode. |
-| Help / version | `-h` | `--help`, `-v`, `--version` | `--help` lists every mode and the direct-wallpaper rule. |
+| Help / version | `-h`, `-v` | `--help`, `--version` | `--help` lists every mode and the direct-wallpaper rule. |
 
 `--flag=value` / `-flag=value` forms are accepted for value options. `--` ends option parsing; remaining arguments are positional. `--lines 0`, `--accept-nth 0`, and unknown sort/anchor/format values are errors.
 
@@ -110,7 +110,7 @@ printf '\000prompt\037Choose a project\n\000no-custom\037true\nalpha\nbeta\ngamm
 | `custom-N` action key | Current selection, if any (respecting the output flags). | `10 + N` (custom-1 → 10, ... custom-19 → 28) |
 | Unreadable stdin / write error | Error on stderr. | 1 |
 
-Source indexes are 0-based and count only rows, not headers. `--only-match` / `-no-custom` or a `no-custom` header disables custom-input acceptance. In script mode, custom input is offered only when no row at all matches (handle_script_accept checks for an empty row list), so a matching `nonselectable` row does not open the custom-input callback.
+Source indexes are 0-based and count only rows, not headers. `--only-match` / `-no-custom` or a `no-custom` header disables custom-input acceptance. In script mode, Enter opens the custom-input callback only when the query matches no row at all; a matching `nonselectable` row still counts as a match, so it does not open the callback.
 
 ### Image pipelines
 

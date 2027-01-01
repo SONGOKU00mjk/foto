@@ -26,33 +26,21 @@ package() {
     cd "$srcdir/$pkgname-$pkgver"
     install -Dm755 target/release/foto "$pkgdir/usr/bin/foto"
 
-    # Desktop entry and hicolor icons (512 px uses the light icon).
-    install -Dm644 packaging/foto.desktop "$pkgdir/usr/share/applications/foto.desktop"
-    for size in 32 64 128 256; do
-        install -Dm644 "assets/logo/foto-icon-$size.png" \
-            "$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps/foto.png"
-    done
-    install -Dm644 assets/logo/foto-icon-light.png \
-        "$pkgdir/usr/share/icons/hicolor/512x512/apps/foto.png"
-
     install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
     install -Dm644 assets/fonts/JetBrainsMonoNerdFont-OFL.txt \
         "$pkgdir/usr/share/licenses/$pkgname/JetBrainsMonoNerdFont-OFL.txt"
 
-    # Docs, brand assets and examples are laid out so README image and doc
-    # links resolve under /usr/share/doc/foto/.
+    # Docs, font assets and examples are laid out so README and doc links
+    # resolve under /usr/share/doc/foto/.
     install -Dm644 config.example.toml "$pkgdir/usr/share/doc/$pkgname/config.example.toml"
     install -Dm644 config.example.kdl "$pkgdir/usr/share/doc/$pkgname/config.example.kdl"
     install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
     install -Dm644 LICENSE "$pkgdir/usr/share/doc/$pkgname/LICENSE"
     install -d "$pkgdir/usr/share/doc/$pkgname/docs" \
-        "$pkgdir/usr/share/doc/$pkgname/assets/logo" \
         "$pkgdir/usr/share/doc/$pkgname/assets/fonts" \
         "$pkgdir/usr/share/doc/$pkgname/scripts" \
-        "$pkgdir/usr/share/doc/$pkgname/packaging" \
         "$pkgdir/usr/share/doc/$pkgname/examples/rofi/themes"
     cp -R docs/. "$pkgdir/usr/share/doc/$pkgname/docs/"
-    cp -R assets/logo/. "$pkgdir/usr/share/doc/$pkgname/assets/logo/"
     install -Dm644 assets/fonts/JetBrainsMonoNerdFont-OFL.txt \
         "$pkgdir/usr/share/doc/$pkgname/assets/fonts/JetBrainsMonoNerdFont-OFL.txt"
     install -Dm644 assets/fonts/JetBrainsMonoNerdFont-Regular-subset.ttf \
@@ -61,6 +49,5 @@ package() {
     install -Dm644 examples/rofi/themes/nord.rasi "$pkgdir/usr/share/doc/$pkgname/examples/rofi/themes/nord.rasi"
     install -Dm755 scripts/modi-demo.sh "$pkgdir/usr/share/doc/$pkgname/examples/modi-demo.sh"
     install -Dm755 scripts/modi-demo.sh "$pkgdir/usr/share/doc/$pkgname/scripts/modi-demo.sh"
-    install -Dm644 packaging/foto.desktop "$pkgdir/usr/share/doc/$pkgname/packaging/foto.desktop"
     install -Dm755 scripts/install.sh "$pkgdir/usr/share/doc/$pkgname/install.sh"
 }

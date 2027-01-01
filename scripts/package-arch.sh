@@ -1,8 +1,8 @@
 #!/bin/sh
 # Build an Arch package from the current working tree using packaging/arch/PKGBUILD.
 # Usage: scripts/package-arch.sh [--nodeps]
-# Output: dist/foto-<version>-<rel>-<arch>.pkg.tar.zst (+ dist/SHA256SUMS)
-#         (intermediate build tree under target/arch-pkg/)
+# Output: target/arch-pkg/foto-<version>-<rel>-<arch>.pkg.tar.zst (+ target/arch-pkg/SHA256SUMS)
+#         (build tree and source tarball live under target/arch-pkg/)
 set -eu
 cd "$(dirname "$0")/.."
 ROOT=$PWD
@@ -27,11 +27,9 @@ cd "$pkgdir"
 # honored so a pre-populated cargo cache can be reused in offline test runs.
 makepkg -f --noconfirm "$@"
 
-mkdir -p "$ROOT/dist"
-for pkgfile in "$pkgdir"/foto-*.pkg.tar.zst; do
-    [ -f "$pkgfile" ] || continue
-    cp "$pkgfile" "$ROOT/dist/"
-done
-(cd "$ROOT/dist" && sha256sum foto-*.pkg.tar.zst > SHA256SUMS)
-ls -l "$ROOT"/dist/foto-*.pkg.tar.zst
-cat "$ROOT/dist/SHA256SUMS"
+# makepkg leaves the built package in the staging directory; checksum it there.
+# build() runs cargo, so makepkg also leaves a src/ tree; install.sh's
+# find_arch_pkg only looks for foto-*.pkg.tar.zst at the top of the directory.
+(cd "$pkgdir" && sha256sum foto-*.pkg.tar.zst > SHA256SUMS)
+ls -l "$pkgdir"/foto-*.pkg.tar.zst
+cat "$pkgdir/SHA256SUMS"

@@ -2,6 +2,7 @@
 
 use crate::binio::{Decoder, Encoder};
 use crate::config::{Color, Dimension};
+use crate::util::{self, MAX_TEXT_BYTES};
 use crate::xdg;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -10,6 +11,10 @@ use std::time::UNIX_EPOCH;
 
 const CACHE_MAGIC: &[u8] = b"FOTORASI1";
 const MAX_IMPORT_DEPTH: usize = 8;
+/// Maximum number of `@import` / `@theme` files pulled into one theme load.
+const MAX_IMPORTS: usize = 32;
+/// Maximum combined bytes of all imported theme source files.
+const MAX_IMPORT_TOTAL_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Parsed subset of a Rofi `.rasi` theme mapped onto foto's style model.
 #[derive(Debug, Clone, Default)]
@@ -252,6 +257,10 @@ fn resolve_rofi_theme(name: &str, base: &Path, theme_dirs: &[PathBuf]) -> Option
     if raw.is_empty() {
         return None;
     }
+    // Never walk upwards out of the base/theme directories via '..'.
+    if raw.split('/').any(|part| part == "..") {
+        return None;
+    }
     let expanded = expand_tilde(raw);
     let with_ext = if expanded.extension().is_none() {
         let mut path = expanded.clone();
@@ -263,6 +272,13 @@ fn resolve_rofi_theme(name: &str, base: &Path, theme_dirs: &[PathBuf]) -> Option
     let mut names = vec![expanded.clone()];
     if let Some(with_ext) = with_ext {
         names.push(with_ext);
+    }
+    // @theme names may resolve inside the importing file's directory or one
+    // of the configured Rofi theme directories, never anywhere else.
+    let mut roots: Vec<PathBuf> = Vec::with_capacity(theme_dirs.len() + 1);
+    roots.push(fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf()));
+    for dir in theme_dirs {
+        roots.push(fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf()));
     }
     let mut candidates = Vec::new();
     for candidate in &names {
@@ -277,58 +293,151 @@ fn resolve_rofi_theme(name: &str, base: &Path, theme_dirs: &[PathBuf]) -> Option
             candidates.push(dir.join(candidate));
         }
     }
-    candidates.into_iter().find(|candidate| candidate.is_file())
+    candidates.into_iter().find(|candidate| {
+        if !candidate.is_file() {
+            return false;
+        }
+        let Ok(canonical) = fs::canonicalize(candidate) else {
+            return false;
+        };
+        roots.iter().any(|root| canonical.starts_with(root))
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Resolve a relative `@import` against the importing file's directory.
+/// Imports must stay inside that directory tree: absolute paths outside it,
+/// any '..' component, and symlinks whose canonical target escapes are
+/// rejected with a clear reason.
+fn resolve_import_target(import: &str, base: &Path) -> Result<PathBuf, String> {
+    if import.is_empty() {
+        return Err("empty @import path".to_string());
+    }
+    if import.split('/').any(|part| part == "..") {
+        return Err(format!(
+            "@import path '{import}' escapes the theme directory"
+        ));
+    }
+    let expanded = expand_tilde(import);
+    let candidate = if expanded.is_absolute() {
+        expanded
+    } else {
+        base.join(expanded)
+    };
+    if candidate.is_absolute() && !candidate.starts_with(base) {
+        return Err(format!(
+            "@import path '{import}' is outside the theme directory"
+        ));
+    }
+    if let Ok(canonical) = fs::canonicalize(&candidate) {
+        if !canonical.starts_with(base) {
+            return Err(format!(
+                "@import path '{import}' escapes the theme directory through a symlink"
+            ));
+        }
+    }
+    Ok(candidate)
+}
+
+/// Accumulated import state for one theme load, enforcing the count, depth,
+/// and total-byte caps while tracking visited canonical sources (cycles).
+#[derive(Default)]
+struct ImportState {
+    visited: HashSet<PathBuf>,
+    sources: Vec<SourceFp>,
+    combined: String,
+    warnings: Vec<String>,
+    total_bytes: u64,
+    import_count: usize,
+}
+
+/// Canonicalize a theme source and verify it is a readable regular file
+/// (never a FIFO, socket, device, or directory).
+fn canonical_theme_file(path: &Path) -> Result<PathBuf, String> {
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let meta = fs::metadata(&canonical)
+        .map_err(|err| format!("cannot read theme {}: {err}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "cannot read theme {}: not a regular file",
+            path.display()
+        ));
+    }
+    Ok(canonical)
+}
+
 fn load_with_imports(
     path: &Path,
-    visited: &mut HashSet<PathBuf>,
-    sources: &mut Vec<SourceFp>,
-    combined: &mut String,
-    warnings: &mut Vec<String>,
+    state: &mut ImportState,
     theme_dirs: &[PathBuf],
     depth: usize,
     is_main: bool,
 ) -> Result<(), String> {
     if depth > MAX_IMPORT_DEPTH {
-        warnings.push(format!("@import nesting too deep at {}", path.display()));
+        state
+            .warnings
+            .push(format!("@import nesting too deep at {}", path.display()));
         return Ok(());
     }
     let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    if !visited.insert(canonical.clone()) {
+    if !state.visited.insert(canonical.clone()) {
+        if !is_main {
+            state.warnings.push(format!(
+                "@import cycle detected at {}; skipping repeated include",
+                canonical.display()
+            ));
+        }
         return Ok(());
     }
-    let content = match fs::read_to_string(&canonical) {
+    if state.visited.len() > MAX_IMPORTS + 1 {
+        state.warnings.push(format!(
+            "@import limit of {MAX_IMPORTS} files exceeded at {}; remaining imports skipped",
+            path.display()
+        ));
+        return Ok(());
+    }
+    let content = match util::read_regular_text_bounded(&canonical, MAX_TEXT_BYTES) {
         Ok(content) => content,
         Err(err) => {
+            let reason = err.describe();
             if is_main {
-                return Err(format!("cannot read theme {}: {err}", path.display()));
+                return Err(format!("cannot read theme {}: {reason}", path.display()));
             }
-            warnings.push(format!(
-                "cannot read imported theme {}: {err}",
+            state.warnings.push(format!(
+                "cannot read imported theme {}: {reason}",
                 path.display()
             ));
             return Ok(());
         }
     };
+    if state.total_bytes.saturating_add(content.len() as u64) > MAX_IMPORT_TOTAL_BYTES {
+        let message = format!(
+            "theme import total size exceeds the {MAX_IMPORT_TOTAL_BYTES} byte limit at {}; import skipped",
+            path.display()
+        );
+        if is_main {
+            return Err(format!("cannot read theme {}: {message}", path.display()));
+        }
+        state.warnings.push(message);
+        return Ok(());
+    }
+    state.total_bytes += content.len() as u64;
+    state.import_count += 1;
     let stripped = strip_comments(&content);
     let (cleaned, imports) = extract_imports(&stripped);
     let base = canonical.parent().unwrap_or_else(|| Path::new("."));
     for import in imports {
         let import_path = match import {
-            ImportRef::Import(import) => {
-                let expanded = expand_tilde(&import);
-                if expanded.is_absolute() {
-                    expanded
-                } else {
-                    base.join(expanded)
+            ImportRef::Import(import) => match resolve_import_target(&import, base) {
+                Ok(path) => path,
+                Err(reason) => {
+                    state.warnings.push(format!("{reason}; skipped"));
+                    continue;
                 }
-            }
+            },
             ImportRef::Theme(name) => match resolve_rofi_theme(&name, base, theme_dirs) {
                 Some(path) => path,
                 None => {
-                    warnings.push(format!(
+                    state.warnings.push(format!(
                         "Rofi theme '{name}' not found (searched {} theme directories)",
                         theme_dirs.len()
                     ));
@@ -336,20 +445,18 @@ fn load_with_imports(
                 }
             },
         };
-        load_with_imports(
-            &import_path,
-            visited,
-            sources,
-            combined,
-            warnings,
-            theme_dirs,
-            depth + 1,
-            false,
-        )?;
+        if state.import_count >= MAX_IMPORTS {
+            state.warnings.push(format!(
+                "@import limit of {MAX_IMPORTS} files reached; skipping {}",
+                import_path.display()
+            ));
+            continue;
+        }
+        load_with_imports(&import_path, state, theme_dirs, depth + 1, false)?;
     }
-    sources.push(source_fp(&canonical));
-    combined.push_str(&cleaned);
-    combined.push('\n');
+    state.sources.push(source_fp(&canonical));
+    state.combined.push_str(&cleaned);
+    state.combined.push('\n');
     Ok(())
 }
 
@@ -1102,13 +1209,10 @@ pub fn load_theme_with_cache_dir_and_theme_dirs(
     cache_dir: &Path,
     theme_dirs: &[PathBuf],
 ) -> Result<RasiLoad, String> {
-    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    if !canonical.is_file() {
-        return Err(format!("cannot read theme {}: not a file", path.display()));
-    }
+    let canonical = canonical_theme_file(path)?;
     let canonical_text = canonical.to_string_lossy().into_owned();
     let cache_path = cache_dir.join(format!("{}.bin", sha256_hex(canonical_text.as_bytes())));
-    if let Ok(data) = fs::read(&cache_path) {
+    if let Ok(data) = util::read_regular_bounded(&cache_path, MAX_TEXT_BYTES) {
         if let Ok((cached_path, sources, theme)) = decode_cache(&data) {
             if cached_path == canonical && sources_current(&sources) {
                 return Ok(RasiLoad {
@@ -1121,30 +1225,15 @@ pub fn load_theme_with_cache_dir_and_theme_dirs(
         }
     }
 
-    let mut visited = HashSet::new();
-    let mut sources = Vec::new();
-    let mut combined = String::new();
-    let mut warnings = Vec::new();
-    load_with_imports(
-        &canonical,
-        &mut visited,
-        &mut sources,
-        &mut combined,
-        &mut warnings,
-        theme_dirs,
-        0,
-        true,
-    )?;
-    let mut theme = parse_theme(&combined, &mut warnings);
-    theme.warnings = warnings;
+    let mut state = ImportState::default();
+    load_with_imports(&canonical, &mut state, theme_dirs, 0, true)?;
+    let mut theme = parse_theme(&state.combined, &mut state.warnings);
+    theme.warnings = state.warnings;
     // Cache writing is best-effort; a read-only cache must not break theming.
-    if let Some(parent) = cache_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let tmp = cache_path.with_extension("tmp");
-    if fs::write(&tmp, encode_cache(&canonical, &sources, &theme)).is_ok() {
-        let _ = fs::rename(&tmp, &cache_path);
-    }
+    let _ = util::write_atomic_private(
+        &cache_path,
+        &encode_cache(&canonical, &state.sources, &theme),
+    );
     Ok(RasiLoad {
         theme,
         cache_hit: false,
@@ -1517,5 +1606,205 @@ mod tests {
             theme.selection_background,
             Some(Color::parse("#555555").unwrap())
         );
+    }
+
+    #[test]
+    fn import_cycles_warn_and_terminate() {
+        let dir = temp_dir("cycle");
+        let a = dir.join("a.rasi");
+        let b = dir.join("b.rasi");
+        fs::write(&a, "@import \"b.rasi\";\n@define-color bg #111111;\n").unwrap();
+        fs::write(&b, "@import \"a.rasi\";\n@define-color fg #222222;\n").unwrap();
+        let main = dir.join("main.rasi");
+        fs::write(
+            &main,
+            "@import \"a.rasi\";\nwindow { background-color: @bg; text-color: @fg; }\n",
+        )
+        .unwrap();
+        let loaded = load_theme_with_cache_dir(&main, &dir.join("cache")).unwrap();
+        assert_eq!(
+            loaded.theme.background,
+            Some(Color::parse("#111111").unwrap())
+        );
+        assert_eq!(
+            loaded.theme.foreground,
+            Some(Color::parse("#222222").unwrap())
+        );
+        assert!(loaded
+            .theme
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("cycle")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_count_is_capped() {
+        let dir = temp_dir("count-cap");
+        let mut main_body = String::new();
+        for index in 0..MAX_IMPORTS + 4 {
+            let name = format!("part{index}.rasi");
+            fs::write(
+                dir.join(&name),
+                format!("@define-color c{index} #101010;\n"),
+            )
+            .unwrap();
+            main_body.push_str(&format!("@import \"{name}\";\n"));
+        }
+        main_body.push_str("window { background-color: #123456; }\n");
+        let main = dir.join("main.rasi");
+        fs::write(&main, main_body).unwrap();
+        let loaded = load_theme_with_cache_dir(&main, &dir.join("cache")).unwrap();
+        assert!(loaded
+            .theme
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("limit of")));
+        assert_eq!(
+            loaded.theme.background,
+            Some(Color::parse("#123456").unwrap())
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_depth_is_capped() {
+        let dir = temp_dir("depth-cap");
+        for index in 0..MAX_IMPORT_DEPTH + 4 {
+            let name = format!("d{index}.rasi");
+            let body = if index == 0 {
+                format!("@import \"d{}.rasi\";\n", index + 1)
+            } else {
+                format!(
+                    "@import \"d{}.rasi\";\n@define-color c{index} #101010;\n",
+                    index + 1
+                )
+            };
+            fs::write(dir.join(&name), body).unwrap();
+        }
+        let main = dir.join("main.rasi");
+        fs::write(&main, "@import \"d0.rasi\";\nwindow { border: 1px; }\n").unwrap();
+        let loaded = load_theme_with_cache_dir(&main, &dir.join("cache")).unwrap();
+        assert!(loaded
+            .theme
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("nesting too deep")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_total_size_is_capped() {
+        let dir = temp_dir("size-cap");
+        let mut main_body = String::new();
+        // Each file stays below the per-file text limit but the combined
+        // size exceeds the import budget after a handful of files.
+        let chunk = format!("/* {} */\n", "x".repeat(512 * 1024));
+        for index in 0..12 {
+            let name = format!("big{index}.rasi");
+            fs::write(dir.join(&name), &chunk).unwrap();
+            main_body.push_str(&format!("@import \"{name}\";\n"));
+        }
+        main_body.push_str("window { background-color: #654321; }\n");
+        let main = dir.join("main.rasi");
+        fs::write(&main, main_body).unwrap();
+        let loaded = load_theme_with_cache_dir(&main, &dir.join("cache")).unwrap();
+        assert!(loaded
+            .theme
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("total size exceeds")));
+        assert_eq!(
+            loaded.theme.background,
+            Some(Color::parse("#654321").unwrap())
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_escapes_are_rejected() {
+        let dir = temp_dir("escape");
+        let outside = dir.parent().unwrap().join(format!(
+            "foto-rasi-outside-{}-{}.rasi",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        fs::write(&outside, "@define-color leaked #ff0000;\n").unwrap();
+        let theme_dir = dir.join("themes");
+        fs::create_dir_all(&theme_dir).unwrap();
+        let main = theme_dir.join("main.rasi");
+        fs::write(
+            &main,
+            format!(
+                "@import \"../escape.rasi\";\n@import \"{}\";\nwindow {{ background-color: #010203; }}\n",
+                outside.display()
+            ),
+        )
+        .unwrap();
+        let cache = dir.join("cache");
+        let loaded = load_theme_with_cache_dir(&main, &cache).unwrap();
+        assert_eq!(
+            loaded.theme.background,
+            Some(Color::parse("#010203").unwrap())
+        );
+        let warnings = &loaded.theme.warnings;
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("escapes the theme directory")),
+            "warnings: {warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains("outside the theme directory")),
+            "warnings: {warnings:?}"
+        );
+        // A symlink inside the theme directory that points outside is also
+        // refused instead of leaking the target.
+        let link = theme_dir.join("link.rasi");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let main2 = theme_dir.join("main2.rasi");
+        fs::write(&main2, "@import \"link.rasi\";\nwindow { border: 1px; }\n").unwrap();
+        let second = load_theme_with_cache_dir(&main2, &cache).unwrap();
+        assert!(
+            second
+                .theme
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("symlink")),
+            "warnings: {:?}",
+            second.theme.warnings
+        );
+        let _ = fs::remove_file(&outside);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rofi_theme_directive_cannot_escape_search_dirs() {
+        let dir = temp_dir("theme-escape");
+        let outside = dir.parent().unwrap().join(format!(
+            "foto-rofi-outside-{}-{}.rasi",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::SeqCst)
+        ));
+        fs::write(&outside, "@define-color bg #ff0000;\n").unwrap();
+        let main = dir.join("config.rasi");
+        fs::write(
+            &main,
+            format!(
+                "@theme \"{}\"\nwindow {{ background-color: #0a0b0c; }}\n",
+                outside.display()
+            ),
+        )
+        .unwrap();
+        let loaded =
+            load_theme_with_cache_dir_and_theme_dirs(&main, &dir.join("cache"), &[]).unwrap();
+        assert_eq!(
+            loaded.theme.background,
+            Some(Color::parse("#0a0b0c").unwrap())
+        );
+        let _ = fs::remove_file(&outside);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

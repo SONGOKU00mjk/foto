@@ -3,12 +3,19 @@
 
 use crate::config::{CommandTemplate, HyprpaperMode, WallpaperBackend, WallpaperConfig};
 use crate::media::decode;
+use crate::util;
 use crate::xdg;
 use std::fs;
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
+
+/// Byte cap for output captured from a wallpaper daemon IPC command.
+const CHECKED_OUTPUT_LIMIT: u64 = 1024 * 1024;
+/// Upper bound for reading the persisted hyprpaper state file.
+const MAX_STATE_BYTES: u64 = 1024 * 1024;
 
 /// Values available to custom command placeholders.
 #[derive(Debug, Clone)]
@@ -190,7 +197,7 @@ pub fn apply(
             };
             let binary = resolve_binary(preferred)
                 .map_err(|err| format!("wallpaper backend '{}': {err}", backend.as_str()))?;
-            run_checked(&binary, &awww_args(config, &ctx.path))
+            run_checked(&binary.to_string_lossy(), &awww_args(config, &ctx.path))
         }
         WallpaperBackend::Swaybg => {
             let binary = resolve_binary(&["swaybg"])
@@ -301,13 +308,27 @@ fn basename(value: &str) -> &str {
 }
 
 fn find_daemon_sockets() -> Vec<String> {
+    // Only inspect the session runtime directory. Socket names under shared
+    // world-writable locations like /tmp can be planted by other users and
+    // must never influence backend auto-detection.
     let mut roots = Vec::new();
     if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
-        roots.push(PathBuf::from(runtime));
+        let runtime = PathBuf::from(runtime);
+        if runtime.is_absolute() {
+            roots.push(runtime);
+        }
     }
-    roots.push(PathBuf::from("/tmp"));
     let mut found = Vec::new();
     for root in roots {
+        // Refuse a symlinked runtime dir (or one whose canonical path changed
+        // identity) so the scan cannot be redirected.
+        if let Ok(meta) = fs::symlink_metadata(&root) {
+            if !meta.is_dir() {
+                continue;
+            }
+        } else {
+            continue;
+        }
         let Ok(read) = fs::read_dir(&root) else {
             continue;
         };
@@ -317,14 +338,24 @@ fn find_daemon_sockets() -> Vec<String> {
                 continue;
             }
             let path = entry.path();
-            let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
-            if is_dir {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
                 if let Ok(inner) = fs::read_dir(&path) {
                     for child in inner.filter_map(Result::ok) {
-                        found.push(child.file_name().to_string_lossy().into_owned());
+                        // Only real Unix sockets count; plain files or
+                        // symlinks with a matching name are ignored.
+                        let is_socket = child
+                            .file_type()
+                            .map(|kind| kind.is_socket())
+                            .unwrap_or(false);
+                        if is_socket {
+                            found.push(child.file_name().to_string_lossy().into_owned());
+                        }
                     }
                 }
-            } else {
+            } else if file_type.is_socket() {
                 found.push(name);
             }
         }
@@ -501,7 +532,16 @@ fn wait_for_exit(pids: &[u32], timeout: Duration) {
     }
 }
 
-/// Send SIGTERM to older matching processes in the current Wayland session.
+/// Send SIGTERM to older matching processes we spawned in the current Wayland
+/// session.
+///
+/// Only processes that head their own session/process group are targets:
+/// `spawn_detached` starts every wallpaper daemon with `setsid()`, so its
+/// PID is the session leader (PID == PGID == SID in /proc/<pid>/stat). A
+/// user's manually started wallpaper daemon (or a shell script that merely
+/// names the program) is left alone. Matching also requires the program
+/// identity, target output, and Wayland session checks, and the child we just
+/// spawned is excluded by PID.
 fn terminate_matching(
     program: &str,
     target_output: Option<&str>,
@@ -520,8 +560,11 @@ fn terminate_matching(
         {
             continue;
         }
+        if !is_own_session_leader(process.pid) {
+            continue;
+        }
         // SAFETY: SIGTERM is sent only to a process that matched the target
-        // program, output, and Wayland session checks above.
+        // program, output, Wayland session, and session-leader checks above.
         if unsafe { libc::kill(process.pid as i32, libc::SIGTERM) } == 0 {
             killed.push(process.pid);
         }
@@ -529,8 +572,31 @@ fn terminate_matching(
     killed
 }
 
+/// True when `pid` is a session leader whose process group it also heads
+/// (PID == PGID == SID). `spawn_detached` gives every child its own session
+/// via `setsid()`, so this identifies daemons started by foto itself.
+fn is_own_session_leader(pid: u32) -> bool {
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    // /proc/<pid>/stat: "pid (comm) state ppid pgrp session ..."; the comm can
+    // contain spaces/parentheses, so skip past the final ')'.
+    let Some(rest) = stat.rsplit_once(')').map(|(_, rest)| rest) else {
+        return false;
+    };
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    // fields[0] is state, [1] ppid, [2] pgrp, [3] session.
+    let Some(pgrp) = fields.get(2).and_then(|v| v.parse::<u32>().ok()) else {
+        return false;
+    };
+    let Some(session) = fields.get(3).and_then(|v| v.parse::<u32>().ok()) else {
+        return false;
+    };
+    pgrp == pid && session == pid
+}
+
 fn spawn_and_replace(
-    binary: &str,
+    binary: &Path,
     args: &[String],
     program: &str,
     target_output: Option<&str>,
@@ -549,7 +615,7 @@ fn spawn_and_replace(
     Ok(())
 }
 
-fn spawn_detached(program: &str, args: &[String]) -> Result<u32, String> {
+fn spawn_detached(program: &Path, args: &[String]) -> Result<u32, String> {
     let mut command = Command::new(program);
     command
         .args(args)
@@ -565,7 +631,7 @@ fn spawn_detached(program: &str, args: &[String]) -> Result<u32, String> {
     }
     let child = command
         .spawn()
-        .map_err(|err| format!("cannot start '{program}': {err}"))?;
+        .map_err(|err| format!("cannot start '{}': {err}", program.display()))?;
     let pid = child.id();
     // Dropping the handle leaves the detached child running in its own session.
     drop(child);
@@ -579,15 +645,35 @@ fn is_executable(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn resolve_binary(candidates: &[&str]) -> Result<String, String> {
+/// Resolve a binary in `PATH` to its validated absolute path. Callers spawn the
+/// returned absolute path, so the executable validated here is exactly the one
+/// executed (no re-resolution by name at spawn time).
+fn find_executable_in_path(candidates: &[&str]) -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("PATH") {
         for candidate in candidates {
             for dir in std::env::split_paths(&path) {
-                if is_executable(&dir.join(candidate)) {
-                    return Ok((*candidate).to_string());
+                // Empty PATH entries mean the current directory; skipping them
+                // keeps bare names from resolving against cwd.
+                if dir.as_os_str().is_empty() || !dir.is_absolute() {
+                    continue;
+                }
+                let candidate_path = dir.join(candidate);
+                if is_executable(&candidate_path) {
+                    if let Ok(canonical) = fs::canonicalize(&candidate_path) {
+                        if is_executable(&canonical) {
+                            return Some(canonical);
+                        }
+                    }
                 }
             }
         }
+    }
+    None
+}
+
+fn resolve_binary(candidates: &[&str]) -> Result<PathBuf, String> {
+    if let Some(path) = find_executable_in_path(candidates) {
+        return Ok(path);
     }
     Err(format!(
         "no executable found in PATH (tried: {})",
@@ -596,23 +682,32 @@ fn resolve_binary(candidates: &[&str]) -> Result<String, String> {
 }
 
 fn run_checked(program: &str, args: &[String]) -> Result<(), String> {
-    let output = Command::new(program)
+    let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|err| format!("cannot run '{program}': {err}"))?;
-    if output.status.success() {
+    let captured = util::capture_child_bounded(&mut child, CHECKED_OUTPUT_LIMIT)
+        .map_err(|err| format!("cannot run '{program}': {err}"))?;
+    if captured.overflow {
+        return Err(format!(
+            "'{program}' output exceeded the {CHECKED_OUTPUT_LIMIT} byte limit"
+        ));
+    }
+    if captured.status.success() {
         return Ok(());
     }
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&captured.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&captured.stdout).trim().to_string();
     let detail = if !stderr.is_empty() { stderr } else { stdout };
     if detail.is_empty() {
-        Err(format!("'{program}' failed with {}", output.status))
+        Err(format!("'{program}' failed with {}", captured.status))
     } else {
         Err(format!(
             "'{program}' failed with {}: {detail}",
-            output.status
+            captured.status
         ))
     }
 }
@@ -621,14 +716,14 @@ fn run_custom(template: &CommandTemplate, ctx: &PlaceholderContext) -> Result<()
     match template {
         CommandTemplate::Shell(template) => {
             let expanded = expand_shell_template(template, ctx)?;
-            spawn_detached("sh", &["-c".to_string(), expanded]).map(|_| ())
+            spawn_detached(Path::new("sh"), &["-c".to_string(), expanded]).map(|_| ())
         }
         CommandTemplate::Args(args) => {
             let expanded = expand_argv_template(args, ctx)?;
             let Some((program, rest)) = expanded.split_first() else {
                 return Err("wallpaper.command argv must not be empty".to_string());
             };
-            spawn_detached(program, rest).map(|_| ())
+            spawn_detached(Path::new(program), rest).map(|_| ())
         }
     }
 }
@@ -777,15 +872,12 @@ fn hyprpaper_new_wallpaper_args(path: &str) -> Vec<String> {
 
 fn save_hyprpaper_state(path: &str) -> std::path::PathBuf {
     let state_path = xdg::state_home().join("foto").join("hyprpaper-wallpaper");
-    if let Some(parent) = state_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let _ = fs::write(&state_path, path);
+    let _ = util::write_atomic_private(&state_path, path.as_bytes());
     state_path
 }
 
 fn apply_hyprpaper(
-    hyprctl: &str,
+    hyprctl: &Path,
     config: &WallpaperConfig,
     ctx: &PlaceholderContext,
 ) -> Result<(), String> {
@@ -795,11 +887,12 @@ fn apply_hyprpaper(
             // Older hyprpaper: "reload ,<path>". hyprpaper >= 0.8 rejects that
             // request ("invalid hyprpaper request"), so retry with the new
             // wallpaper command before reporting an error.
-            if run_checked(hyprctl, &hyprpaper_reload_args(&path)).is_ok() {
+            let hyprctl_text = hyprctl.to_string_lossy();
+            if run_checked(&hyprctl_text, &hyprpaper_reload_args(&path)).is_ok() {
                 return Ok(());
             }
             let modern = hyprpaper_new_wallpaper_args(&path);
-            run_checked(hyprctl, &modern).map_err(|modern_err| {
+            run_checked(&hyprctl_text, &modern).map_err(|modern_err| {
                 format!(
                     "hyprpaper failed with both the legacy reload request and the hyprpaper >= 0.8 wallpaper request: {modern_err}"
                 )
@@ -807,11 +900,12 @@ fn apply_hyprpaper(
         }
         HyprpaperMode::Compat => {
             let (preload, wallpaper) = hyprpaper_compat_args(&path, ctx.output.as_deref());
-            if run_checked(hyprctl, &preload).is_err() {
+            let hyprctl_text = hyprctl.to_string_lossy();
+            if run_checked(&hyprctl_text, &preload).is_err() {
                 // hyprpaper >= 0.8 removed preload/unload; use its wallpaper
                 // request directly and skip the legacy unload step.
                 let modern = hyprpaper_new_wallpaper_args(&path);
-                return match run_checked(hyprctl, &modern) {
+                return match run_checked(&hyprctl_text, &modern) {
                     Ok(()) => {
                         save_hyprpaper_state(&path);
                         Ok(())
@@ -821,9 +915,9 @@ fn apply_hyprpaper(
                     )),
                 };
             }
-            run_checked(hyprctl, &wallpaper)?;
+            run_checked(&hyprctl_text, &wallpaper)?;
             let state_path = xdg::state_home().join("foto").join("hyprpaper-wallpaper");
-            if let Ok(previous) = fs::read_to_string(&state_path) {
+            if let Ok(previous) = util::read_regular_text_bounded(&state_path, MAX_STATE_BYTES) {
                 let previous = previous.trim();
                 if !previous.is_empty() && previous != path {
                     let unload = vec![
@@ -831,7 +925,7 @@ fn apply_hyprpaper(
                         "unload".to_string(),
                         previous.to_string(),
                     ];
-                    let _ = run_checked(hyprctl, &unload);
+                    let _ = run_checked(&hyprctl_text, &unload);
                 }
             }
             save_hyprpaper_state(&path);
@@ -1261,12 +1355,7 @@ mod tests {
             hyprpaper_mode: HyprpaperMode::Reload,
             ..WallpaperConfig::default()
         };
-        apply_hyprpaper(
-            script.to_str().unwrap(),
-            &config,
-            &context("/tmp/w.png", Some("DP-1")),
-        )
-        .unwrap();
+        apply_hyprpaper(&script, &config, &context("/tmp/w.png", Some("DP-1"))).unwrap();
         let calls = fs::read_to_string(&log).unwrap();
         let lines: Vec<&str> = calls.lines().collect();
         assert_eq!(lines.len(), 2, "calls: {calls}");

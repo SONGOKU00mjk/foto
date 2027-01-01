@@ -2,6 +2,7 @@
 
 use crate::xdg;
 use std::collections::HashMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 const SIZES: [&str; 8] = [
@@ -101,17 +102,21 @@ impl IconLoader {
 
     fn lookup_uncached(&self, icon: &str) -> Option<PathBuf> {
         // Absolute or relative paths are accepted directly (dmenu icon paths
-        // and absolute Icon= values in desktop files).
+        // and absolute Icon= values in desktop files), but never paths that
+        // traverse upwards via '..': those could escape the theme/pixmap
+        // roots and read arbitrary files.
+        if icon.split('/').any(|part| part == "..") {
+            return None;
+        }
         let expanded = if let Some(rest) = icon.strip_prefix("~/") {
             xdg::home().join(rest)
         } else {
             PathBuf::from(icon)
         };
         if icon.contains('/') {
-            if expanded.is_file() {
-                return Some(expanded);
-            }
-            return None;
+            // A direct path is only reported when it resolves to a readable
+            // regular file (never a directory, socket, or dangling symlink).
+            return crate::util::is_readable_regular_file(&expanded).then_some(expanded);
         }
 
         let (base, preferred_ext) = match icon.rsplit_once('.') {
@@ -133,8 +138,8 @@ impl IconLoader {
                             .join(size)
                             .join(category)
                             .join(format!("{base}.{ext}"));
-                        if candidate.is_file() {
-                            return Some(candidate);
+                        if let Some(validated) = self.validated_inside(theme, &candidate) {
+                            return Some(validated);
                         }
                     }
                 }
@@ -142,20 +147,36 @@ impl IconLoader {
             // Some themes keep a flat or scalable-only layout.
             for ext in &extensions {
                 let candidate = theme.join(format!("{base}.{ext}"));
-                if candidate.is_file() {
-                    return Some(candidate);
+                if let Some(validated) = self.validated_inside(theme, &candidate) {
+                    return Some(validated);
                 }
             }
         }
         for dir in &self.pixmap_dirs {
             for ext in &extensions {
                 let candidate = dir.join(format!("{base}.{ext}"));
-                if candidate.is_file() {
-                    return Some(candidate);
+                if let Some(validated) = self.validated_inside(dir, &candidate) {
+                    return Some(validated);
                 }
             }
         }
         None
+    }
+
+    /// Validate a theme/pixmap lookup candidate: the file must be a readable
+    /// regular file whose canonical target stays inside `root` (so a planted
+    /// symlink cannot make the loader read files outside the icon roots).
+    fn validated_inside(&self, root: &Path, candidate: &Path) -> Option<PathBuf> {
+        if !crate::util::is_readable_regular_file(candidate) {
+            return None;
+        }
+        let canonical_root = fs::canonicalize(root).ok()?;
+        let canonical_candidate = fs::canonicalize(candidate).ok()?;
+        if canonical_candidate.starts_with(&canonical_root) {
+            Some(candidate.to_path_buf())
+        } else {
+            None
+        }
     }
 
     /// Resolve a list of alternative names in order (e.g. folder fallbacks).
@@ -292,13 +313,54 @@ mod tests {
             loader.resolve(direct.to_str().unwrap()),
             Some(direct.clone())
         );
+        // Paths with a '..' component are rejected outright, even if they
+        // would resolve to a regular file.
+        let sneaky = format!("{}/../direct.png", root.join("sub").display());
+        fs::create_dir_all(root.join("sub")).unwrap();
+        assert_eq!(loader.resolve(&sneaky), None);
+        // A directory is never reported as an icon path.
+        assert_eq!(loader.resolve(root.to_str().unwrap()), None);
         assert_eq!(loader.resolve("not-there.png"), None);
-        assert_eq!(loader.cache_len(), 2);
+        assert_eq!(loader.cache_len(), 4);
         assert!(loader.resolve("only").is_some());
-        assert_eq!(loader.cache_len(), 3);
+        assert_eq!(loader.cache_len(), 5);
         // The second call is a cache hit and does not hit the filesystem.
         assert!(loader.resolve("only").is_some());
-        assert_eq!(loader.cache_len(), 3);
+        assert_eq!(loader.cache_len(), 5);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn themed_lookup_rejects_escapes_and_symlink_targets_outside_roots() {
+        let (root, icons, pixmaps) = fixture("escape");
+        let outside = root.join("outside.png");
+        std::fs::write(&outside, b"secret").unwrap();
+        touch(&icons.join("hicolor/48x48/apps/escaped.png"));
+        // Replace the themed icon with a symlink pointing outside the roots.
+        let planted = icons.join("hicolor/48x48/apps/escaped.png");
+        std::fs::remove_file(&planted).unwrap();
+        std::os::unix::fs::symlink(&outside, &planted).unwrap();
+        touch(&pixmaps.join("good.png"));
+        let mut loader = IconLoader::with_roots(vec![icons.clone()], vec![pixmaps.clone()]);
+        assert_eq!(loader.resolve("escaped"), None);
+        assert_eq!(loader.resolve("good"), Some(pixmaps.join("good.png")));
+        // A symlink to a file inside the root is allowed.
+        let inside = icons.join("hicolor/inside-real.png");
+        std::fs::write(&inside, b"icon").unwrap();
+        let link = icons.join("hicolor/48x48/apps/linked.png");
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&inside, &link).unwrap();
+        assert_eq!(loader.resolve("linked"), Some(link));
+        // Escaping path strings are always rejected.
+        assert_eq!(loader.resolve("../outside.png"), None);
+        assert_eq!(
+            loader.resolve(&format!(
+                "{}/../outside.png",
+                icons.join("hicolor").display()
+            )),
+            None
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -6,6 +6,52 @@ use std::thread::JoinHandle;
 
 const BATCH_LINES: usize = 256;
 const BUFFER_BYTES: usize = 64 * 1024;
+/// Maximum length of a single stdin row (including its newline).
+pub const MAX_LINE_BYTES: usize = 1024 * 1024;
+/// Maximum total stdin bytes consumed for one dmenu session.
+pub const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Read one newline-terminated row, enforcing the per-line and total byte
+/// caps. Returns `Ok(0)` at EOF. On overflow an error is returned instead of
+/// silently truncating a row; callers abort the stream.
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    line: &mut Vec<u8>,
+    total: &mut u64,
+) -> io::Result<usize> {
+    line.clear();
+    let mut count = 0usize;
+    loop {
+        let buffered = reader.fill_buf()?;
+        if buffered.is_empty() {
+            break;
+        }
+        let (take, done) = match buffered.iter().position(|&byte| byte == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (buffered.len(), false),
+        };
+        if count.saturating_add(take) > MAX_LINE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("stdin row exceeds the {MAX_LINE_BYTES} byte line limit"),
+            ));
+        }
+        if total.saturating_add(take as u64) > MAX_TOTAL_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("stdin exceeds the {MAX_TOTAL_BYTES} byte input limit"),
+            ));
+        }
+        line.extend_from_slice(&buffered[..take]);
+        reader.consume(take);
+        count += take;
+        *total += take as u64;
+        if done {
+            break;
+        }
+    }
+    Ok(count)
+}
 
 /// One batch of stdin rows plus any Rofi-style control headers seen while
 /// reading it.
@@ -121,9 +167,10 @@ fn push_line(line: &[u8], next_index: &mut usize, batch: &mut DmenuBatch) {
 pub fn read_stream<R: Read, F: FnMut(DmenuBatch)>(reader: R, mut emit: F) -> io::Result<()> {
     let mut reader = BufReader::with_capacity(BUFFER_BYTES, reader);
     let mut next_index = 0usize;
+    let mut total = 0u64;
     loop {
         let mut line = Vec::new();
-        let n = reader.read_until(b'\n', &mut line)?;
+        let n = read_bounded_line(&mut reader, &mut line, &mut total)?;
         if n == 0 {
             break;
         }
@@ -133,7 +180,7 @@ pub fn read_stream<R: Read, F: FnMut(DmenuBatch)>(reader: R, mut emit: F) -> io:
         // emit now so interactive producers see their first screen promptly.
         while batch.entries.len() < BATCH_LINES && !reader.buffer().is_empty() {
             let mut line = Vec::new();
-            let n = reader.read_until(b'\n', &mut line)?;
+            let n = read_bounded_line(&mut reader, &mut line, &mut total)?;
             if n == 0 {
                 break;
             }
@@ -300,5 +347,52 @@ mod tests {
         let mut count = 0;
         read_stream(Cursor::new(Vec::<u8>::new()), |_| count += 1).unwrap();
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn oversized_row_errors_instead_of_truncating() {
+        let mut input = vec![b'a'; MAX_LINE_BYTES + 1];
+        input.push(b'\n');
+        let mut rows = 0usize;
+        let err = read_stream(Cursor::new(&input), |batch| rows += batch.entries.len())
+            .expect_err("oversized row must fail");
+        assert!(err.to_string().contains("line limit"), "{err}");
+        assert_eq!(rows, 0);
+        // A row exactly at the limit is accepted.
+        let mut exact = vec![b'a'; MAX_LINE_BYTES - 1];
+        exact.push(b'\n');
+        let mut rows = 0usize;
+        read_stream(Cursor::new(&exact), |batch| rows += batch.entries.len()).unwrap();
+        assert_eq!(rows, 1);
+    }
+
+    #[test]
+    fn total_stream_cap_is_enforced() {
+        // Simulate crossing the total cap with several syntactically valid
+        // lines by exercising the reader helper directly with a small limit.
+        struct ManyLines(u64);
+        impl Read for ManyLines {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = buf.len().min(64);
+                for byte in &mut buf[..n] {
+                    *byte = b'x';
+                }
+                self.0 += n as u64;
+                let _ = self.0;
+                Ok(n)
+            }
+        }
+        // A reader that never returns newlines trips the per-line cap first.
+        let mut batches = 0usize;
+        let err = read_stream(ManyLines(0), |_| batches += 1).expect_err("unterminated row");
+        assert!(err.to_string().contains("line limit"), "{err}");
+
+        // The accounting helper rejects once the total budget is exhausted.
+        let mut reader = BufReader::new(Cursor::new(vec![b'x'; 50]));
+        let mut line = Vec::new();
+        let mut total = MAX_TOTAL_BYTES;
+        let err =
+            read_bounded_line(&mut reader, &mut line, &mut total).expect_err("total cap must trip");
+        assert!(err.to_string().contains("input limit"), "{err}");
     }
 }

@@ -3,8 +3,10 @@
 
 use crate::entry::{Action, CommandSpec, Entry, MediaInfo, ModeId};
 use crate::media::decode;
+use crate::util::MAX_FILE_BYTES;
 use std::collections::HashSet;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -115,6 +117,22 @@ fn is_hidden(name: &std::ffi::OsStr) -> bool {
     name.to_string_lossy().starts_with('.')
 }
 
+/// Validate a candidate image path for scanning. Symlinks are allowed, but the
+/// canonical target must be a readable regular file within the source size
+/// cap; FIFOs, sockets, devices, dangling links, and unreadable files are
+/// skipped so scans never block on or advertise unusable entries.
+fn validated_image_file(path: &Path) -> Option<PathBuf> {
+    let canonical = fs::canonicalize(path).ok()?;
+    let meta = fs::metadata(&canonical).ok()?;
+    if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
+        return None;
+    }
+    if meta.permissions().mode() & 0o444 == 0 {
+        return None;
+    }
+    Some(canonical)
+}
+
 fn walk_images(
     dir: &Path,
     depth: usize,
@@ -140,7 +158,6 @@ fn walk_images(
         // read. Directories are deduplicated by canonical path so symlink
         // loops and duplicate directory roots are skipped.
         let is_dir = file_type.is_dir() || (file_type.is_symlink() && path.is_dir());
-        let is_file = file_type.is_file() || (file_type.is_symlink() && path.is_file());
         if is_dir {
             if recursive && depth < max_depth {
                 let canonical = fs::canonicalize(&path).unwrap_or(path);
@@ -156,13 +173,25 @@ fn walk_images(
                     );
                 }
             }
-        } else if is_file && decode::is_supported_extension(&path) {
+        } else if decode::is_supported_extension(&path) {
             // The walk starts from a canonical directory, so regular children
-            // are already deduplicated absolute paths. Only symlinks need a
-            // canonicalize call.
+            // are already deduplicated absolute paths. Symlinks still need
+            // their target validated; either way the target must be a readable
+            // regular file.
             let resolved = if file_type.is_symlink() {
-                fs::canonicalize(&path).unwrap_or(path)
+                let Some(resolved) = validated_image_file(&path) else {
+                    continue;
+                };
+                resolved
+            } else if !file_type.is_file() {
+                continue;
             } else {
+                let Ok(meta) = fs::metadata(&path) else {
+                    continue;
+                };
+                if meta.len() > MAX_FILE_BYTES || meta.permissions().mode() & 0o444 == 0 {
+                    continue;
+                }
                 path
             };
             if seen_files.insert(resolved.clone()) {
@@ -202,9 +231,10 @@ pub fn load_images(paths: &[PathBuf], recursive: bool, max_depth: usize, seed: u
                 );
             }
         } else if meta.is_file() && decode::is_supported_extension(path) {
-            let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.clone());
-            if seen.insert(canonical.clone()) {
-                files.push(canonical);
+            if let Some(canonical) = validated_image_file(path) {
+                if seen.insert(canonical.clone()) {
+                    files.push(canonical);
+                }
             }
         }
     }
@@ -391,6 +421,23 @@ mod tests {
         // Non-recursive scans only direct children.
         let entries = load_images(std::slice::from_ref(&dir), false, 8, 1);
         assert_eq!(entries.len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skips_fifo_and_dangling_symlink_image_sources() {
+        use std::os::unix::fs::symlink;
+        let dir = temp_dir("nonregular");
+        touch(&dir.join("ok.png"), b"x");
+        let fifo = dir.join("pipe.png");
+        let fifo_c = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o644) }, 0);
+        symlink(dir.join("missing-target.png"), dir.join("dangling.png")).unwrap();
+        let entries = load_images(std::slice::from_ref(&dir), false, 0, 1);
+        // An empty image file has no dimensions, so metadata-only entries are
+        // dropped later; scanning must still not hang on the FIFO or follow a
+        // dangling link.
+        assert!(entries.iter().all(|e| e.text == "ok.png"), "{entries:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 

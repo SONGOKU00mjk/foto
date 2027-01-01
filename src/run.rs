@@ -2,6 +2,7 @@
 
 use crate::binio::{Decoder, Encoder};
 use crate::entry::{Action, CommandSpec, Entry, ModeId};
+use crate::util::{self, MAX_FILE_BYTES};
 use crate::xdg;
 use std::collections::HashSet;
 use std::fs;
@@ -175,7 +176,7 @@ fn decode_cache(data: &[u8]) -> Result<(RunFingerprint, Vec<String>), &'static s
 }
 
 fn read_cache(path: &Path, key: &RunFingerprint) -> Option<Vec<String>> {
-    let data = fs::read(path).ok()?;
+    let data = util::read_regular_bounded(path, MAX_FILE_BYTES).ok()?;
     let (cached_key, records) = decode_cache(&data).ok()?;
     if cached_key == *key {
         Some(records)
@@ -185,12 +186,7 @@ fn read_cache(path: &Path, key: &RunFingerprint) -> Option<Vec<String>> {
 }
 
 fn write_cache(path: &Path, key: &RunFingerprint, records: &[String]) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, encode_cache(key, records))?;
-    fs::rename(&tmp, path)
+    util::write_atomic_private(path, &encode_cache(key, records))
 }
 
 fn scan(dirs: &[PathBuf]) -> (Vec<String>, Vec<String>) {

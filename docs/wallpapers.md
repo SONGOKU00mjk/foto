@@ -209,8 +209,6 @@ wally -i ~/Pictures/wallpaper.png &
 
 For a daemon backend, start the daemon instead, for example `swww-daemon` or `awww-daemon`, and let `auto` (or an explicit `backend = "awww"`) find it. `mpvpaper` is commonly run as a long-lived service; `foto` can replace it when it already matches the program/output rules.
 
-The bundled Niri RICE theme in [contrib/niri-rice](https://github.com/SONGOKU00mjk/foto/blob/main/contrib/niri-rice/README.md) shows a full session setup: it routes wallpaper picks through its `rice wallpaper apply {path}` script and restores the saved wallpaper at login.
-
 ## Examples
 
 **Apply wallpapers with swaybg and a dark padding color on a fit image**

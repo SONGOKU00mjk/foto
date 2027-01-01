@@ -1,7 +1,7 @@
 //! Persistent frecency state (launch count + recency).
 
 use crate::binio::{Decoder, Encoder};
-use crate::util::now_unix;
+use crate::util::{self, now_unix, MAX_FILE_BYTES};
 use std::collections::HashMap;
 use std::fs;
 use std::io;
@@ -36,7 +36,7 @@ impl Frecency {
     }
 
     pub fn load(path: PathBuf) -> Self {
-        let records = fs::read(&path)
+        let records = util::read_regular_bounded(&path, MAX_FILE_BYTES)
             .ok()
             .and_then(|data| decode(&data).ok())
             .unwrap_or_default();
@@ -107,9 +107,7 @@ impl Frecency {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-        fs::write(&tmp, enc.into_vec())?;
-        fs::rename(tmp, path)?;
+        util::write_atomic_private(path, &enc.into_vec())?;
         Ok(())
     }
 }

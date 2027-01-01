@@ -27,7 +27,6 @@ Sample files:
 
 - [examples/rofi/config.rasi](../examples/rofi/config.rasi) — a small Rofi config with `@theme "nord"`.
 - [examples/rofi/themes/nord.rasi](../examples/rofi/themes/nord.rasi) — the matching theme.
-- [contrib/niri-rice](https://github.com/SONGOKU00mjk/foto/blob/main/contrib/niri-rice/README.md) — four complete `foto.rasi` themes used by the Niri RICE bundle.
 
 ## Lookup and imports
 

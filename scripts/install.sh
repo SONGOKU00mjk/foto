@@ -11,6 +11,19 @@
 # package or builds from source with Cargo (installing dependencies and Rust
 # through rustup when needed).
 #
+# Supply chain:
+#   - Release assets are verified against the release's SHA256SUMS, and
+#     SHA256SUMS itself is verified against an embedded SHA-256 pin
+#     (RELEASE_SHA256SUMS_SHA256) for the default release. For other versions
+#     or repositories, pass FOTO_RELEASE_SHA256SUMS_SHA256=<sha256> or
+#     --allow-unverified-sum explicitly.
+#   - The rustup installer (https://sh.rustup.rs) is downloaded to a temporary
+#     file, verified against the embedded RUSTUP_INIT_SHA256 pin, and only then
+#     run locally as "sh <file>" (it is never piped into a shell). Override the
+#     pin with FOTO_RUSTUP_INIT_SHA256 and the URL with FOTO_RUSTUP_INIT_URL.
+#   - Source archives and git clones come from --repo/FOTO_REPO_URL and are
+#     extracted with tar --no-same-owner (no shell pipeline).
+#
 # Usage: scripts/install.sh [options]
 #   --method auto|arch|deb|rpm|portable|nix|cargo
 #                                  Force an install channel (default: auto)
@@ -24,20 +37,41 @@
 #   --no-deps                      Do not install runtime or build system dependencies
 #   --no-config                    Do not create a starter ~/.config/foto/config.toml
 #   --from-source                  Alias for --method cargo
+#   --allow-unverified-sum         Proceed when SHA256SUMS has no pinned digest (custom
+#                                  version/repo only; not recommended)
 #   --dry-run                      Print the plan without downloading or changing anything
 #   --help, -h                     Show this help
 #
 # Environment overrides: FOTO_VERSION, FOTO_RELEASE_BASE_URL, FOTO_REPO_URL,
 # FOTO_SRC_DIR, FOTO_OS_RELEASE_FILE, FOTO_PREFIX, FOTO_SKIP_RUSTUP=1,
-# FOTO_NO_RELEASE=1.
+# FOTO_NO_RELEASE=1, FOTO_RELEASE_SHA256SUMS_SHA256, FOTO_RUSTUP_INIT_SHA256,
+# FOTO_RUSTUP_INIT_URL, FOTO_ALLOW_UNVERIFIED_SUM=1.
 set -euo pipefail
 
 DEFAULT_VERSION=0.2.0
+DEFAULT_REPO_URL=https://github.com/SONGOKU00mjk/foto.git
 VERSION=${FOTO_VERSION:-$DEFAULT_VERSION}
-REPO_URL=${FOTO_REPO_URL:-https://github.com/SONGOKU00mjk/foto.git}
+REPO_URL=${FOTO_REPO_URL:-$DEFAULT_REPO_URL}
 ROOT=""
 CLONE_TMP=""
 RELEASE_TMP=""
+RUSTUP_TMP=""
+# SHA-256 of the rustup-init.sh script at https://sh.rustup.rs. Obtain the
+# current value with: curl -fsSL https://sh.rustup.rs | sha256sum
+# rustup updates the script periodically; update this pin when refreshing the
+# installer, or override with FOTO_RUSTUP_INIT_SHA256=<sha256>.
+RUSTUP_INIT_URL=${FOTO_RUSTUP_INIT_URL:-https://sh.rustup.rs}
+RUSTUP_INIT_SHA256=${FOTO_RUSTUP_INIT_SHA256:-ebecdaf415e016c8f33721c5f8fddcd6bfb50e35a571113ff581baa9de4283a1}
+# SHA-256 of the SHA256SUMS asset published with the default release
+# (v$DEFAULT_VERSION). Obtain with:
+#   curl -fsSL https://github.com/SONGOKU00mjk/foto/releases/download/v$DEFAULT_VERSION/SHA256SUMS | sha256sum
+# Update together with DEFAULT_VERSION when cutting a release. Override with
+# FOTO_RELEASE_SHA256SUMS_SHA256 for custom releases/mirrors.
+RELEASE_SHA256SUMS_SHA256=31dc8a3751824115132619b755576b7bc5a540d191496227360c39c319221937
+# Effective pin: the env override when given, else the embedded pin only for
+# the default release (default repo + DEFAULT_VERSION). A custom version or
+# --repo therefore needs FOTO_RELEASE_SHA256SUMS_SHA256 or --allow-unverified-sum.
+RELEASE_SUMS_PIN=""
 RELEASE_BASE=""
 METHOD=auto
 PREFIX=${FOTO_PREFIX:-$HOME/.local}
@@ -46,6 +80,7 @@ DRY_RUN=0
 NO_DEPS=0
 NO_CONFIG=0
 NO_RELEASE=${FOTO_NO_RELEASE:-0}
+ALLOW_UNVERIFIED_SUM=${FOTO_ALLOW_UNVERIFIED_SUM:-0}
 PREFER_PORTABLE=0
 PACKAGE=""
 MIN_RUST=1.88.0
@@ -79,12 +114,21 @@ Usage: scripts/install.sh [options]
   --no-deps                      Do not install runtime or build system dependencies
   --no-config                    Do not create a starter ~/.config/foto/config.toml
   --from-source                  Alias for --method cargo
+  --allow-unverified-sum         Proceed when SHA256SUMS has no pinned digest
+                                 (custom version/repo only; not recommended)
   --dry-run                      Print the plan without downloading or changing anything
   --help, -h                     Show this help
 
+Security:
+  Release assets are verified against SHA256SUMS and SHA256SUMS is verified
+  against an embedded SHA-256 pin for the default release. When Rust is missing,
+  the rustup installer is downloaded to a temporary file, verified against the
+  embedded RUSTUP_INIT_SHA256 pin, then run locally as "sh <file>" (never piped).
+
 Environment overrides: FOTO_VERSION, FOTO_RELEASE_BASE_URL, FOTO_REPO_URL,
 FOTO_SRC_DIR, FOTO_OS_RELEASE_FILE, FOTO_PREFIX, FOTO_SKIP_RUSTUP=1,
-FOTO_NO_RELEASE=1.
+FOTO_NO_RELEASE=1, FOTO_RELEASE_SHA256SUMS_SHA256,
+FOTO_RUSTUP_INIT_SHA256, FOTO_RUSTUP_INIT_URL, FOTO_ALLOW_UNVERIFIED_SUM=1.
 EOF
 }
 
@@ -107,6 +151,7 @@ while [ $# -gt 0 ]; do
         --user) PREFER_PORTABLE=1; shift ;;
         --no-config) NO_CONFIG=1; shift ;;
         --from-source) METHOD=cargo; shift ;;
+        --allow-unverified-sum) ALLOW_UNVERIFIED_SUM=1; shift ;;
         --help|-h) usage; exit 0 ;;
         *) echo "install.sh: unknown option '$1'" >&2; usage >&2; exit 2 ;;
     esac
@@ -115,9 +160,16 @@ done
 case "$METHOD" in auto|arch|deb|rpm|portable|nix|cargo) ;; *) echo "install.sh: invalid --method '$METHOD'" >&2; exit 2 ;; esac
 case "$NO_RELEASE" in 0|1) ;; *) echo "install.sh: FOTO_NO_RELEASE must be 0 or 1" >&2; exit 2 ;; esac
 
+if [ -n "${FOTO_RELEASE_SHA256SUMS_SHA256:-}" ]; then
+    RELEASE_SUMS_PIN=$FOTO_RELEASE_SHA256SUMS_SHA256
+elif [ "$VERSION" = "$DEFAULT_VERSION" ] && [ "$REPO_URL" = "$DEFAULT_REPO_URL" ]; then
+    RELEASE_SUMS_PIN=$RELEASE_SHA256SUMS_SHA256
+fi
+
 cleanup() {
     if [ -n "$CLONE_TMP" ] && [ -d "$CLONE_TMP" ]; then rm -rf "$CLONE_TMP"; fi
     if [ -n "$RELEASE_TMP" ] && [ -d "$RELEASE_TMP" ]; then rm -rf "$RELEASE_TMP"; fi
+    if [ -n "$RUSTUP_TMP" ] && [ -f "$RUSTUP_TMP" ]; then rm -f "$RUSTUP_TMP"; fi
     return 0
 }
 trap cleanup EXIT
@@ -229,11 +281,40 @@ download_file() {
     fi
 }
 
+# Three layers of release verification:
+#   1. Download SHA256SUMS from the release.
+#   2. Authenticate SHA256SUMS itself: compare sha256(SHA256SUMS) with the
+#      embedded RELEASE_SHA256SUMS_SHA256 pin. The pin covers the default
+#      release (repo + DEFAULT_VERSION); a custom version/repo needs
+#      FOTO_RELEASE_SHA256SUMS_SHA256=<hex> or --allow-unverified-sum.
+#   3. Verify the downloaded asset's line in SHA256SUMS.
+# Without step 2, an attacker who can replace the release asset can replace
+# SHA256SUMS to match, so an unauthenticated checksum provides no integrity.
 verify_release() {
-    local dir="$1" asset="$2" line
+    local dir="$1" asset="$2" line sums_sha asset_sha
+    DOWNLOAD_VERIFIED=0
     if ! download_file "$(release_url SHA256SUMS)" "$dir/SHA256SUMS"; then
         warn "could not download release checksums (SHA256SUMS)"
         return 1
+    fi
+    if [ -z "$RELEASE_SUMS_PIN" ]; then
+        if [ "$ALLOW_UNVERIFIED_SUM" -eq 1 ]; then
+            warn "SHA256SUMS has no pinned digest for release v$VERSION ($REPO_URL); continuing because --allow-unverified-sum was given"
+        else
+            warn "SHA256SUMS is not authenticated for release v$VERSION (repo $REPO_URL): no embedded digest for this version"
+            warn "set FOTO_RELEASE_SHA256SUMS_SHA256=<sha256-of-SHA256SUMS> or pass --allow-unverified-sum to proceed without the pin"
+            return 1
+        fi
+    else
+        sums_sha=$(sha256sum "$dir/SHA256SUMS" | awk '{print $1}')
+        if [ "$sums_sha" != "$RELEASE_SUMS_PIN" ]; then
+            warn "SHA256SUMS verification failed for release v$VERSION: checksum mismatch"
+            warn "expected FOTO_RELEASE_SHA256SUMS_SHA256=$RELEASE_SUMS_PIN"
+            warn "actual   sha256(SHA256SUMS)          =$sums_sha"
+            warn "a different version/repo may need FOTO_RELEASE_SHA256SUMS_SHA256=<sha256>"
+            return 1
+        fi
+        say "Verified SHA-256 of SHA256SUMS"
     fi
     line=$(awk -v f="$asset" '$2 == f || $2 == "*" f { print; exit }' "$dir/SHA256SUMS")
     if [ -z "$line" ]; then
@@ -244,13 +325,21 @@ verify_release() {
         warn "SHA-256 verification failed for $asset"
         return 1
     fi
+    asset_sha=$(printf '%s\n' "$line" | awk '{print $1}')
+    DOWNLOAD_VERIFIED=1
+    VERIFIED_ASSET_SHA256=$asset_sha
     say "Verified SHA-256 checksum for $asset"
 }
 
 release_plan() {
     local method="$1" asset="$2" dir="/tmp/foto-release"
     say "Release source: $(release_url "$asset")"
-    echo "  [dry-run] download $asset and SHA256SUMS, verify SHA-256"
+    echo "  [dry-run] download $asset and SHA256SUMS"
+    if [ -n "$RELEASE_SUMS_PIN" ]; then
+        echo "  [dry-run] verify SHA256SUMS SHA-256 against the embedded pin, then verify $asset"
+    else
+        echo "  [dry-run] WARNING: no pinned SHA256SUMS digest for v$VERSION; verification needs FOTO_RELEASE_SHA256SUMS_SHA256 or --allow-unverified-sum"
+    fi
     case "$method" in
         arch) echo "  [dry-run] sudo pacman -U --noconfirm $dir/$asset" ;;
         deb)
@@ -268,10 +357,10 @@ release_plan() {
             fi
             ;;
         portable)
-            echo "  [dry-run] extract $asset"
+            echo "  [dry-run] extract $asset with tar --no-same-owner"
             echo "  [dry-run] install -m 755 foto $PREFIX/bin/foto"
-            echo "  [dry-run] install foto.desktop to $PREFIX/share/applications and hicolor icons to $PREFIX/share/icons/hicolor"
-            echo "  [dry-run] install docs, assets/logo, examples and license under $PREFIX/share"
+            echo "  [dry-run] install docs, assets/fonts, examples/rofi, scripts/modi-demo.sh, config examples and license under $PREFIX/share/doc/foto"
+            echo "  [dry-run] install licenses to $PREFIX/share/licenses/foto"
             ;;
     esac
     if [ "$DRY_RUN" -eq 1 ]; then
@@ -280,27 +369,9 @@ release_plan() {
 }
 
 install_portable() {
-    local root="$1" f size
-    run_cmd mkdir -p "$PREFIX/bin" "$PREFIX/share/applications" \
-        "$PREFIX/share/doc/foto" "$PREFIX/share/licenses/foto"
+    local root="$1" f
+    run_cmd mkdir -p "$PREFIX/bin" "$PREFIX/share/doc/foto" "$PREFIX/share/licenses/foto"
     run_cmd install -m 755 "$root/foto" "$PREFIX/bin/foto"
-    if [ -f "$root/packaging/foto.desktop" ]; then
-        run_cmd install -m 644 "$root/packaging/foto.desktop" "$PREFIX/share/applications/foto.desktop"
-    elif [ -f "$root/foto.desktop" ]; then
-        run_cmd install -m 644 "$root/foto.desktop" "$PREFIX/share/applications/foto.desktop"
-    fi
-    for size in 32 64 128 256; do
-        if [ -f "$root/assets/logo/foto-icon-$size.png" ]; then
-            run_cmd mkdir -p "$PREFIX/share/icons/hicolor/${size}x${size}/apps"
-            run_cmd install -m 644 "$root/assets/logo/foto-icon-$size.png" \
-                "$PREFIX/share/icons/hicolor/${size}x${size}/apps/foto.png"
-        fi
-    done
-    if [ -f "$root/assets/logo/foto-icon-light.png" ]; then
-        run_cmd mkdir -p "$PREFIX/share/icons/hicolor/512x512/apps"
-        run_cmd install -m 644 "$root/assets/logo/foto-icon-light.png" \
-            "$PREFIX/share/icons/hicolor/512x512/apps/foto.png"
-    fi
     for f in README.md config.example.toml config.example.kdl; do
         if [ -f "$root/$f" ]; then
             run_cmd install -m 644 "$root/$f" "$PREFIX/share/doc/foto/$f"
@@ -314,10 +385,6 @@ install_portable() {
         run_cmd mkdir -p "$PREFIX/share/doc/foto/docs"
         run_cmd cp -R "$root/docs/." "$PREFIX/share/doc/foto/docs/"
     fi
-    if [ -d "$root/assets/logo" ]; then
-        run_cmd mkdir -p "$PREFIX/share/doc/foto/assets/logo"
-        run_cmd cp -R "$root/assets/logo/." "$PREFIX/share/doc/foto/assets/logo/"
-    fi
     if [ -d "$root/assets/fonts" ]; then
         run_cmd mkdir -p "$PREFIX/share/doc/foto/assets/fonts"
         run_cmd cp -R "$root/assets/fonts/." "$PREFIX/share/doc/foto/assets/fonts/"
@@ -325,10 +392,6 @@ install_portable() {
     if [ -f "$root/scripts/modi-demo.sh" ]; then
         run_cmd mkdir -p "$PREFIX/share/doc/foto/scripts"
         run_cmd install -m 755 "$root/scripts/modi-demo.sh" "$PREFIX/share/doc/foto/scripts/modi-demo.sh"
-    fi
-    if [ -f "$root/packaging/foto.desktop" ]; then
-        run_cmd mkdir -p "$PREFIX/share/doc/foto/packaging"
-        run_cmd install -m 644 "$root/packaging/foto.desktop" "$PREFIX/share/doc/foto/packaging/foto.desktop"
     fi
     if [ -d "$root/examples/rofi" ]; then
         run_cmd mkdir -p "$PREFIX/share/doc/foto/examples/rofi"
@@ -402,7 +465,8 @@ install_release() {
             ;;
         portable)
             run_cmd mkdir -p "$dir/extract"
-            tar -xzf "$dir/$asset" -C "$dir/extract" || { warn "could not extract $asset"; return 1; }
+            tar --no-same-owner --no-same-permissions -xzf "$dir/$asset" -C "$dir/extract" ||
+                { warn "could not extract $asset"; return 1; }
             root="$dir/extract/foto-$VERSION-x86_64-unknown-linux-gnu"
             if [ ! -f "$root/foto" ]; then
                 root=$(find "$dir/extract" -maxdepth 2 -name foto -type f 2>/dev/null | head -n 1)
@@ -459,8 +523,14 @@ resolve_source() {
         fi
     fi
     local archive="${REPO_URL%.git}/archive/refs/heads/main.tar.gz"
-    if command -v curl >/dev/null 2>&1; then
-        if run_cmd sh -c "curl -fsSL '$archive' | tar -xz -C '$CLONE_TMP'"; then
+    local tarball="$CLONE_TMP/foto-src.tar.gz"
+    if [ "$DRY_RUN" -eq 1 ]; then
+        echo "  [dry-run] download $archive to a temp file and extract it with tar --no-same-owner"
+        ROOT="$CLONE_TMP/foto-main"
+        return 0
+    fi
+    if download_file "$archive" "$tarball" && [ -s "$tarball" ]; then
+        if tar --no-same-owner --no-same-permissions -xzf "$tarball" -C "$CLONE_TMP"; then
             ROOT="$CLONE_TMP/foto-main"
             return 0
         fi
@@ -503,7 +573,7 @@ install_starter_config() {
 find_arch_pkg() {
     if [ -n "$PACKAGE" ]; then printf '%s\n' "$PACKAGE"; return 0; fi
     local dir f matches
-    for dir in "${ROOT:-}/dist" "${ROOT:-}/target/arch-pkg"; do
+    for dir in "${ROOT:-}/target/arch-pkg"; do
         [ -d "$dir" ] || continue
         matches=$(for f in "$dir"/foto-*.pkg.tar.zst; do
             [ -f "$f" ] || continue
@@ -542,7 +612,9 @@ ensure_rust() {
         if command -v rustup >/dev/null 2>&1; then
             echo "  [dry-run] rustup toolchain install stable --profile minimal && rustup default stable"
         else
-            echo "  [dry-run] curl https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable"
+            echo "  [dry-run] download $RUSTUP_INIT_URL to a temp file"
+            echo "  [dry-run] verify its SHA-256 against the embedded RUSTUP_INIT_SHA256 pin (override: FOTO_RUSTUP_INIT_SHA256)"
+            echo "  [dry-run] sh <temp-file> -y --profile minimal --default-toolchain stable  (no pipe)"
         fi
         return 0
     fi
@@ -550,14 +622,32 @@ ensure_rust() {
         rustup toolchain install stable --profile minimal
         rustup default stable
     else
-        if command -v curl >/dev/null 2>&1; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
-        elif command -v wget >/dev/null 2>&1; then
-            wget -qO- https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
-        else
+        if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
             echo "ERROR: need curl or wget to install rustup" >&2
             return 1
         fi
+        if [ -z "$RUSTUP_INIT_SHA256" ]; then
+            echo "ERROR: no RUSTUP_INIT_SHA256 pin is set for the rustup installer; refusing to run an unverified download" >&2
+            return 1
+        fi
+        RUSTUP_TMP=$(mktemp "${TMPDIR:-/tmp}/foto-rustup-init.XXXXXX")
+        say "Downloading rustup installer from $RUSTUP_INIT_URL"
+        if ! download_file "$RUSTUP_INIT_URL" "$RUSTUP_TMP"; then
+            echo "ERROR: could not download the rustup installer from $RUSTUP_INIT_URL" >&2
+            return 1
+        fi
+        local rustup_sha
+        rustup_sha=$(sha256sum "$RUSTUP_TMP" | awk '{print $1}')
+        if [ "$rustup_sha" != "$RUSTUP_INIT_SHA256" ]; then
+            echo "ERROR: rustup installer SHA-256 verification failed: expected $RUSTUP_INIT_SHA256, got $rustup_sha" >&2
+            echo "       if rustup intentionally updated sh.rustup.rs, update RUSTUP_INIT_SHA256 in scripts/install.sh" >&2
+            echo "       (curl -fsSL https://sh.rustup.rs | sha256sum); or set FOTO_RUSTUP_INIT_SHA256=<sha256> for a mirror" >&2
+            return 1
+        fi
+        say "Verified rustup installer SHA-256; running it locally"
+        sh "$RUSTUP_TMP" -y --profile minimal --default-toolchain stable
+        rm -f "$RUSTUP_TMP"
+        RUSTUP_TMP=""
         export PATH="$HOME/.cargo/bin:$PATH"
     fi
     rust_ready || { echo "ERROR: Rust installation did not produce cargo >= $MIN_RUST" >&2; return 1; }
@@ -646,7 +736,7 @@ install_arch() {
         resolve_source || return 1
         pkg=$(find_arch_pkg)
         if [ -z "$pkg" ] || [ ! -f "$pkg" ]; then
-            echo "ERROR: no local Arch package found under dist/ or target/arch-pkg/; use the prebuilt release (omit --no-release) or run scripts/package-arch.sh first" >&2
+            echo "ERROR: no local Arch package found under target/arch-pkg/; use the prebuilt release (omit --no-release) or run scripts/package-arch.sh first" >&2
             return 1
         fi
     fi

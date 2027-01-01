@@ -3,9 +3,13 @@
 use crate::config::CommandTemplate;
 use crate::dmenu;
 use crate::entry::{Entry, ModeId};
+use crate::util;
 use crate::wallpaper::shell_quote;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
+
+/// Maximum combined stdout+stderr bytes captured from one script invocation.
+pub const MAX_SCRIPT_OUTPUT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Parsed output of one script invocation.
 #[derive(Debug, Clone, Default)]
@@ -83,6 +87,17 @@ fn execute(
     input: Option<&str>,
     data: Option<&str>,
 ) -> Result<ScriptOutput, String> {
+    execute_with_limit(template, retv, info, input, data, MAX_SCRIPT_OUTPUT_BYTES)
+}
+
+fn execute_with_limit(
+    template: &CommandTemplate,
+    retv: u8,
+    info: Option<&str>,
+    input: Option<&str>,
+    data: Option<&str>,
+    limit: u64,
+) -> Result<ScriptOutput, String> {
     let mut command = match template {
         // A shell template cannot position the input inside the user's command
         // string, so custom input is appended shell-quoted at the end. This is
@@ -136,21 +151,25 @@ fn execute(
     if let Some(data) = data {
         command.env("ROFI_DATA", data).env("FOTO_DATA", data);
     }
-    let child = command
+    let mut child = command
         .spawn()
         .map_err(|err| format!("cannot start script: {err}"))?;
-    let output = child
-        .wait_with_output()
+    let captured = util::capture_child_bounded(&mut child, limit)
         .map_err(|err| format!("script failed: {err}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if captured.overflow {
+        return Err(format!(
+            "script output exceeded the {limit} byte limit; child was terminated"
+        ));
+    }
+    if !captured.status.success() {
+        let stderr = String::from_utf8_lossy(&captured.stderr).trim().to_string();
         return Err(if stderr.is_empty() {
-            format!("script exited with {}", output.status)
+            format!("script exited with {}", captured.status)
         } else {
-            format!("script exited with {}: {stderr}", output.status)
+            format!("script exited with {}: {stderr}", captured.status)
         });
     }
-    Ok(parse_output(&output.stdout))
+    Ok(parse_output(&captured.stdout))
 }
 
 /// Run the script on a background thread and deliver its parsed output once.
@@ -333,6 +352,21 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("exited with"), "{err}");
         assert!(err.contains("boom"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_script_output_is_killed_and_reported() {
+        let dir = temp_dir("cap");
+        let path = write_script(
+            &dir,
+            "flood.sh",
+            "i=0; while [ \"$i\" -lt 20000 ]; do printf '%01000d\\n' 0; i=$((i + 1)); done",
+        );
+        let template = CommandTemplate::Args(vec![path]);
+        let err = execute_with_limit(&template, 0, None, None, None, 64 * 1024).unwrap_err();
+        assert!(err.contains("output exceeded"), "{err}");
+        assert!(err.contains("65536 byte limit"), "{err}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

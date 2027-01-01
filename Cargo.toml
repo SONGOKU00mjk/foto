@@ -2,6 +2,7 @@
 name = "foto"
 version = "0.2.0"
 edition = "2021"
+rust-version = "1.88"
 description = "Keyboard-driven Wayland launcher, dmenu replacement, and image/wallpaper browser"
 license = "GPL-3.0-or-later"
 readme = "README.md"

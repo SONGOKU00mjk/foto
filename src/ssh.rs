@@ -1,9 +1,9 @@
 //! `ssh` mode: list host aliases from ~/.ssh/config and ~/.ssh/known_hosts.
 
 use crate::entry::{Action, CommandSpec, Entry, ModeId};
+use crate::util::{self, MAX_TEXT_BYTES};
 use crate::xdg;
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 pub struct LoadedSsh {
@@ -13,11 +13,16 @@ pub struct LoadedSsh {
 
 fn is_plain_host(host: &str) -> bool {
     !host.is_empty()
+        // A host beginning with '-' would be parsed by ssh as an option
+        // (e.g. "-oProxyCommand=..."), so it must never become a launchable
+        // host alias.
+        && !host.starts_with('-')
         && !host.starts_with('!')
         && !host.starts_with('|')
         && !host.contains('*')
         && !host.contains('?')
         && !host.contains('%')
+        && !host.chars().any(char::is_whitespace)
 }
 
 /// Extract host aliases from an OpenSSH client config.
@@ -77,15 +82,23 @@ pub fn parse_known_hosts(content: &str) -> Vec<String> {
 pub fn load_from_files(config_path: &Path, known_hosts_path: &Path) -> LoadedSsh {
     let mut warnings = Vec::new();
     let mut hosts = BTreeSet::new();
-    if let Ok(content) = fs::read_to_string(config_path) {
-        hosts.extend(parse_ssh_config(&content));
-    } else if config_path.exists() {
-        warnings.push(format!("cannot read {}", config_path.display()));
+    match util::read_regular_text_bounded(config_path, MAX_TEXT_BYTES) {
+        Ok(content) => hosts.extend(parse_ssh_config(&content)),
+        Err(util::ReadFileError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => warnings.push(format!(
+            "cannot read {}: {}",
+            config_path.display(),
+            err.describe()
+        )),
     }
-    if let Ok(content) = fs::read_to_string(known_hosts_path) {
-        hosts.extend(parse_known_hosts(&content));
-    } else if known_hosts_path.exists() {
-        warnings.push(format!("cannot read {}", known_hosts_path.display()));
+    match util::read_regular_text_bounded(known_hosts_path, MAX_TEXT_BYTES) {
+        Ok(content) => hosts.extend(parse_known_hosts(&content)),
+        Err(util::ReadFileError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => warnings.push(format!(
+            "cannot read {}: {}",
+            known_hosts_path.display(),
+            err.describe()
+        )),
     }
     let entries = hosts
         .into_iter()
@@ -122,6 +135,7 @@ pub fn known_hosts_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -139,6 +153,21 @@ mod tests {
     fn parses_host_aliases_and_skips_wildcards() {
         let config = "# comment\nHost alpha beta\n  HostName alpha.example\n\nHost *.example !bad\n  User me\nHost gamma\n  Port 2222\nHost *\n  ServerAliveInterval 30\n";
         assert_eq!(parse_ssh_config(config), vec!["alpha", "beta", "gamma"]);
+    }
+
+    #[test]
+    fn rejects_option_like_host_candidates() {
+        // Host names starting with '-' must never reach ssh as an option.
+        assert!(!is_plain_host("-oProxyCommand=sh"));
+        assert!(!is_plain_host("--"));
+        assert!(!is_plain_host("-"));
+        assert!(is_plain_host("alpha"));
+        assert!(is_plain_host("server.example"));
+        assert!(is_plain_host("10.0.0.1"));
+        let config = "Host -oProxyCommand=sh -- alpha\nHost beta\n";
+        assert_eq!(parse_ssh_config(config), vec!["alpha", "beta"]);
+        let known = "-oProxyCommand=sh ssh-ed25519 AAAA\nalpha ssh-ed25519 BBBB\n";
+        assert_eq!(parse_known_hosts(known), vec!["alpha"]);
     }
 
     #[test]

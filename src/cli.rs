@@ -63,20 +63,24 @@ MODES:
     opens; a \"-\" path reads paths from stdin.
 
 OPTIONS:
-    --prompt <str>, -p <str>      Prompt label
-    --config <path>, -config      Use a specific config file
-    --theme <path>, -theme        Use a Rofi .rasi theme
+    --prompt <str>, -p <str>, -prompt <str>
+                                 Prompt label
+    --config <path>, -config <path>
+                                 Use a specific config file
+    --theme <path>, -theme <path> Use a Rofi .rasi theme
     --lines <n>, -lines <n>       Visible rows
-    --width <px|%>, -width        Width
-    --anchor <pos>, --location <pos>, -location <0-8|name>
+    --width <px|%>, -width <px|%> Width
+    --anchor <pos>, -anchor <pos>, --location <pos>, -location <0-8|name>
                                  Anchor position
     --ignore-case, -i             Force case-insensitive matching
     --multi-select, -multi-select Multi-select mode
     --index, -index, --format i, -format i
                                  Print the selected index
     --password, -password         Mask typed input
-    --only-match, -no-custom      Only accept an actual matching entry
-    --accept-nth <n>              Print the n-th whitespace-separated field
+    --only-match, -only-match, --no-custom, -no-custom
+                                 Only accept an actual matching entry
+    --accept-nth <n>, -accept-nth <n>
+                                 Print the n-th whitespace-separated field
     --image-preview, -image-preview
                                  Treat stdin as image paths and show thumbnails
     --sort <mode>, -sort <mode>   Sort images/files (name, name-desc, newest,

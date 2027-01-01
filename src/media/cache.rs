@@ -8,12 +8,77 @@ use super::decode::DecodedImage;
 use memmap2::Mmap;
 use std::fs::{self, File};
 use std::io;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAGIC: &[u8; 8] = b"FOTOTHUM";
 const HEADER_LEN: u64 = 8 + 4 + 4 + 4 + 4 + 4;
+/// Largest single cached thumbnail entry we will map or read (header included
+/// in the total; covers up to 4096x4096 RGBA).
+const MAX_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Expected total entry length declared by a valid 28-byte header, or `None`
+/// when the header is invalid, has zero dimensions, or declares an entry
+/// larger than the cache allows.
+fn header_expected_len(header: &[u8]) -> Option<u64> {
+    if header.len() < HEADER_LEN as usize || &header[..8] != MAGIC {
+        return None;
+    }
+    let width = u32::from_le_bytes(header[8..12].try_into().ok()?);
+    let height = u32::from_le_bytes(header[12..16].try_into().ok()?);
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let pixels = u64::from(width)
+        .checked_mul(u64::from(height))?
+        .checked_mul(4)?;
+    let total = HEADER_LEN.checked_add(pixels)?;
+    if total > HEADER_LEN + MAX_ENTRY_BYTES {
+        return None;
+    }
+    Some(total)
+}
+
+/// Validate one cache entry's bytes against its header and key. Corrupt
+/// entries are removed; key/bucket mismatches are left alone (another key owns
+/// the file).
+fn decode_entry(path: &Path, key: &ThumbKey, data: &[u8]) -> Option<DecodedImage> {
+    if data.len() < HEADER_LEN as usize || &data[..8] != MAGIC {
+        let _ = fs::remove_file(path);
+        return None;
+    }
+    let width = u32::from_le_bytes(data[8..12].try_into().ok()?);
+    let height = u32::from_le_bytes(data[12..16].try_into().ok()?);
+    let bucket = u32::from_le_bytes(data[16..20].try_into().ok()?);
+    let source_width = u32::from_le_bytes(data[20..24].try_into().ok()?);
+    let source_height = u32::from_le_bytes(data[24..28].try_into().ok()?);
+    if bucket != key.bucket || width == 0 || height == 0 {
+        return None;
+    }
+    let expected = width as usize * height as usize * 4;
+    let pixels = &data[28..];
+    if pixels.len() != expected {
+        let _ = fs::remove_file(path);
+        return None;
+    }
+    Some(DecodedImage {
+        width,
+        height,
+        rgba: pixels.to_vec(),
+        source_width: if source_width == 0 {
+            width
+        } else {
+            source_width
+        },
+        source_height: if source_height == 0 {
+            height
+        } else {
+            source_height
+        },
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThumbKey {
@@ -98,44 +163,42 @@ impl ThumbCache {
     pub fn load(&self, key: &ThumbKey) -> Option<DecodedImage> {
         let path = self.path_for(key);
         let file = File::open(&path).ok()?;
-        let mmap = unsafe { Mmap::map(&file) }.ok()?;
-        let data = &mmap[..];
-        if data.len() < HEADER_LEN as usize || &data[..8] != MAGIC {
-            let _ = fs::remove_file(&path);
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() {
             return None;
         }
-        let width = u32::from_le_bytes(data[8..12].try_into().ok()?);
-        let height = u32::from_le_bytes(data[12..16].try_into().ok()?);
-        let bucket = u32::from_le_bytes(data[16..20].try_into().ok()?);
-        let source_width = u32::from_le_bytes(data[20..24].try_into().ok()?);
-        let source_height = u32::from_le_bytes(data[24..28].try_into().ok()?);
-        if bucket != key.bucket || width == 0 || height == 0 {
-            return None;
-        }
-        let expected = width as usize * height as usize * 4;
-        let pixels = &data[28..];
-        if pixels.len() != expected {
-            let _ = fs::remove_file(&path);
-            return None;
-        }
+        // SIGBUS hazard: a memory map raises SIGBUS (terminating the process)
+        // when the mapped file is truncated by another writer while pages are
+        // touched. Before mapping, verify the file is a regular file (checked
+        // above) and read its header to confirm the claimed entry length
+        // matches the current file length. If the map fails or the mapped
+        // length disagrees, fall back to a bounded ordinary read, which
+        // re-validates regular-file status and never maps.
+        let mut header = [0u8; HEADER_LEN as usize];
+        let expected_len = match file.read_exact_at(&mut header, 0) {
+            Ok(()) => header_expected_len(&header),
+            Err(_) => None,
+        };
+        let mapped = if expected_len == Some(meta.len()) {
+            // SAFETY: the handle refers to an open regular file; the read-only
+            // mapping is only read through `decode_entry`, which copies bytes
+            // out, and the mapped length is re-checked before use.
+            unsafe { Mmap::map(&file) }.ok()
+        } else {
+            None
+        };
+        let decoded = match mapped {
+            Some(map) if map.len() as u64 == meta.len() => decode_entry(&path, key, &map),
+            _ => {
+                let limit = HEADER_LEN + MAX_ENTRY_BYTES;
+                let bytes = crate::util::read_regular_bounded(&path, limit).ok()?;
+                decode_entry(&path, key, &bytes)
+            }
+        }?;
         // LRU bookkeeping: refresh the entry mtime so prune keeps recently
         // loaded thumbnails ahead of older unused ones.
         let _ = file.set_modified(SystemTime::now());
-        Some(DecodedImage {
-            width,
-            height,
-            rgba: pixels.to_vec(),
-            source_width: if source_width == 0 {
-                width
-            } else {
-                source_width
-            },
-            source_height: if source_height == 0 {
-                height
-            } else {
-                source_height
-            },
-        })
+        Some(decoded)
     }
 
     /// Store a thumbnail. Empty/broken images are rejected. Errors are
@@ -158,9 +221,7 @@ impl ThumbCache {
         data.extend_from_slice(&image.source_height.to_le_bytes());
         data.extend_from_slice(&image.rgba);
         let target = self.path_for(key);
-        let tmp = target.with_extension(format!("tmp{}", std::process::id()));
-        fs::write(&tmp, &data)?;
-        fs::rename(&tmp, &target)?;
+        crate::util::write_atomic_private(&target, &data)?;
         let mut stores = self.stores.lock().unwrap_or_else(|e| e.into_inner());
         *stores += 1;
         let should_prune = (*stores).is_multiple_of(64);

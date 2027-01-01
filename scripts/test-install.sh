@@ -73,14 +73,14 @@ assert_called() {
 
 # Run a copy of the installer outside the checkout so resolve_source cannot
 # short-circuit on the repository's own Cargo.toml.
-run_install() {
-    local os_file="$1" script="$2"
-    shift 2
+run_install_with_path() {
+    local pathval="$1" os_file="$2" script="$3"
+    shift 3
     : > "$LOG"
     set +e
     OUTPUT=$(
         env -i \
-            PATH="$FAKE:/usr/local/bin:/usr/bin:/bin" \
+            PATH="$pathval" \
             HOME="$WORK/home" \
             XDG_CONFIG_HOME="$WORK/config" \
             FOTO_OS_RELEASE_FILE="$os_file" \
@@ -91,6 +91,12 @@ run_install() {
     )
     STATUS=$?
     set -e
+}
+
+run_install() {
+    local os_file="$1" script="$2"
+    shift 2
+    run_install_with_path "$FAKE:/usr/local/bin:/usr/bin:/bin" "$os_file" "$script" "$@"
 }
 
 fake() {
@@ -112,10 +118,82 @@ log_call='printf "%s %s\\n" "$(basename "$0")" "$*" >> "${FAKE_CALL_LOG:-/dev/nu
 
 # --- syntax ----------------------------------------------------------------
 for f in scripts/install.sh scripts/test-install.sh scripts/package-release.sh \
-         packaging/arch/PKGBUILD contrib/niri-rice/install.sh contrib/niri-rice/bin/rice; do
+         scripts/package-arch.sh packaging/arch/PKGBUILD; do
     if bash -n "$ROOT/$f" 2>/dev/null; then pass "bash -n $f"; else fail "bash -n $f"; fi
 done
 if sh -n "$ROOT/scripts/ci.sh" 2>/dev/null; then pass "sh -n scripts/ci.sh"; else fail "sh -n scripts/ci.sh"; fi
+
+# --- CI size guards (P1-E) --------------------------------------------------
+if grep -q 'CORE_BUDGET=6000000' "$ROOT/scripts/ci.sh"; then
+    pass 'ci.sh keeps the 6 MB core budget'
+else
+    fail 'ci.sh keeps the 6 MB core budget'
+fi
+if grep -q 'FULL_BUDGET=10000000' "$ROOT/scripts/ci.sh"; then
+    pass 'ci.sh enforces the 10 MB full budget'
+else
+    fail 'ci.sh enforces the 10 MB full budget'
+fi
+if grep -q 'cargo build --release --features full --bin foto' "$ROOT/scripts/ci.sh"; then
+    pass 'ci.sh builds the full release binary for its gate'
+else
+    fail 'ci.sh builds the full release binary for its gate'
+fi
+if grep -Fq "install.sh does not reference foto.desktop" "$ROOT/scripts/test-install.sh"; then
+    pass 'test-install guards install.sh against foto.desktop'
+else
+    fail 'test-install guards install.sh against foto.desktop'
+fi
+
+# --- supply-chain static checks --------------------------------------------
+# The installer must stay free of removed payload paths and of unpinned
+# download-to-shell pipelines. (Comments documenting the curl|sha256sum recipe
+# are fine; only actual curl|sh pipelines are rejected.)
+if grep -q 'foto\.desktop' "$ROOT/scripts/install.sh"; then
+    fail 'install.sh does not reference foto.desktop'
+else
+    pass 'install.sh does not reference foto.desktop'
+fi
+if grep -q 'assets/logo' "$ROOT/scripts/install.sh"; then
+    fail 'install.sh does not reference assets/logo'
+else
+    pass 'install.sh does not reference assets/logo'
+fi
+if grep -Eq 'curl[^|]*\|[[:space:]]*(ba)?sh([[:space:]]|$)' "$ROOT/scripts/install.sh"; then
+    fail 'install.sh does not pipe curl to sh'
+else
+    pass 'install.sh does not pipe curl to sh'
+fi
+if grep -Eq 'wget[^|]*\|[[:space:]]*(ba)?sh([[:space:]]|$)' "$ROOT/scripts/install.sh"; then
+    fail 'install.sh does not pipe wget to sh'
+else
+    pass 'install.sh does not pipe wget to sh'
+fi
+if grep -q 'sh -c' "$ROOT/scripts/install.sh"; then
+    fail 'install.sh has no sh -c network pipeline'
+else
+    pass 'install.sh has no sh -c network pipeline'
+fi
+if grep -q '^RUSTUP_INIT_SHA256=' "$ROOT/scripts/install.sh"; then
+    pass 'install.sh pins RUSTUP_INIT_SHA256'
+else
+    fail 'install.sh pins RUSTUP_INIT_SHA256'
+fi
+if grep -q '^RELEASE_SHA256SUMS_SHA256=' "$ROOT/scripts/install.sh"; then
+    pass 'install.sh pins RELEASE_SHA256SUMS_SHA256'
+else
+    fail 'install.sh pins RELEASE_SHA256SUMS_SHA256'
+fi
+if grep -q '^NFPM_SHA256=' "$ROOT/scripts/package-release.sh"; then
+    pass 'package-release.sh pins NFPM_SHA256'
+else
+    fail 'package-release.sh pins NFPM_SHA256'
+fi
+if grep -q 'dist/' "$ROOT/scripts/install.sh" "$ROOT/scripts/package-release.sh" "$ROOT/scripts/package-arch.sh"; then
+    fail 'packaging scripts have no dist/ staging references'
+else
+    pass 'packaging scripts have no dist/ staging references'
+fi
 
 # --- fake tools and fixtures ----------------------------------------------
 # git/curl/pacman log and never touch the network or system; ldconfig reports
@@ -126,8 +204,10 @@ fake curl "$log_call" 'exit 1'
 fake wget "$log_call" 'exit 1'
 fake pacman "$log_call" 'exit 0'
 fake ldconfig "$log_call" 'exit 0'
-fake cargo "$log_call" 'if [ "$1" = "--version" ] || [ "$1" = "-V" ]; then echo "cargo 1.90.0 (fake)"; fi' 'exit 0'
-fake rustc "$log_call" 'if [ "$1" = "--version" ]; then echo "rustc 1.90.0 (fake)"; exit 0; fi' 'exit 1'
+# rustc/cargo report the version in $HOME/.fake-rust-version when the test
+# sets one (used to exercise the rustup plan), otherwise 1.90.0.
+fake cargo "$log_call" 'if [ "$1" = "--version" ] || [ "$1" = "-V" ]; then v=$(cat "$HOME/.fake-rust-version" 2>/dev/null || echo 1.90.0); echo "cargo $v (fake)"; fi' 'exit 0'
+fake rustc "$log_call" 'if [ "$1" = "--version" ]; then v=$(cat "$HOME/.fake-rust-version" 2>/dev/null || echo 1.90.0); echo "rustc $v (fake)"; exit 0; fi' 'exit 1'
 fake pkg-config "$log_call" 'if [ "$1" = "--exists" ] && [ "$2" = "xkbcommon" ]; then exit 0; fi' 'exit 1'
 fake cc "$log_call" 'exit 0'
 fake ldd "$log_call" 'echo "ldd (GNU libc) 2.39"' 'exit 0'
@@ -164,10 +244,34 @@ assert_contains 'source dry-run prints cargo plan' "$OUTPUT" '[dry-run] cargo in
 assert_contains 'source dry-run keeps locked/root/force flags' "$OUTPUT" "--locked --root $WORK/home/.local --force"
 assert_contains 'source dry-run falls back features without dav1d' "$OUTPUT" 'plan uses rasi,config-kdl,svg-text (no AVIF)'
 assert_contains 'source dry-run cargo plan carries fallback features' "$OUTPUT" '--features rasi'
+assert_contains 'source dry-run keeps using installed rustc' "$OUTPUT" 'cargo install'
+assert_no_call 'dry-run source does not invoke rustup' rustup
 assert_no_call 'dry-run source does not invoke git' git
 assert_no_call 'dry-run source does not invoke curl' curl
 assert_no_call 'dry-run source does not invoke pacman' pacman
 assert_called 'dry-run source checks rustc version' rustc
+
+# --- old rust: dry-run rustup plan (verified download, not a pipe) ---------
+# Build a PATH without the host's rustup so the plan takes the download branch.
+CLEANBIN="$WORK/cleanbin"
+mkdir -p "$CLEANBIN"
+for tool in /usr/local/bin/* /usr/bin/* /bin/*; do
+    [ -e "$tool" ] || continue
+    name=$(basename "$tool")
+    case "$name" in rustup|cargo|rustc) continue ;; esac
+    [ -e "$CLEANBIN/$name" ] || ln -s "$tool" "$CLEANBIN/$name" 2>/dev/null || true
+done
+printf '1.80.0\n' > "$WORK/home/.fake-rust-version"
+run_install_with_path "$FAKE:$CLEANBIN" "$ARCH_OS" "$COPY" --dry-run --from-source --no-deps --no-config
+assert_status 'old-rust dry-run source install succeeds' 0
+assert_contains 'old-rust dry-run notes rust is too old' "$OUTPUT" 'older than required 1.88.0'
+assert_contains 'old-rust dry-run plans verified rustup download' "$OUTPUT" 'download https://sh.rustup.rs to a temp file'
+assert_contains 'old-rust dry-run plans rustup SHA-256 verification' "$OUTPUT" 'embedded RUSTUP_INIT_SHA256 pin'
+assert_contains 'old-rust dry-run runs the downloaded file locally' "$OUTPUT" 'sh <temp-file> -y --profile minimal --default-toolchain stable'
+assert_not_contains 'old-rust dry-run rustup plan is not piped to sh' "$OUTPUT" 'sh.rustup.rs | sh'
+assert_no_call 'old-rust dry-run does not invoke curl' curl
+assert_no_call 'old-rust dry-run does not invoke git' git
+rm -f "$WORK/home/.fake-rust-version"
 
 # Auto mode without a release must also avoid cloning during dry-run.
 run_install "$ARCH_OS" "$COPY" --dry-run --no-release --user --no-deps --no-config
@@ -223,12 +327,23 @@ assert_no_call '--package missing file does not invoke git' git
 run_install "$ARCH_OS" "$COPY" --dry-run --method portable --no-deps --no-config
 assert_status 'portable --dry-run succeeds' 0
 assert_contains 'portable dry-run selects portable plan' "$OUTPUT" "Install method: portable (prebuilt release v$VERSION, dry-run)"
-assert_contains 'portable dry-run mentions desktop entry' "$OUTPUT" 'foto.desktop to'
-assert_contains 'portable dry-run mentions icons' "$OUTPUT" 'hicolor icons'
-assert_contains 'portable dry-run mentions assets/logo' "$OUTPUT" 'assets/logo'
+assert_contains 'portable dry-run verifies SHA256SUMS pin' "$OUTPUT" 'verify SHA256SUMS SHA-256 against the embedded pin'
+assert_contains 'portable dry-run extracts with --no-same-owner' "$OUTPUT" 'tar --no-same-owner'
+assert_contains 'portable dry-run mentions docs payload' "$OUTPUT" 'assets/fonts'
+assert_not_contains 'portable dry-run has no desktop entry' "$OUTPUT" 'foto.desktop'
+assert_not_contains 'portable dry-run has no icons' "$OUTPUT" 'hicolor'
+assert_not_contains 'portable dry-run has no logo assets' "$OUTPUT" 'assets/logo'
 assert_no_call 'portable dry-run does not invoke git' git
 assert_no_call 'portable dry-run does not invoke curl' curl
 assert_no_call 'portable dry-run does not invoke pacman' pacman
+
+# --- custom release version without a pin ---------------------------------
+# The embedded SHA256SUMS pin only covers the default release; other versions
+# must show that verification needs an override or --allow-unverified-sum.
+run_install "$ARCH_OS" "$COPY" --dry-run --method arch --release-version 9.9.9 --no-deps --no-config
+assert_status 'custom release dry-run succeeds' 0
+assert_contains 'custom release dry-run warns about missing pin' "$OUTPUT" 'no pinned SHA256SUMS digest'
+assert_no_call 'custom release dry-run does not invoke curl' curl
 
 # --- --no-deps with missing runtime libs ----------------------------------
 # Fake ldconfig reports no libxkbcommon/libdav1d. --no-deps must warn and
