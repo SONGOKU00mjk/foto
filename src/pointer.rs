@@ -59,6 +59,8 @@ pub enum Drag {
     Scrollbar {
         thumb_offset: f32,
     },
+    /// Inspect canvas pan drag (left button held on a zoomed image).
+    InspectPan,
 }
 
 /// Cursor shapes, mapped to `wp_cursor_shape_device_v1::Shape` in wayland.rs.
@@ -100,6 +102,16 @@ pub enum PointerAction {
     /// Left press on the preview pane or its metadata strip while inspect is
     /// inactive: enter inspect (when the mode supports it).
     EnterInspect,
+    /// Left press on a menu item while the inspect context menu is open.
+    MenuActivate(usize),
+    /// Left press outside the menu items while the menu is open: dismiss it.
+    MenuDismiss,
+    /// Pointer moved onto menu item `index` (hover highlight).
+    MenuHover(usize),
+    /// Pointer moved while panning the inspect canvas (buffer px).
+    InspectPanMove { pos_buf: (f32, f32) },
+    /// Left button released, ending an inspect pan drag.
+    InspectPanEnd,
 }
 
 /// Effects of one pointer event.
@@ -224,7 +236,19 @@ impl PointerState {
     }
 
     fn dragging(&self) -> bool {
-        matches!(self.drag, Drag::Scrollbar { .. })
+        matches!(self.drag, Drag::Scrollbar { .. } | Drag::InspectPan)
+    }
+
+    /// Hover reported for a hit region: rows only outside an open menu.
+    fn hover_for(&self, hit: Hit, layout: &FrameLayout) -> Option<usize> {
+        if layout.menu.is_some() {
+            None
+        } else {
+            match hit {
+                Hit::Row(row) => Some(row),
+                _ => None,
+            }
+        }
     }
 
     /// Pointer motion at the current (already converted) position.
@@ -241,11 +265,23 @@ impl PointerState {
             self.update_cursor(CursorShape::Grabbing, &mut out);
             return out;
         }
+        if self.drag == Drag::InspectPan {
+            out.actions.push(PointerAction::InspectPanMove {
+                pos_buf: self.buffer,
+            });
+            self.update_cursor(CursorShape::Grabbing, &mut out);
+            return out;
+        }
         let hit = self.hit(layout);
-        let hover = match hit {
-            Hit::Row(row) => Some(row),
-            _ => None,
-        };
+        if layout.menu.is_some() {
+            if let Hit::Menu(index) = hit {
+                out.actions.push(PointerAction::MenuHover(index));
+            }
+            let shape = cursor_for(&hit, false);
+            self.update_cursor(shape, &mut out);
+            return out;
+        }
+        let hover = self.hover_for(hit, layout);
         self.update_hover(hover, &mut out);
         if self.config.hover_select && layout.inspect_canvas.is_none() {
             if let Hit::Row(row) = hit {
@@ -269,10 +305,7 @@ impl PointerState {
         // changed it while the pointer was away.
         self.cursor_known = false;
         let hit = self.hit(layout);
-        let hover = match hit {
-            Hit::Row(row) => Some(row),
-            _ => None,
-        };
+        let hover = self.hover_for(hit, layout);
         self.update_hover(hover, &mut out);
         self.update_cursor(cursor_for(&hit, false), &mut out);
         out
@@ -298,6 +331,14 @@ impl PointerState {
         self.left_down = true;
         self.drag = Drag::None;
         let hit = self.hit(layout);
+        if layout.menu.is_some() {
+            match hit {
+                Hit::Menu(index) => out.actions.push(PointerAction::MenuActivate(index)),
+                _ => out.actions.push(PointerAction::MenuDismiss),
+            }
+            self.update_cursor(cursor_for(&hit, false), &mut out);
+            return out;
+        }
         match hit {
             Hit::Row(row) => {
                 let within_window = self.last_click.is_some_and(|(last_row, last_at)| {
@@ -343,6 +384,9 @@ impl PointerState {
                 out.actions.push(PointerAction::InspectCanvasPress {
                     pos_buf: self.buffer,
                 });
+                if layout.menu.is_none() {
+                    self.drag = Drag::InspectPan;
+                }
             }
             Hit::Preview | Hit::PreviewMeta if layout.inspect_canvas.is_none() => {
                 out.actions.push(PointerAction::EnterInspect);
@@ -361,7 +405,11 @@ impl PointerState {
         let mut out = PointerOutput::default();
         self.left_down = false;
         let was_dragging = self.dragging();
+        let was_pan = self.drag == Drag::InspectPan;
         self.drag = Drag::None;
+        if was_pan {
+            out.actions.push(PointerAction::InspectPanEnd);
+        }
         if was_dragging {
             let hit = self.hit(layout);
             self.update_cursor(cursor_for(&hit, false), &mut out);
@@ -374,7 +422,18 @@ impl PointerState {
     /// coordinates are available as `self.buffer` for P2-C.
     pub fn on_right_press(&mut self, _layout: &FrameLayout) -> PointerOutput {
         let mut out = PointerOutput::default();
-        out.actions.push(PointerAction::ContextMenu);
+        let hit = self.hit(_layout);
+        if _layout.menu.is_some() {
+            // Right-click on the open menu or its canvas closes it; the HUD
+            // ignores right-clicks (Q4).
+            if !matches!(hit, Hit::InspectHud) {
+                out.actions.push(PointerAction::MenuDismiss);
+            }
+        } else if _layout.inspect_canvas.is_some() && hit != Hit::InspectCanvas {
+            // Right-click on the inspect HUD is a no-op (Q4).
+        } else {
+            out.actions.push(PointerAction::ContextMenu);
+        }
         out
     }
 
@@ -383,6 +442,9 @@ impl PointerState {
     pub fn on_axis(&mut self, layout: &FrameLayout, value: f64) -> PointerOutput {
         let mut out = PointerOutput::default();
         if !value.is_finite() {
+            return out;
+        }
+        if layout.menu.is_some() {
             return out;
         }
         self.axis_accum += value as f32;
@@ -425,10 +487,7 @@ impl PointerState {
             return out;
         }
         let hit = self.hit(layout);
-        let hover = match hit {
-            Hit::Row(row) => Some(row),
-            _ => None,
-        };
+        let hover = self.hover_for(hit, layout);
         self.update_hover(hover, &mut out);
         self.update_cursor(cursor_for(&hit, false), &mut out);
         out
@@ -954,6 +1013,139 @@ mod tests {
         assert!(state.last_click.is_none());
         assert_eq!(state.drag, Drag::None);
         assert!(!state.left_down);
+    }
+
+    // --- P2-C menu / pan pointer tests -----------------------------------
+
+    fn inspect_menu_layout() -> FrameLayout {
+        use crate::hit::MenuLayout;
+        let mut params = list_params();
+        params.buffer_h = 600.0;
+        params.inspect = true;
+        let bounds = crate::hit::inspect_geometry(800.0, 600.0, 10.0, 1.0, 12.0, true).canvas;
+        let widths = [80.0, 40.0, 100.0];
+        params.menu = Some(MenuLayout::build(
+            Some((bounds.x + 100.0, bounds.y + 100.0)),
+            bounds,
+            &widths,
+            12.0,
+            1.0,
+        ));
+        FrameLayout::build(params)
+    }
+
+    fn menu_item_centre(layout: &FrameLayout, index: usize) -> (f64, f64) {
+        let item = &layout.menu.as_ref().expect("menu").items[index];
+        (
+            (item.x + item.w / 2.0) as f64,
+            (item.y + item.h / 2.0) as f64,
+        )
+    }
+
+    #[test]
+    fn menu_left_click_activates_item_or_dismisses_outside() {
+        let layout = inspect_menu_layout();
+        let (ix, iy) = menu_item_centre(&layout, 1);
+        let mut state = state_at(ix, iy);
+        let out = press(&mut state, &layout, Instant::now());
+        assert_eq!(out.actions, vec![PointerAction::MenuActivate(1)]);
+        // A click on the canvas outside the menu dismisses it.
+        let mut state = state_at(50.0, 50.0);
+        let out = press(&mut state, &layout, Instant::now());
+        assert_eq!(out.actions, vec![PointerAction::MenuDismiss]);
+        // A click on menu background between items also dismisses.
+        let menu = layout.menu.as_ref().unwrap();
+        let mut state = state_at(
+            (menu.rect.x + 2.0) as f64,
+            (menu.rect.y + menu.rect.h - 2.0) as f64,
+        );
+        let out = press(&mut state, &layout, Instant::now());
+        assert_eq!(out.actions, vec![PointerAction::MenuDismiss]);
+    }
+
+    #[test]
+    fn menu_motion_hovers_items_without_row_hover() {
+        let layout = inspect_menu_layout();
+        let (ix, iy) = menu_item_centre(&layout, 2);
+        let mut state = state_at(ix, iy);
+        let out = state.on_motion(&layout, Instant::now());
+        assert_eq!(out.actions, vec![PointerAction::MenuHover(2)]);
+        assert_eq!(out.cursor, Some(CursorShape::Default));
+        // Moving off the menu onto the canvas emits no menu hover and keeps
+        // the canvas cursor; outside the canvas the cursor is Default.
+        state.set_position(50.0, 50.0, 1.0);
+        let out = state.on_motion(&layout, Instant::now());
+        assert!(out.actions.is_empty(), "actions: {:?}", out.actions);
+        assert_eq!(out.cursor, Some(CursorShape::Grab));
+        state.set_position(5.0, 5.0, 1.0);
+        let out = state.on_motion(&layout, Instant::now());
+        assert!(out.actions.is_empty(), "actions: {:?}", out.actions);
+        assert_eq!(out.cursor, Some(CursorShape::Default));
+    }
+
+    #[test]
+    fn menu_right_click_dismisses_but_hud_noop() {
+        let layout = inspect_menu_layout();
+        // Right-click on the canvas closes the open menu.
+        let mut state = state_at(50.0, 50.0);
+        let out = state.on_right_press(&layout);
+        assert_eq!(out.actions, vec![PointerAction::MenuDismiss]);
+        // Right-click on the HUD is a no-op even with the menu open.
+        let mut state = state_at(400.0, 580.0);
+        let out = state.on_right_press(&layout);
+        assert!(out.actions.is_empty(), "actions: {:?}", out.actions);
+    }
+
+    #[test]
+    fn menu_wheel_does_not_zoom() {
+        let layout = inspect_menu_layout();
+        let mut state = state_at(400.0, 300.0);
+        let out = state.on_axis(&layout, 10.0);
+        assert!(out.actions.is_empty(), "actions: {:?}", out.actions);
+    }
+
+    #[test]
+    fn inspect_canvas_drag_pans_and_release_ends_drag() {
+        let layout = inspect_layout();
+        let mut state = state_at(400.0, 300.0);
+        let down = press(&mut state, &layout, Instant::now());
+        assert_eq!(
+            down.actions,
+            vec![PointerAction::InspectCanvasPress {
+                pos_buf: (400.0, 300.0),
+            }]
+        );
+        assert_eq!(state.drag, Drag::InspectPan);
+        assert_eq!(down.cursor, Some(CursorShape::Grab));
+        // Motion while panning emits the pan hook and shows Grabbing.
+        state.set_position(450.0, 320.0, 1.0);
+        let motion = state.on_motion(&layout, Instant::now());
+        assert_eq!(
+            motion.actions,
+            vec![PointerAction::InspectPanMove {
+                pos_buf: (450.0, 320.0),
+            }]
+        );
+        assert_eq!(motion.cursor, Some(CursorShape::Grabbing));
+        // Release emits InspectPanEnd and restores the Grab cursor.
+        let up = state.on_left_release(&layout);
+        assert_eq!(up.actions, vec![PointerAction::InspectPanEnd]);
+        assert_eq!(state.drag, Drag::None);
+        assert!(!state.left_down);
+        assert_eq!(up.cursor, Some(CursorShape::Grab));
+    }
+
+    #[test]
+    fn right_click_inspect_hud_without_menu_is_noop() {
+        let layout = inspect_layout();
+        let mut state = state_at(400.0, 580.0);
+        let out = state.on_right_press(&layout);
+        assert!(out.actions.is_empty(), "actions: {:?}", out.actions);
+        // Right-click on the canvas outside inspect still requests the menu.
+        let list = list_layout();
+        let mut state = state_at(100.0, 55.0);
+        let out = state.on_right_press(&list);
+        assert_eq!(out.actions, vec![PointerAction::ContextMenu]);
     }
 
     #[test]

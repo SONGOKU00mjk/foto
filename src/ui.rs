@@ -269,6 +269,9 @@ pub struct Renderer {
     pub buffer_h: u32,
     pub pixmap: Pixmap,
     panel_background: Option<PanelBackground>,
+    /// Fitted inspect image size (buffer px) from the last rendered frame,
+    /// used by the pointer/keyboard zoom layer to anchor zoom and clamp pan.
+    pub(crate) inspect_fit: (f32, f32),
 }
 
 impl Renderer {
@@ -304,6 +307,7 @@ impl Renderer {
             buffer_h,
             pixmap,
             panel_background: None,
+            inspect_fit: (0.0, 0.0),
         })
     }
 
@@ -331,7 +335,7 @@ impl Renderer {
     }
 
     /// Pure layout of the current frame in buffer pixels (all regions except
-    /// the context menu, which is owned by the pointer layer).
+    /// the context menu is included when the inspect menu is open).
     pub fn frame_layout(&self, app: &App) -> hit::FrameLayout {
         self.frame_layout_with_media(app, true)
     }
@@ -387,6 +391,7 @@ impl Renderer {
             Preset::List
         };
         let bw = self.buffer_w as f32;
+        let menu = self.menu_layout(app);
         hit::FrameLayout::build(hit::BuildParams {
             buffer_w: bw,
             buffer_h: self.buffer_h as f32,
@@ -405,8 +410,44 @@ impl Renderer {
             scroll: app.scroll,
             prompt_width,
             tab_widths,
-            menu: None,
+            menu,
         })
+    }
+
+    /// Layout of the in-surface inspect context menu in buffer pixels, or
+    /// `None` when the menu is closed. Uses the same label measurements as
+    /// the renderer so hit-testing and drawing agree.
+    pub fn menu_layout(&self, app: &App) -> Option<hit::MenuLayout> {
+        if !app.inspect_active() {
+            return None;
+        }
+        let menu = app.menu.as_ref()?;
+        let geometry = hit::inspect_geometry(
+            self.buffer_w as f32,
+            self.buffer_h as f32,
+            self.padding,
+            self.scale,
+            self.text.line_height(),
+            app.hud_visible,
+        );
+        let widths: Vec<f32> = menu
+            .items
+            .iter()
+            .map(|item| self.text.text_width(&app.menu_item_label(*item)))
+            .collect();
+        Some(hit::MenuLayout::build(
+            menu.anchor,
+            geometry.canvas,
+            &widths,
+            self.text.line_height(),
+            self.scale,
+        ))
+    }
+
+    /// Fitted inspect image size in buffer pixels from the last rendered
+    /// frame (fallback: the inspect canvas size).
+    pub fn inspect_fit(&self) -> (f32, f32) {
+        self.inspect_fit
     }
 
     pub fn render(&mut self, app: &App, media: Option<&MediaView>) {

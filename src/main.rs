@@ -345,6 +345,7 @@ fn run_session(cli: &Cli, config: Config, initial_mode: ModeId) -> Result<ExitCo
             .app
             .set_custom_actions(config.custom_actions.clone());
         current.app.set_favorites(config.images.favorites.clone());
+        current.app.set_wallpaper_config(config.wallpaper.clone());
         if config.mode_switcher && cycle {
             let tabs = modes
                 .iter()

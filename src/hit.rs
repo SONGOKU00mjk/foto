@@ -88,6 +88,154 @@ pub struct MenuLayout {
     pub items: Vec<Rect>,
 }
 
+/// In-surface context menu metrics (buffer pixels, scaled by surface scale).
+pub const MENU_OUTER_PAD: f32 = 4.0;
+pub const MENU_ITEM_PAD_X: f32 = 10.0;
+pub const MENU_ITEM_PAD_Y: f32 = 4.0;
+pub const MENU_MIN_WIDTH: f32 = 120.0;
+pub const MENU_RADIUS: f32 = 6.0;
+
+impl MenuLayout {
+    /// Build the inspect context menu geometry from measured label widths.
+    ///
+    /// `anchor` is the buffer-pixel right-click position; `None` (keyboard
+    /// opened) centres the menu on `bounds` (the inspect canvas). The menu is
+    /// clamped inside `bounds` and flips left/up when it would overflow the
+    /// right/bottom edge. `rect` covers the full background (padding included)
+    /// so hit-testing can treat menu background clicks as `Hit::Outside`.
+    pub fn build(
+        anchor: Option<(f32, f32)>,
+        bounds: Rect,
+        widths: &[f32],
+        line_height: f32,
+        scale: f32,
+    ) -> MenuLayout {
+        let scale = scale.max(0.1);
+        let outer_pad = MENU_OUTER_PAD * scale;
+        let item_pad_x = MENU_ITEM_PAD_X * scale;
+        let item_h = (line_height + 2.0 * MENU_ITEM_PAD_Y * scale).max(22.0 * scale);
+        let max_width = widths.iter().copied().fold(0.0_f32, f32::max);
+        let min_w = MENU_MIN_WIDTH * scale;
+        let width = (max_width + 2.0 * item_pad_x)
+            .max(min_w)
+            .min(bounds.w.max(0.0));
+        let height = (widths.len() as f32 * item_h + 2.0 * outer_pad).min(bounds.h.max(0.0));
+        let (mut x, mut y) = match anchor {
+            Some((ax, ay)) => (ax, ay),
+            None => (
+                bounds.x + (bounds.w - width) / 2.0,
+                bounds.y + (bounds.h - height) / 2.0,
+            ),
+        };
+        // Flip left/up when overflowing the right/bottom edge, then clamp so
+        // the menu always stays inside the bounds.
+        if x + width > bounds.right() {
+            x -= width;
+        }
+        if y + height > bounds.bottom() {
+            y -= height;
+        }
+        x = x.clamp(bounds.x, (bounds.right() - width).max(bounds.x));
+        y = y.clamp(bounds.y, (bounds.bottom() - height).max(bounds.y));
+        let rect = Rect::from_xywh(x, y, width, height);
+        let mut items = Vec::with_capacity(widths.len());
+        for index in 0..widths.len() {
+            items.push(Rect::from_xywh(
+                x + outer_pad,
+                y + outer_pad + index as f32 * item_h,
+                (width - 2.0 * outer_pad).max(0.0),
+                item_h,
+            ));
+        }
+        MenuLayout { rect, items }
+    }
+}
+
+/// Inspect zoom limits and keyboard/wheel step (multiplier per step).
+pub const INSPECT_ZOOM_MIN: f32 = 1.0;
+pub const INSPECT_ZOOM_MAX: f32 = 8.0;
+pub const INSPECT_ZOOM_STEP: f32 = 1.25;
+
+/// Fit size of an image inside a box (same math as the preview fit).
+pub fn fit_size(image: (f32, f32), box_size: (f32, f32)) -> (f32, f32) {
+    let (iw, ih) = image;
+    let (bw, bh) = box_size;
+    if iw <= 0.0 || ih <= 0.0 || bw <= 0.0 || bh <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let scale = (bw / iw).min(bh / ih);
+    (iw * scale, ih * scale)
+}
+
+/// Clamp a zoom factor to the supported inspect range (NaN falls back to fit).
+pub fn clamp_inspect_zoom(zoom: f32) -> f32 {
+    if zoom.is_finite() {
+        zoom.clamp(INSPECT_ZOOM_MIN, INSPECT_ZOOM_MAX)
+    } else {
+        INSPECT_ZOOM_MIN
+    }
+}
+
+/// Clamp the image-centre offset (relative to the canvas centre, buffer px) so
+/// a zoomed image always covers the canvas on each axis where it is larger,
+/// and stays centred on an axis where it is smaller than the canvas.
+pub fn clamp_inspect_pan(
+    pan: (f32, f32),
+    zoom: f32,
+    fit: (f32, f32),
+    canvas: (f32, f32),
+) -> (f32, f32) {
+    let zoom = clamp_inspect_zoom(zoom);
+    let max_x = ((fit.0 * zoom - canvas.0) / 2.0).max(0.0);
+    let max_y = ((fit.1 * zoom - canvas.1) / 2.0).max(0.0);
+    let px = if pan.0.is_finite() {
+        pan.0.clamp(-max_x, max_x)
+    } else {
+        0.0
+    };
+    let py = if pan.1.is_finite() {
+        pan.1.clamp(-max_y, max_y)
+    } else {
+        0.0
+    };
+    (px, py)
+}
+
+/// Zoom to `new_zoom` keeping the image point under `anchor` (relative to the
+/// canvas centre, buffer px) fixed: `pan' = anchor - (anchor - pan) * (new/old)`.
+/// Returns the clamped `(zoom, pan)`.
+pub fn zoom_inspect_at(
+    zoom: f32,
+    pan: (f32, f32),
+    new_zoom: f32,
+    anchor: (f32, f32),
+    fit: (f32, f32),
+    canvas: (f32, f32),
+) -> (f32, (f32, f32)) {
+    let old_zoom = clamp_inspect_zoom(zoom);
+    let zoom = clamp_inspect_zoom(new_zoom);
+    if zoom == INSPECT_ZOOM_MIN {
+        // At fit the image is always centred.
+        return (INSPECT_ZOOM_MIN, (0.0, 0.0));
+    }
+    let ratio = zoom / old_zoom;
+    let scaled = |a: f32, p: f32| a - (a - p) * ratio;
+    let wanted = (scaled(anchor.0, pan.0), scaled(anchor.1, pan.1));
+    let clamped = clamp_inspect_pan(wanted, zoom, fit, canvas);
+    (zoom, clamped)
+}
+
+/// Top-left and size of the drawn image inside the canvas:
+/// `canvas centre + pan - fit * zoom / 2`.
+pub fn inspect_image_rect(canvas: Rect, fit: (f32, f32), zoom: f32, pan: (f32, f32)) -> Rect {
+    let zoom = clamp_inspect_zoom(zoom);
+    let w = fit.0 * zoom;
+    let h = fit.1 * zoom;
+    let cx = canvas.x + canvas.w / 2.0 + pan.0;
+    let cy = canvas.y + canvas.h / 2.0 + pan.1;
+    Rect::from_xywh(cx - w / 2.0, cy - h / 2.0, w, h)
+}
+
 /// What lies under a pointer position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Hit {
@@ -1202,6 +1350,158 @@ mod tests {
         let layout = FrameLayout::build(params);
         // The menu wins over the scrollbar thumb and list row underneath.
         assert_eq!(hit_test(&layout, 795.0, 60.0), Hit::Menu(0));
+    }
+
+    #[test]
+    fn menu_layout_build_places_items_inside_bounds() {
+        let bounds = Rect::from_xywh(10.0, 10.0, 780.0, 753.4);
+        let widths = [60.0, 120.0, 30.0];
+        let menu = MenuLayout::build(Some((200.0, 150.0)), bounds, &widths, 12.0, 1.0);
+        // Width = max label + 2*pad-x = 120 + 20 = 140 (> min 120).
+        // Item height = max(line_height + 2*4, 22) = max(20, 22) = 22.
+        assert_rect(
+            menu.rect,
+            Rect::from_xywh(200.0, 150.0, 140.0, 3.0 * 22.0 + 8.0),
+        );
+        assert_eq!(menu.items.len(), 3);
+        for (index, item) in menu.items.iter().enumerate() {
+            assert_rect(
+                *item,
+                Rect::from_xywh(204.0, 154.0 + index as f32 * 22.0, 132.0, 22.0),
+            );
+            assert!(menu.rect.contains(item.x, item.y));
+            assert!(menu
+                .rect
+                .contains(item.right() - 0.01, item.bottom() - 0.01));
+        }
+        // Non-overlapping and ordered.
+        for pair in menu.items.windows(2) {
+            assert!(pair[0].bottom() <= pair[1].y);
+        }
+        // Narrow labels still get the minimum width.
+        let narrow = MenuLayout::build(Some((200.0, 150.0)), bounds, &[10.0], 12.0, 1.0);
+        assert_eq!(narrow.rect.w, 120.0);
+    }
+
+    #[test]
+    fn menu_layout_build_flips_and_clamps_at_edges() {
+        let bounds = Rect::from_xywh(10.0, 10.0, 780.0, 600.0);
+        let widths = [60.0, 60.0, 60.0];
+        let menu = MenuLayout::build(Some((700.0, 590.0)), bounds, &widths, 12.0, 1.0);
+        // Minimum width 120 at x=700 flips left to x=580; 74 tall at y=590
+        // overflows the bottom (610) and flips up to y=516; both stay inside.
+        assert_rect(menu.rect, Rect::from_xywh(580.0, 516.0, 120.0, 74.0));
+        assert!(menu.rect.right() <= bounds.right());
+        assert!(menu.rect.bottom() <= bounds.bottom());
+        // Extreme anchors are clamped inside the bounds.
+        let clamped = MenuLayout::build(Some((-50.0, -50.0)), bounds, &widths, 12.0, 1.0);
+        assert_rect(clamped.rect, Rect::from_xywh(10.0, 10.0, 120.0, 74.0));
+        let clamped2 = MenuLayout::build(Some((900.0, 700.0)), bounds, &widths, 12.0, 1.0);
+        assert!(clamped2.rect.right() <= bounds.right());
+        assert!(clamped2.rect.bottom() <= bounds.bottom());
+        assert!(clamped2.rect.x >= bounds.x && clamped2.rect.y >= bounds.y);
+    }
+
+    #[test]
+    fn menu_layout_build_centres_without_anchor_and_scales() {
+        let bounds = Rect::from_xywh(10.0, 10.0, 780.0, 600.0);
+        let widths = [60.0, 60.0];
+        let menu = MenuLayout::build(None, bounds, &widths, 12.0, 1.0);
+        let w = 120.0_f32;
+        let h = 2.0 * 22.0 + 8.0;
+        assert_rect(
+            menu.rect,
+            Rect::from_xywh(
+                bounds.x + (bounds.w - w) / 2.0,
+                bounds.y + (bounds.h - h) / 2.0,
+                w,
+                h,
+            ),
+        );
+        // At 2x scale every metric doubles.
+        let scaled = MenuLayout::build(Some((100.0, 100.0)), bounds, &[120.0], 24.0, 2.0);
+        // item_h = max(24 + 2*8, 44) = 44; width = max(120 + 40, 240) = 240.
+        assert_eq!(scaled.rect.w, 240.0);
+        assert_eq!(scaled.rect.h, 44.0 + 16.0);
+        assert_eq!(scaled.items[0].w, 240.0 - 16.0);
+        assert_eq!(scaled.items[0].h, 44.0);
+    }
+
+    #[test]
+    fn inspect_helpers_fit_and_clamp() {
+        assert_eq!(fit_size((800.0, 600.0), (400.0, 400.0)), (400.0, 300.0));
+        assert_eq!(fit_size((600.0, 800.0), (400.0, 400.0)), (300.0, 400.0));
+        assert_eq!(fit_size((0.0, 10.0), (400.0, 400.0)), (0.0, 0.0));
+        assert_eq!(clamp_inspect_zoom(0.5), 1.0);
+        assert_eq!(clamp_inspect_zoom(9.0), 8.0);
+        assert_eq!(clamp_inspect_zoom(f32::NAN), 1.0);
+        // 2x on a 400x300 fit inside a 400x400 canvas: x spans 800 vs 400 -> pan x
+        // in [-200, 200]; y spans 600 vs 400 -> pan y in [-100, 100].
+        let fit = (400.0, 300.0);
+        let canvas = (400.0, 400.0);
+        assert_eq!(
+            clamp_inspect_pan((300.0, -200.0), 2.0, fit, canvas),
+            (200.0, -100.0)
+        );
+        assert_eq!(clamp_inspect_pan((0.0, 0.0), 1.0, fit, canvas), (0.0, 0.0));
+        // Axis smaller than canvas stays centred.
+        assert_eq!(clamp_inspect_pan((50.0, 0.0), 1.0, fit, canvas), (0.0, 0.0));
+        assert_eq!(
+            clamp_inspect_pan((f32::NAN, 10.0), 2.0, fit, canvas),
+            (0.0, 10.0)
+        );
+    }
+
+    #[test]
+    fn inspect_zoom_keeps_anchor_and_resets_at_fit() {
+        let fit = (400.0, 300.0);
+        let canvas = (400.0, 400.0);
+        // Anchor relative to canvas centre (e.g. 100 px right, 50 px up).
+        let anchor = (100.0, -50.0);
+        let (zoom, pan) = zoom_inspect_at(1.0, (0.0, 0.0), 2.0, anchor, fit, canvas);
+        assert_eq!(zoom, 2.0);
+        // Image point under anchor: (anchor - pan)/zoom stays (50, -25).
+        // Zooming in at a point right of centre shifts the image left.
+        assert!((pan.0 + 100.0).abs() < 1e-4);
+        assert!((pan.1 - 50.0).abs() < 1e-4);
+        let before = ((anchor.0 - pan.0) / zoom, (anchor.1 - pan.1) / zoom);
+        let (zoom2, pan2) = zoom_inspect_at(zoom, pan, 3.0, anchor, fit, canvas);
+        let after = ((anchor.0 - pan2.0) / zoom2, (anchor.1 - pan2.1) / zoom2);
+        assert!((before.0 - after.0).abs() < 1e-4);
+        assert!((before.1 - after.1).abs() < 1e-4);
+        // Zooming at the canvas centre leaves the pan untouched.
+        let (zoom3, pan3) = zoom_inspect_at(1.0, (0.0, 0.0), 2.0, (0.0, 0.0), fit, canvas);
+        assert_eq!((zoom3, pan3), (2.0, (0.0, 0.0)));
+        // Cap at 8x.
+        let (capped, _) = zoom_inspect_at(7.0, (0.0, 0.0), 100.0, (0.0, 0.0), fit, canvas);
+        assert_eq!(capped, 8.0);
+        // Returning to fit resets the pan.
+        let (reset_zoom, reset_pan) =
+            zoom_inspect_at(2.0, (120.0, -40.0), 1.0, anchor, fit, canvas);
+        assert_eq!((reset_zoom, reset_pan), (1.0, (0.0, 0.0)));
+    }
+
+    #[test]
+    fn inspect_image_rect_matches_fit_and_zoom() {
+        let canvas = Rect::from_xywh(10.0, 10.0, 400.0, 400.0);
+        let fit = (400.0, 300.0);
+        // At fit the rect is the centred image inside the canvas.
+        let fitted = inspect_image_rect(canvas, fit, 1.0, (0.0, 0.0));
+        assert_rect(fitted, Rect::from_xywh(10.0, 60.0, 400.0, 300.0));
+        // At 2x with pan (20, -10): size doubles, centre shifts by pan.
+        let zoomed = inspect_image_rect(canvas, fit, 2.0, (20.0, -10.0));
+        assert_rect(
+            zoomed,
+            Rect::from_xywh(
+                10.0 + 200.0 + 20.0 - 400.0,
+                10.0 + 200.0 - 10.0 - 300.0,
+                800.0,
+                600.0,
+            ),
+        );
+        // Zoom is clamped inside the helper.
+        let capped = inspect_image_rect(canvas, fit, 100.0, (0.0, 0.0));
+        assert_eq!((capped.w, capped.h), (3200.0, 2400.0));
     }
 
     #[test]

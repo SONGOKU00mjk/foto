@@ -1,10 +1,10 @@
 //! Wayland client runtime: layer-shell surface, inputs, outputs, rendering.
 
-use crate::app::{App, DmenuItem, Outcome, Selection};
+use crate::app::{App, DmenuItem, InPlaceAction, Outcome, Selection};
 use crate::config::{Anchor, Colors, CommandTemplate, ImagesConfig, Layout, Margins};
 use crate::dmenu::DmenuBatch;
 use crate::entry::{Action, Entry, ModeId};
-use crate::hit::FrameLayout;
+use crate::hit::{self, FrameLayout, Hit};
 use crate::keybind::{self, Action as KeyAction, Chord, Key as ChordKey, Mods};
 use crate::media::scheduler::{ThumbResult, ThumbScheduler};
 use crate::media::session::MediaSession;
@@ -715,6 +715,14 @@ impl Runtime {
     fn apply_input(&mut self, input: &KeyInput) -> bool {
         if let Some(chord) = input.chord {
             if let Some(action) = self.app.keymap.action_for(&chord) {
+                // While the inspect context menu is open every bound action
+                // belongs to the menu (Up/Down/Accept/Cancel/ContextMenu are
+                // handled by App::handle_action); Custom and mode switching
+                // must not fire behind the open menu (Q4).
+                if self.app.menu_open() {
+                    self.dispatch_key_action(action);
+                    return true;
+                }
                 match action {
                     // Inspect-only actions (h/j/k/l/t by default) fall through
                     // to ordinary text input when the inspect view is inactive.
@@ -747,23 +755,7 @@ impl Runtime {
                             // Run configured custom image action slots in place,
                             // keeping the browser open.
                             if let KeyAction::Custom(number) = action {
-                                if let Some(template) = self.app.custom_action(number).cloned() {
-                                    if let Some(path) = self
-                                        .app
-                                        .selected_entry()
-                                        .and_then(|entry| entry.media.as_ref())
-                                        .map(|media| media.path.clone())
-                                    {
-                                        let output = self.focused_output_name();
-                                        if let Err(err) = crate::wallpaper::run_custom_action(
-                                            &template,
-                                            &path,
-                                            output.as_deref(),
-                                        ) {
-                                            eprintln!("foto: custom action {number}: {err}");
-                                        }
-                                    }
-                                }
+                                self.run_custom_slot(number);
                             }
                         }
                         return true;
@@ -870,6 +862,26 @@ impl Runtime {
             .map(|renderer| renderer.frame_layout(&self.app))
     }
 
+    /// Inspect canvas rect plus fitted image size in buffer pixels, derived
+    /// from the current frame layout and the preview dimensions recorded by
+    /// the last render. Falls back to the canvas size when no preview has been
+    /// drawn yet so zoom/pan still operates on the visible image bounds.
+    fn inspect_geometry(&self) -> Option<(hit::Rect, (f32, f32))> {
+        let layout = self.frame_layout()?;
+        let canvas = layout.inspect_canvas?;
+        let fit = self
+            .renderer
+            .as_ref()
+            .map(|renderer| renderer.inspect_fit())
+            .unwrap_or((0.0, 0.0));
+        let fit = if fit.0 > 0.0 && fit.1 > 0.0 {
+            fit
+        } else {
+            (canvas.w, canvas.h)
+        };
+        Some((canvas, fit))
+    }
+
     /// Surface scale of the current renderer (1.0 before the first frame).
     fn pointer_scale(&self) -> f32 {
         self.renderer
@@ -926,6 +938,7 @@ impl Runtime {
     fn pointer_leave(&mut self) {
         self.pointer_inside = false;
         self.pointer_enter_serial = None;
+        self.app.inspect_pointer_release();
         let out = self.pointer_state.on_leave();
         self.apply_pointer(&out);
     }
@@ -937,8 +950,24 @@ impl Runtime {
         let Some(layout) = self.frame_layout() else {
             return;
         };
+        // A click on the inspect HUD toggles it. Handle it here (after the
+        // pointer state machine has recorded the press) because toggling the
+        // HUD rebuilds the layout; pointer.rs keeps HUD clicks as a no-op so
+        // the pointer state machine stays layout-agnostic.
+        let hit = hit::hit_test(
+            &layout,
+            self.pointer_state.buffer.0,
+            self.pointer_state.buffer.1,
+        );
+        let hud_click =
+            self.app.inspect_active() && !self.app.menu_open() && hit == Hit::InspectHud;
         let out = self.pointer_state.on_left_press(&layout, Instant::now());
         self.apply_pointer(&out);
+        if hud_click {
+            self.app.toggle_hud();
+            self.dirty = true;
+            self.refresh_pointer();
+        }
     }
 
     fn pointer_left_release(&mut self) {
@@ -1003,9 +1032,19 @@ impl Runtime {
                     }
                 }
                 PointerAction::ContextMenu => {
-                    // P2-B: a no-op outside inspect. P2-C reads the anchor from
-                    // pointer_state.buffer when it opens the inspect menu.
-                    self.dispatch_key_action(KeyAction::ContextMenu);
+                    // In inspect the right-click anchor is the buffer-pixel
+                    // pointer position; elsewhere ContextMenu stays a no-op.
+                    if self.app.inspect_active() {
+                        if self.app.menu_open() {
+                            self.app.menu_dismiss();
+                        } else {
+                            let anchor = Some(self.pointer_state.buffer);
+                            self.app.open_context_menu(anchor);
+                        }
+                        self.dirty = true;
+                    } else {
+                        self.dispatch_key_action(KeyAction::ContextMenu);
+                    }
                 }
                 PointerAction::SwitchMode(index) => {
                     self.outcome = Some(WindowOutcome::SwitchModeIndex(*index));
@@ -1031,8 +1070,70 @@ impl Runtime {
                         }
                     }
                 }
-                // P2-C hooks: inspect canvas pan/zoom and inspect wheel.
-                PointerAction::InspectCanvasPress { .. } | PointerAction::InspectWheel { .. } => {}
+                PointerAction::InspectCanvasPress { pos_buf } => {
+                    if self.app.inspect_active() {
+                        if let Some((canvas, fit)) = self.inspect_geometry() {
+                            let now = Instant::now();
+                            let slop = crate::app::INSPECT_DOUBLE_CLICK_SLOP
+                                * self.pointer_state.scale.max(1.0);
+                            let press = self.app.inspect_pointer_press(
+                                *pos_buf,
+                                now,
+                                canvas,
+                                fit,
+                                self.app.mouse.double_click_ms,
+                                slop,
+                            );
+                            if press == crate::app::InspectPress::DoubleClickReset {
+                                self.dirty = true;
+                            }
+                            self.dirty = true;
+                        }
+                    }
+                }
+                PointerAction::InspectWheel { notches, pos_buf } => {
+                    if self.app.inspect_active() && !self.app.menu_open() {
+                        if let Some((canvas, fit)) = self.inspect_geometry() {
+                            // The wheel only zooms over the inspect canvas;
+                            // the HUD and the rest of the surface ignore it.
+                            let over_canvas = self.frame_layout().is_some_and(|layout| {
+                                hit::hit_test(&layout, pos_buf.0, pos_buf.1) == Hit::InspectCanvas
+                            });
+                            if over_canvas {
+                                // PointerState: positive notches = wheel down
+                                // (away from the user). Zoom in on wheel up.
+                                self.app.inspect_wheel(-*notches, *pos_buf, canvas, fit);
+                                self.dirty = true;
+                            }
+                        }
+                    }
+                }
+                PointerAction::InspectPanMove { pos_buf } => {
+                    if self.app.inspect_pan_active() {
+                        if let Some((canvas, fit)) = self.inspect_geometry() {
+                            if self.app.inspect_pointer_motion(*pos_buf, canvas, fit) {
+                                self.dirty = true;
+                            }
+                        }
+                    }
+                }
+                PointerAction::InspectPanEnd => {
+                    self.app.inspect_pointer_release();
+                }
+                PointerAction::MenuActivate(index) => {
+                    let outcome = self.app.menu_activate(Some(*index));
+                    self.dirty = true;
+                    self.apply_outcome(outcome);
+                }
+                PointerAction::MenuDismiss => {
+                    self.app.menu_dismiss();
+                    self.dirty = true;
+                }
+                PointerAction::MenuHover(index) => {
+                    if self.app.menu_set_selected(*index) {
+                        self.dirty = true;
+                    }
+                }
             }
         }
         if out.redraw {
@@ -1056,13 +1157,81 @@ impl Runtime {
     /// Dispatch a keymap action exactly like a keyboard press, so pointer
     /// right-click (ContextMenu) and keyboard bindings share one path.
     fn dispatch_key_action(&mut self, action: KeyAction) {
+        if self.app.inspect_active() {
+            if let Some((canvas, fit)) = self.inspect_geometry() {
+                self.app.set_inspect_geometry(canvas, fit);
+            }
+        }
         let outcome = self.app.handle_action(action);
         self.dirty = true;
+        self.apply_outcome(outcome);
+    }
+
+    /// Run a configured custom image action slot against the selected media
+    /// path in place, keeping the browser open. Shared by the keybinding path
+    /// and the inspect context menu.
+    fn run_custom_slot(&mut self, slot: u8) {
+        let Some(template) = self.app.custom_action(slot).cloned() else {
+            return;
+        };
+        let Some(path) = self
+            .app
+            .selected_entry()
+            .and_then(|entry| entry.media.as_ref())
+            .map(|media| media.path.clone())
+        else {
+            return;
+        };
+        let output = self.focused_output_name();
+        if let Err(err) = crate::wallpaper::run_custom_action(&template, &path, output.as_deref()) {
+            eprintln!("foto: custom action {slot}: {err}");
+        }
+    }
+
+    /// Execute an outcome returned by the app. In-place menu actions keep the
+    /// window and inspect view open; errors are logged without closing.
+    fn apply_outcome(&mut self, outcome: Outcome) {
         match outcome {
             Outcome::Continue => {}
             Outcome::Accept(selection) => self.finish(selection, 0),
             Outcome::Navigate(path) => self.navigate(path),
             Outcome::Cancel => self.cancel(),
+            Outcome::InPlace(action) => self.execute_in_place(action),
+        }
+    }
+
+    /// Execute an in-place inspect menu action (copy path, open with the
+    /// desktop handler, apply wallpaper, custom slot).
+    fn execute_in_place(&mut self, action: InPlaceAction) {
+        match action {
+            InPlaceAction::CopyPath(path) => {
+                if let Err(err) = self.app.copy_text(&path.to_string_lossy()) {
+                    eprintln!("foto: {err}");
+                }
+            }
+            InPlaceAction::Open(path) => {
+                let tokens = ["xdg-open".to_string(), path.to_string_lossy().to_string()];
+                match crate::entry::CommandSpec::new(&tokens, None, false) {
+                    Some(spec) => {
+                        if let Err(err) = crate::exec::launch(&spec, &[]) {
+                            eprintln!("foto: open action failed: {err}");
+                        }
+                    }
+                    None => eprintln!("foto: open action failed: empty command"),
+                }
+            }
+            InPlaceAction::ApplyWallpaper(path) => match self.app.wallpaper_config().cloned() {
+                Some(config) => {
+                    let output = self.focused_output_name();
+                    if let Err(err) = crate::wallpaper::apply(&config, &path, output.as_deref()) {
+                        eprintln!("foto: wallpaper action failed: {err}");
+                    }
+                }
+                None => eprintln!("foto: wallpaper action failed: no wallpaper config"),
+            },
+            InPlaceAction::Custom(slot) => {
+                self.run_custom_slot(slot);
+            }
         }
     }
 

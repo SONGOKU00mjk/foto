@@ -56,6 +56,10 @@ impl Chord {
         if lowered.is_empty() {
             return Err("empty key binding".to_string());
         }
+        // A bare '+' cannot be split on '+' without losing the key itself.
+        if lowered == "+" {
+            return Ok(Chord::plain(Key::Char('+')));
+        }
         let parts: Vec<&str> = lowered.split('+').collect();
         let mut mods = Mods::default();
         for part in &parts[..parts.len().saturating_sub(1)] {
@@ -129,6 +133,7 @@ fn parse_key(token: &str) -> Result<Key, String> {
         "space" => Key::Space,
         "insert" | "ins" => Key::Insert,
         "menu" | "context-menu" | "compose" => Key::Menu,
+        "plus" | "add" | "kpplus" => Key::Char('+'),
         other => {
             if let Some(rest) = other.strip_prefix('f') {
                 if let Ok(n) = rest.parse::<u8>() {
@@ -169,6 +174,13 @@ pub enum Action {
     SortNext,
     ToggleHidden,
     ContextMenu,
+    InspectZoomIn,
+    InspectZoomOut,
+    InspectZoomReset,
+    InspectPanLeft,
+    InspectPanRight,
+    InspectPanUp,
+    InspectPanDown,
     Favorite(u8),
     Custom(u8),
 }
@@ -196,6 +208,13 @@ impl Action {
             "sort-next" | "sort-cycle" => Ok(Action::SortNext),
             "toggle-hidden" | "hidden" => Ok(Action::ToggleHidden),
             "context-menu" | "contextmenu" | "menu" => Ok(Action::ContextMenu),
+            "inspect-zoom-in" | "zoom-in" => Ok(Action::InspectZoomIn),
+            "inspect-zoom-out" | "zoom-out" => Ok(Action::InspectZoomOut),
+            "inspect-zoom-reset" | "zoom-reset" => Ok(Action::InspectZoomReset),
+            "inspect-pan-left" | "pan-left" => Ok(Action::InspectPanLeft),
+            "inspect-pan-right" | "pan-right" => Ok(Action::InspectPanRight),
+            "inspect-pan-up" | "pan-up" => Ok(Action::InspectPanUp),
+            "inspect-pan-down" | "pan-down" => Ok(Action::InspectPanDown),
             other if other.starts_with("favorite-") => {
                 let n: u8 = other["favorite-".len()..]
                     .parse()
@@ -224,7 +243,16 @@ impl Action {
     pub fn is_inspect_only(self) -> bool {
         matches!(
             self,
-            Action::InspectUp | Action::InspectDown | Action::InspectHud
+            Action::InspectUp
+                | Action::InspectDown
+                | Action::InspectHud
+                | Action::InspectZoomIn
+                | Action::InspectZoomOut
+                | Action::InspectZoomReset
+                | Action::InspectPanLeft
+                | Action::InspectPanRight
+                | Action::InspectPanUp
+                | Action::InspectPanDown
         )
     }
 }
@@ -259,6 +287,13 @@ impl KeyMap {
         map.bind_list(Action::SortNext, &["ctrl+s"]);
         map.bind_list(Action::ToggleHidden, &["ctrl+h"]);
         map.bind_list(Action::ContextMenu, &["Menu"]);
+        map.bind_list(Action::InspectZoomIn, &["=", "+", "shift+plus"]);
+        map.bind_list(Action::InspectZoomOut, &["-"]);
+        map.bind_list(Action::InspectZoomReset, &["0"]);
+        map.bind_list(Action::InspectPanLeft, &["shift+Left"]);
+        map.bind_list(Action::InspectPanRight, &["shift+Right"]);
+        map.bind_list(Action::InspectPanUp, &["shift+Up"]);
+        map.bind_list(Action::InspectPanDown, &["shift+Down"]);
         for n in 1..=9u8 {
             map.bind_list(Action::Favorite(n), &[format!("alt+{n}").as_str()]);
         }
@@ -563,5 +598,71 @@ mod tests {
         assert_eq!(key_from_event('c' as u32, "\u{3}"), Some(Key::Char('c')));
         assert_eq!(key_from_event('C' as u32, ""), Some(Key::Char('c')));
         assert_eq!(key_from_event(0, "ab"), None);
+    }
+
+    #[test]
+    fn inspect_zoom_and_pan_defaults_parse() {
+        // A bare '+' parses as the '+' key with no modifiers, and 'plus'
+        // aliases it for modifier combinations.
+        assert_eq!(Chord::parse("+").unwrap(), Chord::plain(Key::Char('+')));
+        assert_eq!(Chord::parse("plus").unwrap(), Chord::plain(Key::Char('+')));
+        assert_eq!(
+            Chord::parse("shift+plus").unwrap(),
+            Chord::new(
+                Mods {
+                    shift: true,
+                    ..Mods::default()
+                },
+                Key::Char('+')
+            )
+        );
+        for (name, action) in [
+            ("inspect-zoom-in", Action::InspectZoomIn),
+            ("zoom-in", Action::InspectZoomIn),
+            ("inspect-zoom-out", Action::InspectZoomOut),
+            ("zoom-out", Action::InspectZoomOut),
+            ("inspect-zoom-reset", Action::InspectZoomReset),
+            ("zoom-reset", Action::InspectZoomReset),
+            ("inspect-pan-left", Action::InspectPanLeft),
+            ("pan-left", Action::InspectPanLeft),
+            ("inspect-pan-right", Action::InspectPanRight),
+            ("pan-right", Action::InspectPanRight),
+            ("inspect-pan-up", Action::InspectPanUp),
+            ("pan-up", Action::InspectPanUp),
+            ("inspect-pan-down", Action::InspectPanDown),
+            ("pan-down", Action::InspectPanDown),
+        ] {
+            assert_eq!(Action::parse(name).unwrap(), action, "action {name}");
+            assert!(action.is_inspect_only(), "action {name}");
+        }
+        let map = KeyMap::defaults();
+        for (binding, action) in [
+            ("=", Action::InspectZoomIn),
+            ("+", Action::InspectZoomIn),
+            ("shift+plus", Action::InspectZoomIn),
+            ("-", Action::InspectZoomOut),
+            ("0", Action::InspectZoomReset),
+            ("shift+Left", Action::InspectPanLeft),
+            ("shift+Right", Action::InspectPanRight),
+            ("shift+Up", Action::InspectPanUp),
+            ("shift+Down", Action::InspectPanDown),
+        ] {
+            assert_eq!(
+                map.action_for(&Chord::parse(binding).unwrap()),
+                Some(action),
+                "binding {binding}"
+            );
+        }
+        // Shift+Left still resolves to the Left key (so pan chords work for
+        // the physical key with Shift held).
+        assert_eq!(
+            key_from_event(xkbcommon::xkb::keysyms::KEY_Left, ""),
+            Some(Key::Left)
+        );
+        // Keypad add arrives as text '+'.
+        assert_eq!(
+            key_from_event(xkbcommon::xkb::keysyms::KEY_KP_Add, "+"),
+            Some(Key::Char('+'))
+        );
     }
 }

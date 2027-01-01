@@ -9,7 +9,10 @@ use crate::text::TextRenderer;
 use crate::ui::{
     fill_pixel_rect, fill_round_rect, rounded_rect_path, sk_color, solid_paint, MediaView, Renderer,
 };
-use tiny_skia::{FilterQuality, Pixmap, PixmapMut, PixmapPaint, Rect, Stroke, Transform};
+use tiny_skia::{
+    FillRule, FilterQuality, Mask, PathBuilder, Pixmap, PixmapMut, PixmapPaint, Rect, Stroke,
+    Transform,
+};
 
 impl Renderer {
     /// Number of entries visible in the current media layout, used to size
@@ -68,6 +71,10 @@ impl Renderer {
         let scale = self.scale;
         let row_height = self.row_height;
         let colors = self.colors;
+
+        if app.inspect_active() {
+            self.inspect_fit = inspect_fit_for(view, layout);
+        }
 
         let mut pm = self.pixmap.as_mut();
         if app.inspect_active() {
@@ -182,6 +189,83 @@ pub(crate) fn draw_fitted(pm: &mut PixmapMut, image: &Pixmap, x: f32, y: f32, w:
 /// Higher-quality resampling for the split preview and fullscreen inspect view.
 pub(crate) fn draw_fitted_high(pm: &mut PixmapMut, image: &Pixmap, x: f32, y: f32, w: f32, h: f32) {
     draw_fitted_quality(pm, image, x, y, w, h, FilterQuality::Bicubic);
+}
+
+/// Fitted inspect image size for the current preview (buffer px). The renderer
+/// records it so pointer/keyboard zoom can anchor and clamp against the same
+/// geometry that was drawn.
+fn inspect_fit_for(view: &MediaView, layout: &FrameLayout) -> (f32, f32) {
+    let Some(canvas) = layout.inspect_canvas else {
+        return (0.0, 0.0);
+    };
+    match view.preview {
+        Some(preview) => hit::fit_size(
+            (preview.width() as f32, preview.height() as f32),
+            (canvas.w, canvas.h),
+        ),
+        None => (0.0, 0.0),
+    }
+}
+
+/// HUD line for the inspect view: the regular info line plus a rounded zoom
+/// percentage when zoomed in (fit shows no percentage).
+fn inspect_hud_line(base: String, zoom: f32) -> String {
+    let zoom = hit::clamp_inspect_zoom(zoom);
+    if zoom > hit::INSPECT_ZOOM_MIN + f32::EPSILON {
+        format!("{}  |  {}%", base, (zoom * 100.0).round() as i32)
+    } else {
+        base
+    }
+}
+
+/// Draw the inspect image clipped to the canvas and zoomed/panned around the
+/// canvas centre. The fit path (zoom 1, no pan) is left untouched so P1-D2's
+/// pixel-exact rendering stays identical.
+#[allow(clippy::too_many_arguments)]
+fn draw_inspect_image(
+    pm: &mut PixmapMut,
+    preview: &Pixmap,
+    canvas: hit::Rect,
+    fit: (f32, f32),
+    zoom: f32,
+    pan: (f32, f32),
+) {
+    // Keep the drawn view inside the canvas even if the canvas size changed
+    // since the pan was last clamped (for example after the HUD toggled).
+    let pan = hit::clamp_inspect_pan(pan, zoom, fit, (canvas.w, canvas.h));
+    if zoom <= hit::INSPECT_ZOOM_MIN + f32::EPSILON && pan == (0.0, 0.0) {
+        draw_fitted_high(pm, preview, canvas.x, canvas.y, canvas.w, canvas.h);
+        return;
+    }
+    let target = hit::inspect_image_rect(canvas, fit, zoom, pan);
+    let Some(clip) = Rect::from_xywh(canvas.x, canvas.y, canvas.w, canvas.h) else {
+        return;
+    };
+    if target.x >= clip.right()
+        || target.y >= clip.bottom()
+        || target.right() <= clip.x()
+        || target.bottom() <= clip.y()
+    {
+        return;
+    }
+    let width = preview.width() as f32;
+    let height = preview.height() as f32;
+    if width <= 0.0 || height <= 0.0 || target.w <= 0.0 || target.h <= 0.0 {
+        return;
+    }
+    let Some(mut mask) = Mask::new(pm.width(), pm.height()) else {
+        return;
+    };
+    let clip_path = PathBuilder::from_rect(clip);
+    mask.fill_path(&clip_path, FillRule::Winding, false, Transform::identity());
+    let paint = PixmapPaint {
+        quality: FilterQuality::Bicubic,
+        opacity: 1.0,
+        ..PixmapPaint::default()
+    };
+    let transform = Transform::from_translate(target.x.round(), target.y.round())
+        .pre_scale(target.w / width, target.h / height);
+    pm.draw_pixmap(0, 0, preview.as_ref(), &paint, transform, Some(&mask));
 }
 
 fn human_size(bytes: u64) -> String {
@@ -589,10 +673,11 @@ fn draw_inspect(
         bh,
         sk_color(colors.background.with_opacity(1.0)),
     );
-    let (image_x, image_y, image_w, image_h) = match layout.inspect_canvas {
-        Some(canvas) => (canvas.x, canvas.y, canvas.w, canvas.h),
+    let canvas = match layout.inspect_canvas {
+        Some(canvas) => canvas,
         None => return,
     };
+    let (image_x, image_y, image_w, image_h) = (canvas.x, canvas.y, canvas.w, canvas.h);
     let entry = app.selected_entry();
     let mut message = "No image";
     if let Some(entry) = entry {
@@ -600,7 +685,18 @@ fn draw_inspect(
             if media.is_dir {
                 message = "Directory";
             } else if let Some(preview) = view.preview {
-                draw_fitted_high(pm, preview, image_x, image_y, image_w, image_h);
+                let fit = hit::fit_size(
+                    (preview.width() as f32, preview.height() as f32),
+                    (canvas.w, canvas.h),
+                );
+                draw_inspect_image(
+                    pm,
+                    preview,
+                    canvas,
+                    fit,
+                    app.inspect_zoom(),
+                    app.inspect_pan(),
+                );
             } else {
                 message = "Loading…";
             }
@@ -621,30 +717,112 @@ fn draw_inspect(
             image_w.max(1.0),
         );
     }
-    let Some(hud) = layout.inspect_hud else {
+    if let Some(hud) = layout.inspect_hud {
+        fill_round_rect(
+            pm,
+            hud.x,
+            hud.y,
+            hud.w,
+            hud.h,
+            hud.h / 2.0,
+            sk_color(colors.selection_background.with_opacity(0.85)),
+        );
+        if let Some(entry) = entry {
+            let line = inspect_hud_line(info_line(entry, view, app), app.inspect_zoom());
+            let baseline = hud.y + (hud.h - (text.ascent() - text.descent())) / 2.0 + text.ascent();
+            text.draw_text(
+                pm,
+                hud.x + 10.0 * scale,
+                baseline,
+                &line,
+                colors.foreground,
+                colors.highlight,
+                &[],
+                (hud.w - 20.0 * scale).max(0.0),
+            );
+        }
+    }
+    // Menu overlay is drawn last so it stays above the HUD and image.
+    draw_inspect_menu(text, pm, colors, scale, app, layout);
+}
+
+/// Draw the in-surface inspect context menu (when open) using the shared
+/// `hit::MenuLayout` geometry so drawing and hit-testing agree.
+fn draw_inspect_menu(
+    text: &mut TextRenderer,
+    pm: &mut PixmapMut,
+    colors: &Colors,
+    scale: f32,
+    app: &App,
+    layout: &FrameLayout,
+) {
+    let Some(menu) = &layout.menu else {
+        return;
+    };
+    let open = app.menu.as_ref();
+    let Some(context) = open else {
         return;
     };
     fill_round_rect(
         pm,
-        hud.x,
-        hud.y,
-        hud.w,
-        hud.h,
-        hud.h / 2.0,
-        sk_color(colors.selection_background.with_opacity(0.85)),
+        menu.rect.x,
+        menu.rect.y,
+        menu.rect.w,
+        menu.rect.h,
+        hit::MENU_RADIUS * scale,
+        sk_color(colors.background.with_opacity(1.0)),
     );
-    if let Some(entry) = entry {
-        let line = info_line(entry, view, app);
-        let baseline = hud.y + (hud.h - (text.ascent() - text.descent())) / 2.0 + text.ascent();
+    if let Some(path) = rounded_rect_path(
+        menu.rect.x + 0.5 * scale,
+        menu.rect.y + 0.5 * scale,
+        (menu.rect.w - 1.0 * scale).max(0.0),
+        (menu.rect.h - 1.0 * scale).max(0.0),
+        hit::MENU_RADIUS * scale,
+    ) {
+        pm.stroke_path(
+            &path,
+            &solid_paint(sk_color(colors.border)),
+            &Stroke {
+                width: (1.0 * scale).max(1.0),
+                ..Stroke::default()
+            },
+            Transform::identity(),
+            None,
+        );
+    }
+    let labels = app.menu_items();
+    let item_pad = 2.0 * scale;
+    let text_pad = hit::MENU_ITEM_PAD_X * scale;
+    let baseline_offset = (text.ascent() - text.descent()) / 2.0;
+    for (index, item) in menu.items.iter().enumerate() {
+        let label = labels.get(index).map(String::as_str).unwrap_or_default();
+        let selected = index == context.selected;
+        if selected {
+            fill_round_rect(
+                pm,
+                item.x + item_pad,
+                item.y + item_pad,
+                (item.w - 2.0 * item_pad).max(0.0),
+                (item.h - 2.0 * item_pad).max(0.0),
+                (hit::MENU_RADIUS - 2.0).max(0.0) * scale,
+                sk_color(colors.selection_background.with_opacity(0.9)),
+            );
+        }
+        let color = if selected {
+            colors.selection_foreground
+        } else {
+            colors.foreground
+        };
+        let baseline = item.y + item.h / 2.0 - baseline_offset + text.ascent();
         text.draw_text(
             pm,
-            hud.x + 10.0 * scale,
+            item.x + text_pad,
             baseline,
-            &line,
-            colors.foreground,
+            label,
+            color,
             colors.highlight,
             &[],
-            (hud.w - 20.0 * scale).max(0.0),
+            (item.w - 2.0 * text_pad).max(0.0),
         );
     }
 }
@@ -765,6 +943,31 @@ mod tests {
         assert_eq!(
             grid_hit_test(rect(), &m, (x, 20.0 + m.row_extent + 1.0), 0, 11),
             None
+        );
+    }
+
+    #[test]
+    fn inspect_hud_line_appends_zoom_percent_only_when_zoomed() {
+        use super::inspect_hud_line;
+        let base = "photo.png  |  1920×1080  |  2.4 MB".to_string();
+        // Fit shows the plain info line, unchanged.
+        assert_eq!(inspect_hud_line(base.clone(), 1.0), base);
+        // Sub-1.0 and NaN-ish values are treated as fit.
+        assert_eq!(inspect_hud_line(base.clone(), 0.5), base);
+        assert_eq!(inspect_hud_line(base.clone(), f32::NAN), base);
+        // Zoomed values append a rounded percentage.
+        assert_eq!(
+            inspect_hud_line(base.clone(), 1.25),
+            format!("{base}  |  125%")
+        );
+        assert_eq!(
+            inspect_hud_line(base.clone(), 8.0),
+            format!("{base}  |  800%")
+        );
+        // Percentage rounds to the nearest integer.
+        assert_eq!(
+            inspect_hud_line(base.clone(), 1.333),
+            format!("{base}  |  133%")
         );
     }
 }

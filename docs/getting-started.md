@@ -82,7 +82,7 @@ To use `images` as the default mode, set `default_mode = "images"` (or `"wallpap
 foto --show filebrowser
 ```
 
-The file browser starts in `[images] root`, or the first favorite, or the current directory. Directories are listed first, then images, then other files. A mouse click selects a row (in the grid it selects the clicked cell); use the arrow keys or click to select and then press `Enter` on a directory to open it. `Enter` on a file opens it with `xdg-open`. With an empty query, `Left` or `Backspace` goes to the parent directory. `Ctrl+H` toggles hidden files. `Space` opens the inspect view for images.
+The file browser starts in `[images] root`, or the first favorite, or the current directory. Directories are listed first, then images, then other files. A mouse click selects a row (in the grid it selects the clicked cell); clicking the same row or cell again within `[mouse] double_click_ms` (400 ms by default) opens it, like `Enter`. The mouse wheel scrolls the list, and the scrollbar can be dragged. With the keyboard, move with the arrow keys and press `Enter` on a directory to open it. `Enter` on a file opens it with `xdg-open`. With an empty query, `Left` or `Backspace` goes to the parent directory. `Ctrl+H` toggles hidden files. `Space` opens the inspect view for images.
 
 ## 6. Try a Rofi theme
 

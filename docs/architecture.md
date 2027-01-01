@@ -22,13 +22,15 @@ The current code targets wlroots-style compositors exposing `zwlr_layer_shell_v1
 | --- | --- |
 | `src/main.rs` | CLI dispatch, config/theme load, mode resolution, direct wallpaper apply, per-session mode loop and caching, dmenu stdin wiring, selection output and launch/wallpaper side effects, media setup. |
 | `src/cli.rs` | Flag/subcommand parsing for Rofi single-dash and Fuzzel double-dash forms, mode detection, `HELP`, direct-wallpaper-path rule. |
-| `src/config.rs` | TOML schema, resolved `Config` (layout, colors, matching, images, wallpaper, combi, script, custom, keymap, mode order), validation, per-mode layout resolution, Rofi theme application. |
+| `src/config.rs` | TOML schema, resolved `Config` (layout, colors, matching, images, mouse, wallpaper, combi, script, custom, keymap, mode order), validation, per-mode layout resolution, Rofi theme application. |
 | `src/kdl.rs` | KDL subset parser producing the same `ConfigFile` (`config-kdl` feature). |
 | `src/rasi.rs` | `.rasi` comment stripping, `@import`/`@theme` resolution, selector mapping, compiled cache (`rasi` feature). |
 | `src/entry.rs` | `ModeId`, `Entry`, `Action` (launch, open directory, wallpaper, window, dmenu), `MediaInfo`, `SortMode`, `CommandSpec`. |
 | `src/app.rs` | Mode-agnostic list state: filtering, sorting, navigation, grid/list movement, inspect/HUD, marks, acceptance, favorites, custom slots, script command. |
 | `src/matcher.rs` | Fuzzy, prefix, exact, and regex matching with highlight positions and smart-case. |
 | `src/keybind.rs` | Chord parsing, action names, default bindings, XKB keysym-to-key mapping. |
+| `src/hit.rs` | Shared frame geometry and hit-testing (`FrameLayout`, `Hit`, `hit_test`, grid and inspect geometry) consumed by rendering and pointer input. |
+| `src/pointer.rs` | Pure pointer state machine: click selection, double-click accept, hover, wheel viewport scroll, scrollbar drag, tab clicks, right-click/context-menu dispatch, cursor shapes. |
 | `src/desktop.rs`, `src/drun.rs` | `.desktop` parsing/localization and the cached application index with frecency bias. |
 | `src/run.rs` | Cached `$PATH` executable index. |
 | `src/ssh.rs` | Host extraction from `~/.ssh/config` and `known_hosts`. |
@@ -42,7 +44,7 @@ The current code targets wlroots-style compositors exposing `zwlr_layer_shell_v1
 | `src/media/session.rs` | Viewport-driven media state: grid thumbs, preview, icons, animation playback, failed/in-flight tracking. |
 | `src/media/sources.rs` | Image folder walking (symlink-loop safe), filebrowser listings, stdin image lists, entry construction. |
 | `src/media/icons.rs` | Icon-theme lookup and fallback (folders, MIME, executables). |
-| `src/ui.rs`, `src/ui_media.rs` | Layout geometry, CPU renderer (tiny-skia + fontdue), text, list/grid/inspect/preview drawing, grid hit-testing. |
+| `src/ui.rs`, `src/ui_media.rs` | Layout geometry, CPU renderer (tiny-skia + fontdue), text, list/grid/inspect/preview drawing. |
 | `src/text.rs` | Font loading with fallback and glyph atlas. |
 | `src/shm.rs` | Shared-memory buffer creation and mmap access. |
 | `src/wayland.rs` | Wayland globals, layer surface, event loop, input dispatch, rendering/commit/damage, script callbacks, dmenu streaming, window mode, focused output. |
@@ -82,9 +84,11 @@ Layout resolution happens in `build_mode_instance` via `Config::layout_for`: glo
 - `Tab`/`Shift+Tab` return `SwitchMode` when cycling is enabled.
 - `custom-N` in dmenu finishes with exit code `10 + N`; in browser modes it runs the slot detached and keeps the window open.
 - `accept`/`accept-terminal` in script mode go through the script custom-input logic.
-- Inspect-only actions (`inspect-up`, `inspect-down`, `inspect-hud`) fall through to text input when inspect is not active. In inspect, typing is consumed and only bound actions work.
+- Inspect-only actions (`inspect-up`, `inspect-down`, `inspect-hud`, `inspect-zoom-in`, `inspect-zoom-out`, `inspect-zoom-reset`, `inspect-pan-left`, `inspect-pan-right`, `inspect-pan-up`, `inspect-pan-down`) fall through to text input when inspect is not active. In inspect, typing is consumed and only bound actions work. Inspect zoom is clamped to 1x-8x in 1.25x steps; pan moves by 5% of the canvas; while the context menu is open only menu navigation (`up`/`down`), `accept`, `cancel`, and `context-menu` act and every other bound action is consumed.
 - `Backspace` with an empty query in `filebrowser` navigates to the parent. `Left` with an empty query does the same, but through the remappable `left` action in `App`.
-- Plain text inserts into the query (control characters are dropped). Pointer button 272 selects the row/cell under the cursor using shared geometry (grid cells, captions, gaps, preview pane, and scroll offset are respected; no double-click handler); wheel events move selection.
+- Plain text inserts into the query (control characters are dropped).
+- **Pointer.** The frame's `hit::FrameLayout` (built by the renderer from the same geometry it draws) is also the hit-test source: `hit::hit_test` maps the pointer position to a region, and `src/pointer.rs` turns pointer events into actions (`Select`, `Accept`, `ContextMenu`, `SwitchMode`, `ScrollRows`, `ScrollTo`, `Hover`, `EnterInspect`) that `wayland.rs` applies to `App`. Left-click selects the row or grid cell under the cursor; a second click on the same selectable row within `mouse.double_click_ms` (default 400 ms) accepts it through the same path as `Enter`. Gaps, the header, the input, the inspect HUD, and clipped rows select nothing. Hover highlights a selectable row at reduced opacity without changing selection; with `mouse.hover_select = true`, motion over a row selects it (outside inspect). In list and grid views the wheel accumulates partial scroll values into whole notches and scrolls the viewport by `mouse.wheel_rows` list rows (default 3) or `mouse.wheel_grid_rows` grid rows (default 1); scrolling clamps at the ends and moves the selection to the nearest visible selectable row only if it would leave the viewport. Pressing the scrollbar thumb drags it; pressing the track centers the thumb on the pointer and drags it. Clicking a visible mode tab switches to that mode when mode switching is enabled. Clicking the preview pane or its metadata strip enters inspect in browser modes when the selected entry is an image. Right-click dispatches the `context-menu` action: it opens the inspect context menu in inspect (anchored at the pointer, or centred when opened from the keyboard, clamped to the canvas) and is a no-op elsewhere. In inspect, the wheel zooms around the pointer over the image canvas (1x-8x), dragging pans a zoomed image, double-clicking the canvas resets to fit, and clicking the HUD toggles it. The in-surface menu offers Copy path, Open, Apply wallpaper, Add/Remove from favorites, Custom 1-19, and Close; Up/Down wrap, Enter activates, Esc or a click outside dismisses, and only Close leaves inspect. `[mouse]` settings live in `src/config.rs` and are parsed from KDL in `src/kdl.rs`.
+- **Cursor shapes.** When the compositor advertises `wp_cursor_shape_manager_v1`, pointer enter and hit changes request a shape through `wp_cursor_shape_device_v1::set_shape`: text over the input, pointer over tabs, rows, preview, preview metadata, HUD, and scrollbar, grab over the inspect canvas, grabbing while dragging the scrollbar, default elsewhere. Without the protocol (or before a pointer enter serial exists), no cursor is set.
 
 Key repeat is implemented by the runtime: a handled key schedules a repeat from the compositor's rate/delay, and repeats reuse the same input until release.
 

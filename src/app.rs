@@ -1,12 +1,14 @@
 //! Mode-agnostic list state, filtering, navigation and acceptance logic.
 
-use crate::config::{CommandTemplate, MouseConfig};
+use crate::config::{CommandTemplate, MouseConfig, WallpaperConfig};
 use crate::entry::{Action, CommandSpec, Entry, ModeId, SortMode};
+use crate::hit::{self, Rect};
 use crate::keybind::{Action as KeyAction, KeyMap};
 use crate::matcher::{CaseMode, MatchMode, QueryMatcher};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
+use std::time::Instant;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
@@ -80,7 +82,68 @@ pub enum Outcome {
     Accept(Selection),
     Navigate(PathBuf),
     Cancel,
+    InPlace(InPlaceAction),
 }
+
+/// Clipboard writer seam installed by the clipboard integration (P4-A).
+pub type ClipboardHook = Box<dyn Fn(&str) -> Result<(), String>>;
+
+/// One entry of the in-surface inspect context menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuItem {
+    CopyPath,
+    Open,
+    ApplyWallpaper,
+    ToggleFavorite,
+    Custom(u8),
+    Close,
+}
+
+/// Open inspect context menu state. `selected` indexes `items`; `anchor` is
+/// the buffer-pixel right-click position (`None` = keyboard-opened, centred
+/// on the inspect canvas by the layout).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContextMenu {
+    pub items: Vec<MenuItem>,
+    pub selected: usize,
+    pub anchor: Option<(f32, f32)>,
+}
+
+/// Menu actions executed in place by the window layer, keeping the window and
+/// inspect view open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InPlaceAction {
+    CopyPath(PathBuf),
+    Open(PathBuf),
+    ApplyWallpaper(PathBuf),
+    Custom(u8),
+}
+
+/// Inspect zoom/pan state. Effective values fall back to fit (`zoom = 1.0`,
+/// `pan = (0, 0)`) whenever the selection changed since the zoom was applied.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct InspectView {
+    pub zoom: f32,
+    /// Image-centre offset from the canvas centre, in buffer pixels.
+    pub pan: (f32, f32),
+    /// Row this zoom belongs to; a stale row means the view is at fit.
+    zoom_row: Option<usize>,
+    /// Last buffer-pixel pointer position while dragging a zoomed image.
+    pan_drag: Option<(f32, f32)>,
+    /// Last canvas press, used for double-click-to-fit detection.
+    last_canvas_click: Option<(Instant, (f32, f32))>,
+}
+
+/// Result of a left press on the inspect canvas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InspectPress {
+    DoubleClickReset,
+    DragStarted,
+}
+
+/// Buffer-pixel distance within which two canvas presses count as a double
+/// click for reset-to-fit.
+pub const INSPECT_DOUBLE_CLICK_SLOP: f32 = 6.0;
 
 pub struct App {
     pub mode: ModeId,
@@ -136,6 +199,18 @@ pub struct App {
     pub hovered: Option<usize>,
     /// Resolved pointer/mouse behaviour for this window.
     pub mouse: MouseConfig,
+    /// Open inspect context menu, if any.
+    pub menu: Option<ContextMenu>,
+    /// Inspect zoom/pan state (resets when leaving inspect or changing selection).
+    pub inspect_view: InspectView,
+    /// Clipboard writer seam; `None` until the clipboard integration installs it.
+    clipboard_hook: Option<ClipboardHook>,
+    /// Wallpaper config for in-place inspect menu actions.
+    wallpaper_config: Option<WallpaperConfig>,
+    /// Last inspect canvas rect + fitted image size seen by the renderer, used
+    /// by keyboard zoom/pan actions (which carry no geometry).
+    last_inspect_canvas: Rect,
+    last_inspect_fit: (f32, f32),
 }
 
 fn name_cmp(entries: &[Entry], a: usize, b: usize) -> Ordering {
@@ -275,6 +350,12 @@ impl App {
             lowercase_keys: Vec::new(),
             hovered: None,
             mouse: settings.mouse,
+            menu: None,
+            inspect_view: InspectView::default(),
+            clipboard_hook: None,
+            wallpaper_config: None,
+            last_inspect_canvas: Rect::default(),
+            last_inspect_fit: (0.0, 0.0),
         };
         app.lowercase_keys = app.entries.iter().map(|e| e.text.to_lowercase()).collect();
         app.recompute();
@@ -714,15 +795,373 @@ impl App {
     pub fn toggle_inspect(&mut self) {
         if self.supports_inspect() && self.selected_is_image() {
             self.inspect = !self.inspect;
+            if !self.inspect {
+                self.menu = None;
+                self.reset_inspect_view();
+            }
         }
     }
 
     pub fn exit_inspect(&mut self) {
         self.inspect = false;
+        self.menu = None;
+        self.reset_inspect_view();
     }
 
     pub fn toggle_hud(&mut self) {
         self.hud_visible = !self.hud_visible;
+    }
+
+    /// Install the clipboard writer used by the inspect menu's Copy path
+    /// action. Until this is called, copying reports "clipboard is not available".
+    pub fn set_clipboard_hook(&mut self, hook: ClipboardHook) {
+        self.clipboard_hook = Some(hook);
+    }
+
+    /// Copy `text` through the installed clipboard hook.
+    pub fn copy_text(&self, text: &str) -> Result<(), String> {
+        match &self.clipboard_hook {
+            Some(hook) => hook(text),
+            None => Err("clipboard is not available".to_string()),
+        }
+    }
+
+    /// Provide the wallpaper configuration used by in-place menu actions.
+    pub fn set_wallpaper_config(&mut self, config: WallpaperConfig) {
+        self.wallpaper_config = Some(config);
+    }
+
+    pub fn wallpaper_config(&self) -> Option<&WallpaperConfig> {
+        self.wallpaper_config.as_ref()
+    }
+
+    /// Whether the inspect context menu is currently open.
+    pub fn menu_open(&self) -> bool {
+        self.menu.is_some()
+    }
+
+    fn selected_media_path(&self) -> Option<PathBuf> {
+        self.selected_entry()
+            .and_then(|entry| entry.media.as_ref())
+            .map(|media| media.path.clone())
+    }
+
+    /// Build the context menu items for the current inspect image.
+    fn context_menu_items(&self) -> Vec<MenuItem> {
+        let mut items = vec![MenuItem::CopyPath, MenuItem::Open, MenuItem::ApplyWallpaper];
+        items.push(MenuItem::ToggleFavorite);
+        for slot in self.custom_actions.keys() {
+            items.push(MenuItem::Custom(*slot));
+        }
+        items.push(MenuItem::Close);
+        items
+    }
+
+    fn is_favorite_path(&self, path: &PathBuf) -> bool {
+        self.favorites.iter().any(|fav| fav == path)
+    }
+
+    /// Label of one menu item, reflecting the current favorite state.
+    pub fn menu_item_label(&self, item: MenuItem) -> String {
+        match item {
+            MenuItem::CopyPath => "Copy path".to_string(),
+            MenuItem::Open => "Open".to_string(),
+            MenuItem::ApplyWallpaper => "Apply wallpaper".to_string(),
+            MenuItem::ToggleFavorite => {
+                let is_favorite = self
+                    .selected_media_path()
+                    .is_some_and(|path| self.is_favorite_path(&path));
+                if is_favorite {
+                    "Remove from favorites".to_string()
+                } else {
+                    "Add to favorites".to_string()
+                }
+            }
+            MenuItem::Custom(slot) => format!("Custom {slot}"),
+            MenuItem::Close => "Close".to_string(),
+        }
+    }
+
+    /// Labels for the current context menu items, in display order (built
+    /// from current state even when the menu is closed).
+    pub fn menu_items(&self) -> Vec<String> {
+        self.context_menu_items()
+            .into_iter()
+            .map(|item| self.menu_item_label(item))
+            .collect()
+    }
+
+    /// Open the inspect context menu at `anchor` (buffer-pixel right-click
+    /// position), or centred when `None`. Returns false when inspect is not
+    /// active on an image.
+    pub fn open_context_menu(&mut self, anchor: Option<(f32, f32)>) -> bool {
+        if !self.inspect || !self.selected_is_image() {
+            return false;
+        }
+        let items = self.context_menu_items();
+        self.inspect_view.pan_drag = None;
+        self.inspect_view.last_canvas_click = None;
+        self.menu = Some(ContextMenu {
+            items,
+            selected: 0,
+            anchor,
+        });
+        true
+    }
+
+    pub fn close_context_menu(&mut self) {
+        self.menu = None;
+    }
+
+    /// Move the menu selection by `delta` with wrap-around.
+    pub fn menu_move(&mut self, delta: i32) {
+        let Some(menu) = self.menu.as_mut() else {
+            return;
+        };
+        let len = menu.items.len();
+        if len == 0 {
+            return;
+        }
+        let current = menu.selected.min(len - 1) as i64;
+        let next = (current + i64::from(delta)).rem_euclid(len as i64) as usize;
+        menu.selected = next;
+    }
+
+    /// Set the menu highlight (pointer hover feedback).
+    pub fn menu_set_selected(&mut self, index: usize) -> bool {
+        let Some(menu) = self.menu.as_mut() else {
+            return false;
+        };
+        if index >= menu.items.len() || menu.selected == index {
+            return false;
+        }
+        menu.selected = index;
+        true
+    }
+
+    pub fn menu_dismiss(&mut self) {
+        self.close_context_menu();
+    }
+
+    /// Activate the menu item at `index` (or the selected item when `None`).
+    /// The menu closes first; Close also exits inspect and resets zoom/pan.
+    /// Favorite toggles in memory and keeps inspect open.
+    pub fn menu_activate(&mut self, index: Option<usize>) -> Outcome {
+        let Some(menu) = self.menu.take() else {
+            return Outcome::Continue;
+        };
+        let chosen = index.unwrap_or(menu.selected);
+        let Some(item) = menu.items.get(chosen).copied() else {
+            return Outcome::Continue;
+        };
+        match item {
+            MenuItem::CopyPath => match self.selected_media_path() {
+                Some(path) => Outcome::InPlace(InPlaceAction::CopyPath(path)),
+                None => Outcome::Continue,
+            },
+            MenuItem::Open => match self.selected_media_path() {
+                Some(path) => Outcome::InPlace(InPlaceAction::Open(path)),
+                None => Outcome::Continue,
+            },
+            MenuItem::ApplyWallpaper => match self.selected_media_path() {
+                Some(path) => Outcome::InPlace(InPlaceAction::ApplyWallpaper(path)),
+                None => Outcome::Continue,
+            },
+            MenuItem::ToggleFavorite => {
+                if let Some(path) = self.selected_media_path() {
+                    if let Some(pos) = self.favorites.iter().position(|fav| fav == &path) {
+                        self.favorites.remove(pos);
+                    } else {
+                        self.favorites.push(path);
+                    }
+                }
+                Outcome::Continue
+            }
+            MenuItem::Custom(slot) => match self.selected_media_path() {
+                Some(path) => {
+                    let _ = path;
+                    Outcome::InPlace(InPlaceAction::Custom(slot))
+                }
+                None => Outcome::Continue,
+            },
+            MenuItem::Close => {
+                self.exit_inspect();
+                Outcome::Continue
+            }
+        }
+    }
+
+    // --- Inspect zoom / pan state ------------------------------------------
+
+    fn inspect_view_is_current(&self) -> bool {
+        self.inspect_view.zoom_row.is_some() && self.inspect_view.zoom_row == self.selected
+    }
+
+    /// Effective zoom factor (1.0 at fit, including after a selection change).
+    pub fn inspect_zoom(&self) -> f32 {
+        if self.inspect_view_is_current() {
+            hit::clamp_inspect_zoom(self.inspect_view.zoom)
+        } else {
+            hit::INSPECT_ZOOM_MIN
+        }
+    }
+
+    /// Effective pan offset from the canvas centre, in buffer pixels.
+    pub fn inspect_pan(&self) -> (f32, f32) {
+        if self.inspect_view_is_current() {
+            self.inspect_view.pan
+        } else {
+            (0.0, 0.0)
+        }
+    }
+
+    /// Drop any zoom/pan, drag and double-click state so the next inspect view
+    /// starts at fit. Called when leaving inspect.
+    pub fn reset_inspect_view(&mut self) {
+        self.inspect_view = InspectView::default();
+    }
+
+    /// Record the inspect canvas rect and fitted image size so keyboard zoom
+    /// and pan actions (which carry no geometry) can reuse the current frame's
+    /// layout. Called by the renderer/pointer layer.
+    pub fn set_inspect_geometry(&mut self, canvas: Rect, fit: (f32, f32)) {
+        self.last_inspect_canvas = canvas;
+        self.last_inspect_fit = fit;
+    }
+
+    fn inspect_canvas_hint(&self) -> Rect {
+        self.last_inspect_canvas
+    }
+
+    fn inspect_fit_hint(&self) -> (f32, f32) {
+        self.last_inspect_fit
+    }
+
+    /// Reset the current image's zoom/pan to fit without leaving inspect.
+    pub fn reset_inspect_zoom(&mut self) {
+        let row = self.selected;
+        self.inspect_view = InspectView {
+            zoom_row: row,
+            ..InspectView::default()
+        };
+    }
+
+    fn store_inspect_view(&mut self, zoom: f32, pan: (f32, f32)) {
+        let row = self.selected;
+        self.inspect_view.zoom = zoom;
+        self.inspect_view.pan = pan;
+        self.inspect_view.zoom_row = row;
+    }
+
+    /// Zoom by `notches` (positive = zoom in) anchored at `pointer` (buffer px);
+    /// `canvas` and `fit` are the inspect canvas rect and fitted image size.
+    pub fn inspect_wheel(
+        &mut self,
+        notches: f32,
+        pointer: (f32, f32),
+        canvas: Rect,
+        fit: (f32, f32),
+    ) {
+        if !self.inspect || !notches.is_finite() || notches == 0.0 {
+            return;
+        }
+        let zoom = self.inspect_zoom();
+        let pan = self.inspect_pan();
+        let new_zoom = hit::clamp_inspect_zoom(zoom * hit::INSPECT_ZOOM_STEP.powf(notches));
+        let anchor = (
+            pointer.0 - canvas.x - canvas.w / 2.0,
+            pointer.1 - canvas.y - canvas.h / 2.0,
+        );
+        let (zoom, pan) =
+            hit::zoom_inspect_at(zoom, pan, new_zoom, anchor, fit, (canvas.w, canvas.h));
+        self.store_inspect_view(zoom, pan);
+    }
+
+    /// Zoom anchored at the canvas centre (keyboard fallback).
+    pub fn inspect_zoom_by(&mut self, notches: f32, canvas: Rect, fit: (f32, f32)) {
+        let centre = (canvas.x + canvas.w / 2.0, canvas.y + canvas.h / 2.0);
+        self.inspect_wheel(notches, centre, canvas, fit);
+    }
+
+    /// Pan the zoomed image by `(dx, dy)` buffer pixels (keyboard pan).
+    pub fn inspect_pan_by(&mut self, dx: f32, dy: f32, fit: (f32, f32), canvas: Rect) {
+        if !self.inspect || self.inspect_zoom() <= hit::INSPECT_ZOOM_MIN {
+            return;
+        }
+        let zoom = self.inspect_zoom();
+        let pan = self.inspect_pan();
+        let pan = hit::clamp_inspect_pan((pan.0 + dx, pan.1 + dy), zoom, fit, (canvas.w, canvas.h));
+        self.store_inspect_view(zoom, pan);
+    }
+
+    /// Handle a left press on the inspect canvas: a second press within
+    /// `double_click_ms` near the previous press resets to fit; otherwise it
+    /// starts a pan drag. `slop` is the max buffer-pixel distance for a double
+    /// click.
+    pub fn inspect_pointer_press(
+        &mut self,
+        pos: (f32, f32),
+        now: Instant,
+        canvas: Rect,
+        fit: (f32, f32),
+        double_click_ms: u64,
+        slop: f32,
+    ) -> InspectPress {
+        let double = self
+            .inspect_view
+            .last_canvas_click
+            .is_some_and(|(last, last_pos)| {
+                now.saturating_duration_since(last)
+                    <= std::time::Duration::from_millis(double_click_ms)
+                    && (pos.0 - last_pos.0).abs() <= slop
+                    && (pos.1 - last_pos.1).abs() <= slop
+            });
+        if double {
+            self.inspect_view.last_canvas_click = None;
+            self.inspect_view.pan_drag = None;
+            self.reset_inspect_zoom();
+            return InspectPress::DoubleClickReset;
+        }
+        self.inspect_view.last_canvas_click = Some((now, pos));
+        self.inspect_view.pan_drag = Some(pos);
+        let _ = (canvas, fit);
+        InspectPress::DragStarted
+    }
+
+    /// Update an in-progress pan drag. Returns true when the pan changed.
+    pub fn inspect_pointer_motion(
+        &mut self,
+        pos: (f32, f32),
+        canvas: Rect,
+        fit: (f32, f32),
+    ) -> bool {
+        let Some(last) = self.inspect_view.pan_drag else {
+            return false;
+        };
+        if !self.inspect || self.inspect_zoom() <= hit::INSPECT_ZOOM_MIN {
+            self.inspect_view.pan_drag = Some(pos);
+            return false;
+        }
+        let zoom = self.inspect_zoom();
+        let pan = self.inspect_pan();
+        let wanted = (pan.0 + pos.0 - last.0, pan.1 + pos.1 - last.1);
+        let clamped = hit::clamp_inspect_pan(wanted, zoom, fit, (canvas.w, canvas.h));
+        self.inspect_view.pan_drag = Some(pos);
+        if clamped != pan {
+            self.store_inspect_view(zoom, clamped);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn inspect_pointer_release(&mut self) {
+        self.inspect_view.pan_drag = None;
+    }
+
+    /// Whether a pan drag is currently in progress (Grabbing cursor).
+    pub fn inspect_pan_active(&self) -> bool {
+        self.inspect_view.pan_drag.is_some()
     }
 
     /// Show or hide dotfiles in the filebrowser without reloading the window.
@@ -1098,6 +1537,24 @@ impl App {
 
     pub fn handle_action(&mut self, action: KeyAction) -> Outcome {
         if self.inspect {
+            if self.menu.is_some() {
+                return match action {
+                    KeyAction::Up => {
+                        self.menu_move(-1);
+                        Outcome::Continue
+                    }
+                    KeyAction::Down => {
+                        self.menu_move(1);
+                        Outcome::Continue
+                    }
+                    KeyAction::Accept => self.menu_activate(None),
+                    KeyAction::Cancel | KeyAction::ContextMenu => {
+                        self.menu_dismiss();
+                        Outcome::Continue
+                    }
+                    _ => Outcome::Continue,
+                };
+            }
             if let Some(outcome) = self.navigation_action(action) {
                 return outcome;
             }
@@ -1115,9 +1572,44 @@ impl App {
                     Outcome::Continue
                 }
                 KeyAction::AcceptTerminal => self.accept_terminal_action(),
-                KeyAction::ContextMenu => Outcome::Continue,
+                KeyAction::ContextMenu => {
+                    self.open_context_menu(None);
+                    Outcome::Continue
+                }
+                KeyAction::InspectZoomIn => {
+                    self.inspect_zoom_by(1.0, self.inspect_canvas_hint(), self.inspect_fit_hint());
+                    Outcome::Continue
+                }
+                KeyAction::InspectZoomOut => {
+                    self.inspect_zoom_by(-1.0, self.inspect_canvas_hint(), self.inspect_fit_hint());
+                    Outcome::Continue
+                }
+                KeyAction::InspectZoomReset => {
+                    self.reset_inspect_zoom();
+                    Outcome::Continue
+                }
+                KeyAction::InspectPanLeft => {
+                    let (canvas, fit) = (self.inspect_canvas_hint(), self.inspect_fit_hint());
+                    self.inspect_pan_by(-canvas.w * 0.05, 0.0, fit, canvas);
+                    Outcome::Continue
+                }
+                KeyAction::InspectPanRight => {
+                    let (canvas, fit) = (self.inspect_canvas_hint(), self.inspect_fit_hint());
+                    self.inspect_pan_by(canvas.w * 0.05, 0.0, fit, canvas);
+                    Outcome::Continue
+                }
+                KeyAction::InspectPanUp => {
+                    let (canvas, fit) = (self.inspect_canvas_hint(), self.inspect_fit_hint());
+                    self.inspect_pan_by(0.0, -canvas.h * 0.05, fit, canvas);
+                    Outcome::Continue
+                }
+                KeyAction::InspectPanDown => {
+                    let (canvas, fit) = (self.inspect_canvas_hint(), self.inspect_fit_hint());
+                    self.inspect_pan_by(0.0, canvas.h * 0.05, fit, canvas);
+                    Outcome::Continue
+                }
                 KeyAction::Cancel | KeyAction::Inspect => {
-                    self.inspect = false;
+                    self.exit_inspect();
                     Outcome::Continue
                 }
                 _ => Outcome::Continue,
@@ -1153,7 +1645,8 @@ impl App {
                 Outcome::Continue
             }
             KeyAction::ModeNext | KeyAction::ModePrev | KeyAction::Custom(_) => Outcome::Continue,
-            // Right-click / Menu key: P2-C opens the inspect context menu here.
+            // Right-click / Menu key opens the inspect context menu only when
+            // inspect is active on an image (handled in the inspect branch).
             KeyAction::ContextMenu => Outcome::Continue,
             // Navigation actions were already handled by `navigation_action`.
             _ => Outcome::Continue,
@@ -2062,5 +2555,485 @@ mod tests {
         assert!(app.rows.is_empty());
         assert!(app.clear_input());
         assert_eq!(row_texts(&app), vec!["b.png"]);
+    }
+
+    // --- P2-C inspect context menu / zoom / pan tests -------------------
+
+    fn menu_app() -> App {
+        let mut app = images_app(vec![
+            media_entry("a.png", 10, Some(100), false),
+            media_entry("b.png", 20, Some(200), false),
+        ]);
+        app.set_favorites(vec![PathBuf::from("a.png")]);
+        let mut actions = BTreeMap::new();
+        actions.insert(1, CommandTemplate::Shell("echo one {path}".to_string()));
+        actions.insert(3, CommandTemplate::Shell("echo three {path}".to_string()));
+        app.set_custom_actions(actions);
+        app
+    }
+
+    fn labels(app: &App) -> Vec<String> {
+        app.menu_items()
+    }
+
+    #[test]
+    fn context_menu_requires_inspect_and_image() {
+        let mut app = menu_app();
+        // Not inspecting yet.
+        assert!(!app.open_context_menu(None));
+        assert!(!app.menu_open());
+        app.handle_action(KeyAction::Inspect);
+        assert!(app.inspect_active());
+        assert!(app.open_context_menu(Some((120.0, 80.0))));
+        let menu = app.menu.as_ref().expect("menu open");
+        assert_eq!(menu.selected, 0);
+        assert_eq!(menu.anchor, Some((120.0, 80.0)));
+        assert_eq!(
+            menu.items,
+            vec![
+                MenuItem::CopyPath,
+                MenuItem::Open,
+                MenuItem::ApplyWallpaper,
+                MenuItem::ToggleFavorite,
+                MenuItem::Custom(1),
+                MenuItem::Custom(3),
+                MenuItem::Close,
+            ]
+        );
+        // The HUD toggle and inspect state stay put while the menu opens.
+        assert!(app.inspect_active());
+        assert!(app.hud_visible);
+    }
+
+    #[test]
+    fn context_menu_items_follow_favorites_and_custom_slots() {
+        let mut app = menu_app();
+        app.handle_action(KeyAction::Inspect);
+        // Selected entry is a.png, which is already a favorite.
+        assert_eq!(
+            labels(&app),
+            vec![
+                "Copy path",
+                "Open",
+                "Apply wallpaper",
+                "Remove from favorites",
+                "Custom 1",
+                "Custom 3",
+                "Close",
+            ]
+        );
+        app.handle_action(KeyAction::Down);
+        assert_eq!(
+            labels(&app),
+            vec![
+                "Copy path",
+                "Open",
+                "Apply wallpaper",
+                "Add to favorites",
+                "Custom 1",
+                "Custom 3",
+                "Close",
+            ]
+        );
+        app.set_custom_actions(BTreeMap::new());
+        assert_eq!(
+            labels(&app),
+            vec![
+                "Copy path",
+                "Open",
+                "Apply wallpaper",
+                "Add to favorites",
+                "Close",
+            ]
+        );
+    }
+
+    #[test]
+    fn context_menu_move_wraps_and_ignores_other_actions() {
+        let mut app = menu_app();
+        app.handle_action(KeyAction::Inspect);
+        assert!(app.open_context_menu(None));
+        let len = app.menu.as_ref().unwrap().items.len();
+        assert_eq!(app.menu.as_ref().unwrap().selected, 0);
+        app.menu_move(-1);
+        assert_eq!(app.menu.as_ref().unwrap().selected, len - 1);
+        app.menu_move(1);
+        assert_eq!(app.menu.as_ref().unwrap().selected, 0);
+        app.menu_move(1);
+        assert_eq!(app.menu.as_ref().unwrap().selected, 1);
+
+        // Up/Down/Home/End act on the menu, not on the file selection.
+        let selected_before = app.selected;
+        assert_eq!(app.handle_action(KeyAction::Up), Outcome::Continue);
+        assert_eq!(app.menu.as_ref().unwrap().selected, 0);
+        assert_eq!(app.handle_action(KeyAction::Down), Outcome::Continue);
+        assert_eq!(app.menu.as_ref().unwrap().selected, 1);
+        assert_eq!(app.handle_action(KeyAction::PageDown), Outcome::Continue);
+        assert_eq!(app.handle_action(KeyAction::InspectHud), Outcome::Continue);
+        assert_eq!(app.handle_action(KeyAction::Inspect), Outcome::Continue);
+        assert_eq!(app.handle_action(KeyAction::Cancel), Outcome::Continue);
+        // Cancel dismissed the menu but kept inspect and the selection.
+        assert!(!app.menu_open());
+        assert!(app.inspect_active());
+        assert_eq!(app.selected, selected_before);
+        assert!(app.hud_visible);
+    }
+
+    #[test]
+    fn context_menu_context_menu_action_toggles_closed_and_open() {
+        let mut app = menu_app();
+        app.handle_action(KeyAction::Inspect);
+        assert_eq!(app.handle_action(KeyAction::ContextMenu), Outcome::Continue);
+        assert!(app.menu_open());
+        assert_eq!(app.menu.as_ref().unwrap().anchor, None);
+        assert_eq!(app.handle_action(KeyAction::ContextMenu), Outcome::Continue);
+        assert!(!app.menu_open());
+        assert!(app.inspect_active());
+        // The same key stays a no-op outside inspect.
+        app.handle_action(KeyAction::Cancel);
+        assert!(!app.inspect_active());
+        assert_eq!(app.handle_action(KeyAction::ContextMenu), Outcome::Continue);
+        assert!(!app.menu_open());
+    }
+
+    #[test]
+    fn context_menu_activate_returns_in_place_actions() {
+        let mut app = menu_app();
+        app.handle_action(KeyAction::Inspect);
+        assert!(app.open_context_menu(None));
+        // Selected item is Copy path.
+        assert_eq!(
+            app.menu_activate(None),
+            Outcome::InPlace(InPlaceAction::CopyPath(PathBuf::from("a.png")))
+        );
+        assert!(!app.menu_open());
+        assert!(app.inspect_active());
+
+        assert!(app.open_context_menu(None));
+        // Index 1 = Open.
+        assert_eq!(
+            app.menu_activate(Some(1)),
+            Outcome::InPlace(InPlaceAction::Open(PathBuf::from("a.png")))
+        );
+        assert!(!app.menu_open());
+        assert!(app.inspect_active());
+
+        assert!(app.open_context_menu(None));
+        // Index 2 = Apply wallpaper.
+        assert_eq!(
+            app.menu_activate(Some(2)),
+            Outcome::InPlace(InPlaceAction::ApplyWallpaper(PathBuf::from("a.png")))
+        );
+        assert!(!app.menu_open());
+        assert!(app.inspect_active());
+
+        assert!(app.open_context_menu(None));
+        // Index 3 is the favorite toggle; Custom slots follow: index 4 is
+        // Custom 1, index 5 is Custom 3.
+        assert_eq!(app.menu_activate(Some(3)), Outcome::Continue);
+        assert!(app.open_context_menu(None));
+        assert_eq!(
+            app.menu_activate(Some(4)),
+            Outcome::InPlace(InPlaceAction::Custom(1))
+        );
+        assert!(app.open_context_menu(None));
+        assert_eq!(
+            app.menu_activate(Some(5)),
+            Outcome::InPlace(InPlaceAction::Custom(3))
+        );
+        // Out-of-range activation closes the menu and continues.
+        assert!(app.open_context_menu(None));
+        assert_eq!(app.menu_activate(Some(99)), Outcome::Continue);
+        assert!(!app.menu_open());
+        assert!(app.inspect_active());
+    }
+
+    #[test]
+    fn context_menu_toggle_favorite_adds_then_removes() {
+        let mut app = menu_app();
+        app.handle_action(KeyAction::Inspect);
+        app.handle_action(KeyAction::Down); // b.png, not a favorite
+        assert_eq!(labels(&app)[3], "Add to favorites");
+        assert!(app.open_context_menu(None));
+        assert_eq!(app.menu_activate(Some(3)), Outcome::Continue);
+        assert!(!app.menu_open());
+        assert!(app.inspect_active());
+        assert!(app.favorites.contains(&PathBuf::from("b.png")));
+        // Only one copy is added, and the label flips to Remove.
+        assert!(app.open_context_menu(None));
+        assert_eq!(labels(&app)[3], "Remove from favorites");
+        assert_eq!(app.menu_activate(Some(3)), Outcome::Continue);
+        assert!(!app.favorites.contains(&PathBuf::from("b.png")));
+        assert_eq!(labels(&app)[3], "Add to favorites");
+        assert!(app.inspect_active());
+    }
+
+    #[test]
+    fn context_menu_close_exits_inspect_and_resets_zoom() {
+        let mut app = menu_app();
+        app.handle_action(KeyAction::Inspect);
+        let canvas = Rect::from_xywh(10.0, 10.0, 780.0, 553.4);
+        let fit = (400.0, 300.0);
+        app.inspect_wheel(1.0, (400.0, 300.0), canvas, fit);
+        assert!(app.inspect_zoom() > 1.0);
+        assert!(app.open_context_menu(None));
+        let close = app.menu.as_ref().unwrap().items.len() - 1;
+        assert_eq!(app.menu_activate(Some(close)), Outcome::Continue);
+        assert!(!app.inspect_active());
+        assert!(!app.menu_open());
+        assert_eq!(app.inspect_zoom(), 1.0);
+        assert_eq!(app.inspect_pan(), (0.0, 0.0));
+        // Re-entering starts at fit.
+        app.handle_action(KeyAction::Inspect);
+        assert!(app.inspect_active());
+        assert_eq!(app.inspect_zoom(), 1.0);
+        assert_eq!(app.inspect_pan(), (0.0, 0.0));
+    }
+
+    #[test]
+    fn leaving_inspect_clears_menu_and_zoom() {
+        let mut app = menu_app();
+        app.handle_action(KeyAction::Inspect);
+        let canvas = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        let fit = (400.0, 300.0);
+        app.inspect_wheel(2.0, (400.0, 300.0), canvas, fit);
+        assert!(app.open_context_menu(None));
+        // Esc with the menu open dismisses only the menu.
+        app.handle_action(KeyAction::Cancel);
+        assert!(!app.menu_open());
+        assert!(app.inspect_active());
+        // A second Esc leaves inspect and resets zoom/pan.
+        app.handle_action(KeyAction::Cancel);
+        assert!(!app.inspect_active());
+        assert!(!app.menu_open());
+        assert_eq!(app.inspect_zoom(), 1.0);
+        // Esc exits inspect first when the menu is closed.
+        app.handle_action(KeyAction::Inspect);
+        app.handle_action(KeyAction::Cancel);
+        assert!(!app.inspect_active());
+    }
+
+    #[test]
+    fn inspect_wheel_clamps_and_anchors_at_pointer() {
+        let mut app = menu_app();
+        app.handle_action(KeyAction::Inspect);
+        let canvas = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        // Fill the canvas at fit so zooming past 1.0 immediately overshoots it
+        // and pan clamps actually engage.
+        let fit = (800.0, 600.0);
+        assert_eq!(app.inspect_zoom(), 1.0);
+        assert_eq!(app.inspect_pan(), (0.0, 0.0));
+        // Wheel up (positive notches) zooms in by 1.25x, centre anchored.
+        app.inspect_wheel(1.0, (400.0, 300.0), canvas, fit);
+        assert!((app.inspect_zoom() - 1.25).abs() < 1e-4);
+        assert_eq!(app.inspect_pan(), (0.0, 0.0));
+        // Zooming at an off-centre cursor keeps the image point under it fixed.
+        let before = app.inspect_pan();
+        let pointer = (500.0, 350.0);
+        app.inspect_wheel(1.0, pointer, canvas, fit);
+        let anchor = (pointer.0 - canvas.w / 2.0, pointer.1 - canvas.h / 2.0);
+        let after = app.inspect_pan();
+        let ratio = app.inspect_zoom() / 1.25;
+        assert!((anchor.0 - after.0 - (anchor.0 - before.0) * ratio).abs() < 1e-3);
+        assert!((anchor.1 - after.1 - (anchor.1 - before.1) * ratio).abs() < 1e-3);
+        // Clamp at the 8x cap.
+        app.inspect_wheel(100.0, (400.0, 300.0), canvas, fit);
+        assert_eq!(app.inspect_zoom(), hit::INSPECT_ZOOM_MAX);
+        // Wheel down clamps at fit and clears pan.
+        app.inspect_wheel(-100.0, (100.0, 100.0), canvas, fit);
+        assert_eq!(app.inspect_zoom(), 1.0);
+        assert_eq!(app.inspect_pan(), (0.0, 0.0));
+        // Zero or non-finite notches are ignored.
+        app.inspect_wheel(0.0, (400.0, 300.0), canvas, fit);
+        app.inspect_wheel(f32::NAN, (400.0, 300.0), canvas, fit);
+        assert_eq!(app.inspect_zoom(), 1.0);
+    }
+
+    #[test]
+    fn inspect_zoom_by_keyboard_uses_canvas_centre() {
+        let mut app = menu_app();
+        app.handle_action(KeyAction::Inspect);
+        app.set_inspect_geometry(Rect::from_xywh(0.0, 0.0, 800.0, 600.0), (400.0, 300.0));
+        app.handle_action(KeyAction::InspectZoomIn);
+        assert!((app.inspect_zoom() - 1.25).abs() < 1e-4);
+        assert_eq!(app.inspect_pan(), (0.0, 0.0));
+        app.handle_action(KeyAction::InspectZoomIn);
+        assert!((app.inspect_zoom() - 1.5625).abs() < 1e-4);
+        app.handle_action(KeyAction::InspectZoomOut);
+        assert!((app.inspect_zoom() - 1.25).abs() < 1e-4);
+        app.handle_action(KeyAction::InspectZoomReset);
+        assert_eq!(app.inspect_zoom(), 1.0);
+        assert_eq!(app.inspect_pan(), (0.0, 0.0));
+    }
+
+    #[test]
+    fn inspect_keyboard_pan_clamps_and_requires_zoom() {
+        let mut app = menu_app();
+        app.handle_action(KeyAction::Inspect);
+        let canvas = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        let fit = (400.0, 300.0);
+        app.set_inspect_geometry(canvas, fit);
+        // Panning at fit is a no-op.
+        app.inspect_pan_by(50.0, 0.0, fit, canvas);
+        assert_eq!(app.inspect_pan(), (0.0, 0.0));
+        // Zoom to 2x: image is 800x600, exactly the canvas, so pan stays 0.
+        app.inspect_wheel(4.0, (400.0, 300.0), canvas, fit);
+        assert!(app.inspect_zoom() > 2.0);
+        // Pan via bounds: at 2.5x fit 400x300 -> 1000x750, slack 100/75.
+        app.inspect_wheel(-4.0, (400.0, 300.0), canvas, fit);
+        app.inspect_wheel(4.0, (400.0, 300.0), canvas, fit);
+        let zoom = app.inspect_zoom();
+        let max_x = ((fit.0 * zoom - canvas.w) / 2.0).max(0.0);
+        let max_y = ((fit.1 * zoom - canvas.h) / 2.0).max(0.0);
+        // Huge pan clamps to the slack on both axes.
+        app.inspect_pan_by(10_000.0, -10_000.0, fit, canvas);
+        assert_eq!(app.inspect_pan(), (max_x, -max_y));
+        app.inspect_pan_by(-20_000.0, 20_000.0, fit, canvas);
+        assert_eq!(app.inspect_pan(), (-max_x, max_y));
+        // 5% of canvas per keyboard pan press (zoom enough that both axes
+        // have slack to pan into).
+        app.handle_action(KeyAction::InspectZoomReset);
+        app.inspect_wheel(4.0, (400.0, 300.0), canvas, fit);
+        let before = app.inspect_pan();
+        app.handle_action(KeyAction::InspectPanRight);
+        let after = app.inspect_pan();
+        let max_x = ((fit.0 * app.inspect_zoom() - canvas.w) / 2.0).max(0.0);
+        assert!((after.0 - (before.0 + canvas.w * 0.05).min(max_x)).abs() < 1e-3);
+        app.handle_action(KeyAction::InspectPanDown);
+        let max_y = ((fit.1 * app.inspect_zoom() - canvas.h) / 2.0).max(0.0);
+        assert!((app.inspect_pan().1 - (canvas.h * 0.05).min(max_y)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn inspect_pointer_press_double_click_resets_to_fit() {
+        let mut app = menu_app();
+        app.handle_action(KeyAction::Inspect);
+        let canvas = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        let fit = (400.0, 300.0);
+        let now = Instant::now();
+        app.inspect_wheel(2.0, (400.0, 300.0), canvas, fit);
+        assert!(app.inspect_zoom() > 1.0);
+        let press = app.inspect_pointer_press((300.0, 200.0), now, canvas, fit, 400, 8.0);
+        assert_eq!(press, InspectPress::DragStarted);
+        assert!(app.inspect_pan_active());
+        // A second press within the interval and slop resets to fit.
+        let press = app.inspect_pointer_press((302.0, 203.0), now, canvas, fit, 400, 8.0);
+        assert_eq!(press, InspectPress::DoubleClickReset);
+        assert_eq!(app.inspect_zoom(), 1.0);
+        assert_eq!(app.inspect_pan(), (0.0, 0.0));
+        assert!(!app.inspect_pan_active());
+        // Far apart presses do not count as a double click.
+        let press = app.inspect_pointer_press((300.0, 200.0), now, canvas, fit, 400, 8.0);
+        assert_eq!(press, InspectPress::DragStarted);
+        let press = app.inspect_pointer_press((400.0, 200.0), now, canvas, fit, 400, 8.0);
+        assert_eq!(press, InspectPress::DragStarted);
+        // Too late: a press after the interval drags instead of resetting.
+        let later = now + std::time::Duration::from_millis(500);
+        app.inspect_pointer_release();
+        let press = app.inspect_pointer_press((300.0, 200.0), later, canvas, fit, 400, 8.0);
+        assert_eq!(press, InspectPress::DragStarted);
+    }
+
+    #[test]
+    fn inspect_pointer_motion_pans_and_clamps() {
+        let mut app = menu_app();
+        app.handle_action(KeyAction::Inspect);
+        let canvas = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        let fit = (400.0, 300.0);
+        let now = Instant::now();
+        let later = now + std::time::Duration::from_millis(500);
+        // Panning at fit does nothing.
+        app.inspect_pointer_press((300.0, 200.0), now, canvas, fit, 400, 8.0);
+        assert!(!app.inspect_pointer_motion((350.0, 250.0), canvas, fit));
+        app.inspect_pointer_release();
+        // Zoom in, then drag right/down.
+        app.inspect_wheel(4.0, (400.0, 300.0), canvas, fit);
+        let zoom = app.inspect_zoom();
+        app.inspect_pointer_press((300.0, 200.0), later, canvas, fit, 400, 8.0);
+        assert!(app.inspect_pointer_motion((350.0, 250.0), canvas, fit));
+        let max_x = ((fit.0 * zoom - canvas.w) / 2.0).max(0.0);
+        let max_y = ((fit.1 * zoom - canvas.h) / 2.0).max(0.0);
+        assert_eq!(app.inspect_pan(), (50.0f32.min(max_x), 50.0f32.min(max_y)));
+        // Motion continues from the last pointer position.
+        let before = app.inspect_pan();
+        assert!(app.inspect_pointer_motion((360.0, 260.0), canvas, fit));
+        assert_eq!(
+            app.inspect_pan(),
+            ((before.0 + 10.0).min(max_x), (before.1 + 10.0).min(max_y))
+        );
+        // Extreme motion clamps to the slack.
+        app.inspect_pointer_motion((10_000.0, 10_000.0), canvas, fit);
+        assert_eq!(app.inspect_pan(), (max_x, max_y));
+        // Release ends motion; further motion is ignored.
+        app.inspect_pointer_release();
+        assert!(!app.inspect_pan_active());
+        assert!(!app.inspect_pointer_motion((100.0, 100.0), canvas, fit));
+        assert_eq!(app.inspect_pan(), (max_x, max_y));
+    }
+
+    #[test]
+    fn inspect_zoom_resets_when_selection_changes() {
+        let mut app = menu_app();
+        app.handle_action(KeyAction::Inspect);
+        let canvas = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        let fit = (400.0, 300.0);
+        app.inspect_wheel(2.0, (400.0, 300.0), canvas, fit);
+        assert!(app.inspect_zoom() > 1.0);
+        // Moving to another image invalidates the stored zoom.
+        app.handle_action(KeyAction::Down);
+        assert_eq!(app.inspect_zoom(), 1.0);
+        assert_eq!(app.inspect_pan(), (0.0, 0.0));
+        // Zooming the new image starts fresh at 1.25x.
+        app.inspect_wheel(1.0, (400.0, 300.0), canvas, fit);
+        assert!((app.inspect_zoom() - 1.25).abs() < 1e-4);
+        app.handle_action(KeyAction::Up);
+        assert_eq!(app.inspect_zoom(), 1.0);
+    }
+
+    #[test]
+    fn copy_text_uses_the_clipboard_hook_when_installed() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let mut app = menu_app();
+        // No hook yet: a clear error, not a panic.
+        assert_eq!(
+            app.copy_text("a.png"),
+            Err("clipboard is not available".into())
+        );
+        let seen = Rc::new(RefCell::new(Vec::<String>::new()));
+        let recorder = Rc::clone(&seen);
+        app.set_clipboard_hook(Box::new(move |text: &str| {
+            recorder.borrow_mut().push(text.to_string());
+            Ok(())
+        }));
+        app.handle_action(KeyAction::Inspect);
+        assert!(app.open_context_menu(None));
+        assert_eq!(
+            app.menu_activate(Some(0)),
+            Outcome::InPlace(InPlaceAction::CopyPath(PathBuf::from("a.png")))
+        );
+        // The action carries the path; the hook receives the payload.
+        assert_eq!(app.copy_text("a.png"), Ok(()));
+        assert_eq!(*seen.borrow(), vec!["a.png".to_string()]);
+        // A hook error is reported verbatim.
+        app.set_clipboard_hook(Box::new(|_| Err("no display".into())));
+        assert_eq!(app.copy_text("a.png"), Err("no display".into()));
+    }
+
+    #[test]
+    fn menu_actions_pause_selection_changes_but_not_inspect_navigation() {
+        let mut app = menu_app();
+        app.handle_action(KeyAction::Inspect);
+        app.handle_action(KeyAction::Down);
+        assert_eq!(app.selected_entry().unwrap().text, "b.png");
+        assert!(app.open_context_menu(None));
+        // InspectUp/InspectDown do not move the file selection while open.
+        assert_eq!(app.handle_action(KeyAction::InspectUp), Outcome::Continue);
+        assert_eq!(app.handle_action(KeyAction::InspectDown), Outcome::Continue);
+        assert_eq!(app.selected_entry().unwrap().text, "b.png");
+        // Dismissing restores normal inspect navigation.
+        app.menu_dismiss();
+        app.handle_action(KeyAction::InspectUp);
+        assert_eq!(app.selected_entry().unwrap().text, "a.png");
     }
 }

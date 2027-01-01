@@ -55,6 +55,13 @@ images {
     aspect "1:1"
 }
 
+mouse {
+    hover_select false
+    double_click_ms 400
+    wheel_rows 3
+    wheel_grid_rows 1
+}
+
 keybindings {
     up "Up" "ctrl+p" "ctrl+k"
     accept "Enter"
@@ -184,6 +191,28 @@ Row metadata from dmenu and script modes (`meta`) is matched as extra searchable
 
 Image discovery skips hidden entries, deduplicates files reached through symlinks, and skips symlink loops by tracking canonical directories. Supported formats and codec features are listed in the [compatibility reference](COMPATIBILITY.md#image-formats).
 
+## `[mouse]`
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `hover_select` | bool | `false` | Move the selection to the row under the pointer as it moves over selectable rows (outside inspect). When `false`, hover only highlights the row and does not change the selection. |
+| `double_click_ms` | integer 100–2000 | `400` | Maximum delay between two clicks on the same selectable row for the second click to accept it, like `Enter`. Clicks on different rows or after the window start a new click sequence. Out-of-range values are clamped. |
+| `wheel_rows` | integer 1–50 | `3` | List rows scrolled per wheel notch in list views (`list`, `list-split`). The wheel scrolls the viewport rather than moving the selection by itself; if the selected row scrolls out of view, the selection moves to the nearest visible selectable row. Out-of-range values are clamped. |
+| `wheel_grid_rows` | integer 1–50 | `1` | Grid rows scrolled per wheel notch in grid views (`grid`, `grid-split`); one grid row is one grid column's worth of cells, i.e. `columns` entries. Out-of-range values are clamped. |
+
+The pointer uses the same geometry as rendering: a click selects the row or grid cell under the pointer, a click on the preview pane or its metadata enters inspect in browser modes, and gaps, the scrollbar track, and clipped rows do not select. The scrollbar is draggable. In inspect, clicking the canvas double-click-resets the fit, dragging pans a zoomed image, the wheel zooms around the pointer over the canvas, and clicking the HUD toggles it. Right-click dispatches the `context-menu` action (see [Actions and defaults](#actions-and-defaults)): in inspect it opens the context menu anchored at the pointer; elsewhere it is a no-op.
+
+```toml
+[mouse]
+hover_select = true
+double_click_ms = 400
+wheel_rows = 3
+wheel_grid_rows = 2
+
+[keybindings]
+context-menu = ["Menu"]
+```
+
 ## `[wallpaper]`
 
 | Key | Type | Default | Description |
@@ -274,7 +303,7 @@ accept-terminal = ["shift+Enter"]
 custom-1 = ["ctrl+o"]
 ```
 
-Chords are case-insensitive. Modifiers: `ctrl` (also `control`, `ctl`), `shift`, `alt` (also `mod1`), `super` (also `mod4`, `logo`, `win`). Key names: single characters, `up`, `down`, `left`, `right`, `pageup`/`prior`, `pagedown`/`next`, `home`, `end`, `enter`/`return`, `escape`/`esc`, `tab`, `backspace`/`bs`, `delete`/`del`, `space`, `insert`/`ins`, `f1`–`f24`. Examples: `ctrl+p`, `shift+Tab`, `alt+1`, `ctrl+Return`.
+Chords are case-insensitive. Modifiers: `ctrl` (also `control`, `ctl`), `shift`, `alt` (also `mod1`), `super` (also `mod4`, `logo`, `win`). Key names: single characters, `up`, `down`, `left`, `right`, `pageup`/`prior`, `pagedown`/`next`, `home`, `end`, `enter`/`return`, `escape`/`esc`, `tab`, `backspace`/`bs`, `delete`/`del`, `space`, `insert`/`ins`, `menu` (aliases `context-menu`, `compose`), `f1`–`f24`. Examples: `ctrl+p`, `shift+Tab`, `alt+1`, `ctrl+Return`.
 
 ### Actions and defaults
 
@@ -297,12 +326,20 @@ Chords are case-insensitive. Modifiers: `ctrl` (also `control`, `ctl`), `shift`,
 | Inspect up | `inspect-up` | `h`, `k` | Inspect-only: previous image. Ignored outside inspect, so `h` and `k` type normally. |
 | Inspect down | `inspect-down` | `j`, `l` | Inspect-only: next image. Ignored outside inspect. |
 | Inspect HUD | `inspect-hud` (`toggle-hud`, `hud`) | `t` | Inspect-only: toggle the information HUD. Ignored outside inspect. |
+| Inspect zoom in | `inspect-zoom-in` (`zoom-in`) | `=`, `+`, `shift+plus` | Inspect-only: zoom the image 1.25x toward the canvas centre (max 8x). Ignored outside inspect. |
+| Inspect zoom out | `inspect-zoom-out` (`zoom-out`) | `-` | Inspect-only: zoom out 1.25x (min 1x, at which the image is fitted and centred). Ignored outside inspect. |
+| Inspect zoom reset | `inspect-zoom-reset` (`zoom-reset`) | `0` | Inspect-only: reset the zoom and pan to fit. Ignored outside inspect. |
+| Inspect pan left | `inspect-pan-left` (`pan-left`) | `shift+Left` | Inspect-only: pan a zoomed image left by 5% of the canvas. Ignored outside inspect. |
+| Inspect pan right | `inspect-pan-right` (`pan-right`) | `shift+Right` | Inspect-only: pan a zoomed image right by 5% of the canvas. Ignored outside inspect. |
+| Inspect pan up | `inspect-pan-up` (`pan-up`) | `shift+Up` | Inspect-only: pan a zoomed image up by 5% of the canvas. Ignored outside inspect. |
+| Inspect pan down | `inspect-pan-down` (`pan-down`) | `shift+Down` | Inspect-only: pan a zoomed image down by 5% of the canvas. Ignored outside inspect. |
 | Sort next | `sort-next` (`sort-cycle`) | `ctrl+s` | Cycle the image/file sort order. |
 | Toggle hidden | `toggle-hidden` (`hidden`) | `ctrl+h` | Show/hide dotfiles in `filebrowser`. |
+| Context menu | `context-menu` (`contextmenu`, `menu`) | `Menu` | Opens the inspect context menu in inspect (Copy path, Open, Apply wallpaper, Add/Remove from favorites, Custom slots, Close), centred when opened from the keyboard; a no-op elsewhere. Right-click dispatches the same action anchored at the pointer. While the menu is open, only `up`/`down`, `accept`, `cancel`, and `context-menu` act. |
 | Favorite 1–9 | `favorite-1` … `favorite-9` | `alt+1` … `alt+9` | Jump to `[images] favorites[N-1]` in `images`/`filebrowser`. Ignored in other modes. A non-directory favorite in `filebrowser` opens its parent directory. |
 | Custom 1–19 | `custom-1` … `custom-19` | unbound | Run the matching `[custom]` slot. A slot without a command does nothing. |
 
-In inspect, the regular navigation actions (`up`, `down`, `left`, `right`, `page-up`, `page-down`, `home`, `end`, `accept`) also apply; `h`/`k`/`j`/`l`/`t` are simply the default inspect bindings. Typing is disabled in inspect, so remapping inspect actions is optional. With the default keymap, `Backspace` with an empty query in `filebrowser` goes to the parent directory; there is no dedicated Backspace action, but binding `Backspace` to another action overrides that behavior.
+In inspect, the regular navigation actions (`up`, `down`, `left`, `right`, `page-up`, `page-down`, `home`, `end`, `accept`) also apply; `h`/`k`/`j`/`l`/`t` are simply the default inspect bindings. The image zooms from 1x (fit) to 8x in 1.25x steps; at 1x the image is always centred. The context menu opened by `Menu` or right-click offers Copy path, Open, Apply wallpaper, Add/Remove from favorites, `custom-1`-`custom-19`, and Close; only Close leaves inspect. Typing is disabled in inspect, so remapping inspect actions is optional. With the default keymap, `Backspace` with an empty query in `filebrowser` goes to the parent directory; there is no dedicated Backspace action, but binding `Backspace` to another action overrides that behavior.
 
 Favorites only jump in the two browser modes. In `drun`, `run`, `ssh`, `window`, `combi`, `dmenu`, and `script`, favorite keys do nothing.
 
@@ -406,6 +443,7 @@ Then `foto` opens the image browser, while `foto wallpaper /path/to/file.png` st
 - `images.columns` must be 1–16, `max_depth` ≤ 64, `cache_ttl_days` ≥ 1, `bucket` 64–4096, `preview_bucket` 64–8192.
 - `wallpaper.color` must be 6 or 8 hex digits; `wallpaper.mode` must be `fill`, `fit`, `stretch`, `center`, or `tile`; `wait_ms` ≤ 5000; `transition_fps` 1–240; `transition_step` ≤ 255; `transition_duration` in (0, 60].
 - `background_opacity` must be between 0 and 1; dimensions must be positive; `lines` at least 1.
+- `[mouse]` values out of range are clamped rather than rejected: `double_click_ms` 100–2000, `wheel_rows` and `wheel_grid_rows` 1–50. A wrong type (for example `hover_select = "yes"` or a negative number) fails at load time.
 - Empty `wallpaper.command`, `script.command`, or `custom-*` values are rejected; an argv list must start with a program.
 - If `--theme` / `theme_rasi` is set in a build without the `rasi` feature, `foto` exits with a message naming the feature. Rebuild with `--features rasi` or `--features full`, or unset the theme.
 
