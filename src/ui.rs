@@ -2,6 +2,7 @@
 
 use crate::app::App;
 use crate::config::{Color as UiColor, Colors, Layout, Preset};
+use crate::hit;
 use crate::text::TextRenderer;
 use fontdue::Font as DueFont;
 use std::collections::HashMap;
@@ -306,7 +307,111 @@ impl Renderer {
         })
     }
 
+    /// Grid configuration in the shared layout vocabulary.
+    fn grid_spec(&self) -> hit::GridSpec {
+        hit::GridSpec {
+            columns: self.image_layout.columns,
+            aspect: self.image_layout.aspect,
+            show_captions: self.image_layout.show_captions,
+        }
+    }
+
+    /// Pure geometry inputs for the media layout helpers.
+    pub(crate) fn media_params(&self) -> hit::MediaParams {
+        hit::MediaParams {
+            buffer_w: self.buffer_w as f32,
+            buffer_h: self.buffer_h as f32,
+            padding: self.padding,
+            header_height: self.header_height,
+            scale: self.scale,
+            row_height: self.row_height,
+            font_px: self.text.px(),
+            grid: self.grid_spec(),
+        }
+    }
+
+    /// Pure layout of the current frame in buffer pixels (all regions except
+    /// the context menu, which is owned by the pointer layer).
+    pub fn frame_layout(&self, app: &App) -> hit::FrameLayout {
+        self.frame_layout_with_media(app, true)
+    }
+
+    /// Layout variant that knows whether a MediaView is supplied to
+    /// Renderer::render. Without a media view, browser modes fall back to
+    /// the regular list renderer.
+    pub fn frame_layout_with_media(&self, app: &App, has_media: bool) -> hit::FrameLayout {
+        let (prompt_width, tab_widths) = self.measured_header(app);
+        self.build_frame_layout(app, has_media, prompt_width, &tab_widths)
+    }
+
+    /// Measured header strings: drawn prompt width (when a prompt is set) and
+    /// the mode-tab label widths. Shared by layout and rendering so both use
+    /// the same measurements.
+    fn measured_header(&self, app: &App) -> (Option<f32>, Vec<f32>) {
+        let bw = self.buffer_w as f32;
+        let prompt_width = if app.prompt.is_empty() {
+            None
+        } else {
+            let max_prompt = (bw - self.padding * 2.0).max(0.0);
+            Some(self.text.drawn_width(&app.prompt, max_prompt))
+        };
+        let tab_widths = app
+            .mode_tabs
+            .iter()
+            .map(|label| self.text.text_width(label))
+            .collect();
+        (prompt_width, tab_widths)
+    }
+
+    fn build_frame_layout(
+        &self,
+        app: &App,
+        has_media: bool,
+        prompt_width: Option<f32>,
+        tab_widths: &[f32],
+    ) -> hit::FrameLayout {
+        let browser = app.mode.is_browser();
+        let inspect = browser && has_media && app.inspect_active();
+        // Keep this in sync with Renderer::render/render_media_content: only
+        // browser modes with a MediaView use grid/split/inspect layouts; the
+        // rest of the surface is the plain list renderer.
+        let preset = if browser
+            && has_media
+            && (inspect
+                || matches!(
+                    self.preset,
+                    Preset::Grid | Preset::GridSplit | Preset::ListSplit
+                )) {
+            self.preset
+        } else {
+            Preset::List
+        };
+        let bw = self.buffer_w as f32;
+        hit::FrameLayout::build(hit::BuildParams {
+            buffer_w: bw,
+            buffer_h: self.buffer_h as f32,
+            scale: self.scale,
+            padding: self.padding,
+            header_height: self.header_height,
+            row_height: self.row_height,
+            font_px: self.text.px(),
+            line_height: self.text.line_height(),
+            preset,
+            grid: self.grid_spec(),
+            inspect,
+            hud_visible: app.hud_visible,
+            viewport_rows: self.rows,
+            row_count: app.rows.len(),
+            scroll: app.scroll,
+            prompt_width,
+            tab_widths,
+            menu: None,
+        })
+    }
+
     pub fn render(&mut self, app: &App, media: Option<&MediaView>) {
+        let (prompt_width, tab_widths) = self.measured_header(app);
+        let layout = self.build_frame_layout(app, media.is_some(), prompt_width, &tab_widths);
         let colors = self.colors;
         let scale = self.scale;
         let bw = self.buffer_w as f32;
@@ -387,9 +492,8 @@ impl Renderer {
         let text_x = pad;
         let header_baseline = baseline;
         let mut input_x = text_x;
-        if !app.prompt.is_empty() {
-            let max_prompt = (bw - pad - text_x).max(0.0);
-            let prompt_width = self.text.draw_text(
+        if let Some(prompt_width) = prompt_width {
+            self.text.draw_text(
                 &mut pm,
                 text_x,
                 header_baseline,
@@ -397,31 +501,14 @@ impl Renderer {
                 colors.foreground,
                 colors.highlight,
                 &[],
-                max_prompt,
+                (bw - pad - text_x).max(0.0),
             );
             input_x += prompt_width + (font_size * 0.45).max(2.0);
         }
 
         let cursor_width = (1.5 * scale).max(1.0);
-        // Optional mode-switcher strip on the right side of the header.
-        let tabs_gap = (font_size * 0.6).max(4.0);
-        let tab_widths: Vec<f32> = app
-            .mode_tabs
-            .iter()
-            .map(|label| self.text.text_width(label))
-            .collect();
-        let tabs_width = if tab_widths.is_empty() {
-            0.0
-        } else {
-            tab_widths.iter().sum::<f32>() + tabs_gap * (tab_widths.len() - 1) as f32
-        };
-        let tabs_x = bw - pad - tabs_width;
-        let show_tabs = !app.mode_tabs.is_empty() && tabs_x > input_x + (bw - pad - text_x) * 0.35;
-        let input_right = if show_tabs {
-            (tabs_x - tabs_gap).max(input_x)
-        } else {
-            bw - pad
-        };
+        // Optional mode-switcher strip; positions come from the frame layout.
+        let input_right = layout.input.right();
         let input_available = (input_right - input_x - cursor_width).max(0.0);
         let display_input = if app.password {
             "•".repeat(app.input.chars().count())
@@ -470,9 +557,14 @@ impl Renderer {
             cursor_height,
             sk_color(colors.foreground),
         );
-        if show_tabs {
-            let mut tab_x = tabs_x;
-            for (index, (label, width)) in app.mode_tabs.iter().zip(tab_widths.iter()).enumerate() {
+        if !layout.tabs.is_empty() {
+            for (index, ((label, width), tab)) in app
+                .mode_tabs
+                .iter()
+                .zip(tab_widths.iter())
+                .zip(layout.tabs.iter())
+                .enumerate()
+            {
                 let color = if index == app.mode_tab_index {
                     colors.highlight
                 } else {
@@ -480,7 +572,7 @@ impl Renderer {
                 };
                 self.text.draw_text(
                     &mut pm,
-                    tab_x,
+                    tab.x,
                     header_baseline,
                     label,
                     color,
@@ -488,7 +580,6 @@ impl Renderer {
                     &[],
                     *width + 1.0,
                 );
-                tab_x += width + tabs_gap;
             }
         }
 
@@ -504,14 +595,14 @@ impl Renderer {
 
         let _ = pm;
         if let Some(view) = media {
-            if self.render_media_content(app, view) {
+            if self.render_media_content(app, view, &layout) {
                 return;
             }
         }
         let mut pm = self.pixmap.as_mut();
 
         // Result rows.
-        let list_top = pad + header_height;
+        let list_top = layout.list.y;
         let (start, mut end) = app.window();
         end = end.min(start + self.rows).min(app.rows.len());
         let selection_x = pad * 0.5;
@@ -526,7 +617,10 @@ impl Renderer {
             let Some(entry) = app.entries.get(row.entry) else {
                 continue;
             };
-            let row_top = list_top + offset as f32 * row_height;
+            let row_top = layout
+                .row_rect(row_index)
+                .map(|rect| rect.y)
+                .unwrap_or(list_top + offset as f32 * row_height);
             let selected = app.selected == Some(row_index);
             if selected {
                 fill_round_rect(
@@ -618,23 +712,13 @@ impl Renderer {
         }
 
         // Scroll indicator when the filtered list is longer than the viewport.
-        if app.rows.len() > self.rows && self.rows > 0 {
-            let track_x = bw - (4.0 * scale).max(2.0) - (scale * 1.5).max(1.0);
-            let track_y = list_top;
-            let track_h = (row_height * self.rows as f32).min(bh - list_top).max(0.0);
-            let visible_fraction = self.rows as f32 / app.rows.len() as f32;
-            let thumb_h = (track_h * visible_fraction).max(6.0 * scale).min(track_h);
-            let max_scroll = app.rows.len().saturating_sub(self.rows).max(1) as f32;
-            let progress = (app.scroll.min(app.rows.len().saturating_sub(self.rows)) as f32
-                / max_scroll)
-                .clamp(0.0, 1.0);
-            let thumb_y = track_y + (track_h - thumb_h) * progress;
+        if let Some(scrollbar) = &layout.scrollbar {
             fill_round_rect(
                 &mut pm,
-                track_x,
-                thumb_y,
-                (2.0 * scale).max(1.0),
-                thumb_h,
+                scrollbar.thumb.x,
+                scrollbar.thumb.y,
+                scrollbar.thumb.w,
+                scrollbar.thumb.h,
                 (1.0 * scale).max(0.5),
                 sk_color(colors.border),
             );
@@ -782,5 +866,499 @@ mod tests {
                 "border_width={border_width} border_radius={border_radius}"
             );
         }
+    }
+
+    struct Fixture {
+        renderer: Renderer,
+        app: crate::app::App,
+        grid: HashMap<PathBuf, Arc<Pixmap>>,
+        dims: HashMap<PathBuf, (u32, u32)>,
+        icons: HashMap<String, Arc<Pixmap>>,
+    }
+
+    impl Fixture {
+        fn render(&mut self) {
+            let Fixture {
+                renderer,
+                app,
+                grid,
+                dims,
+                icons,
+            } = self;
+            let view = MediaView {
+                grid,
+                preview: None,
+                dimensions: dims,
+                icons,
+            };
+            let media = app.mode.is_browser().then_some(&view);
+            renderer.render(app, media);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fixture(
+        mode: crate::entry::ModeId,
+        preset: Preset,
+        inspect: bool,
+        hud: bool,
+        prompt: &str,
+        tabs: &[&str],
+        input: &str,
+        scroll: usize,
+        selected: usize,
+        scale: f32,
+        image_cols: usize,
+        rows: usize,
+    ) -> Option<Fixture> {
+        let font = crate::text::load_font("monospace").ok()?;
+        let mut layout = Layout {
+            preset,
+            ..Layout::default()
+        };
+        if prompt.is_empty() {
+            layout.prompt = None;
+        }
+        let colors = Colors::default();
+        let geo = compute_geometry(&layout, 960.0, 1080.0);
+        let image_layout = ImageLayout {
+            columns: image_cols,
+            aspect: 1.0,
+            show_captions: true,
+        };
+        let renderer = Renderer::new(font, &layout, &colors, &geo, scale, image_layout).ok()?;
+        let entries: Vec<crate::entry::Entry> = (0..rows)
+            .map(|i| {
+                crate::entry::Entry::simple(format!("entry-{i:02}"), crate::entry::ModeId::Dmenu)
+            })
+            .collect();
+        let mut app = crate::app::App::new(mode, entries, crate::app::Settings::default());
+        if !prompt.is_empty() {
+            app.prompt = prompt.to_string();
+            app.input = input.to_string();
+            app.recompute();
+            app.set_mode_tabs(
+                tabs.iter().map(|s| s.to_string()).collect(),
+                1.min(tabs.len().saturating_sub(1)),
+            );
+        }
+        app.scroll = scroll;
+        app.selected = Some(selected);
+        app.inspect = inspect;
+        app.hud_visible = hud;
+        Some(Fixture {
+            renderer,
+            app,
+            grid: HashMap::new(),
+            dims: HashMap::new(),
+            icons: HashMap::new(),
+        })
+    }
+
+    // Golden output hashes captured before the FrameLayout refactor. Any
+    // change to rendering geometry or text layout must keep these identical
+    // (or update them deliberately with a note in the commit message).
+    #[test]
+    fn render_output_hashes_are_stable() {
+        fn fnv(data: &[u8]) -> u64 {
+            let mut hash = 0xcbf2_9ce4_8422_2325u64;
+            for byte in data {
+                hash ^= *byte as u64;
+                hash = hash.wrapping_mul(0x100_0000_01b3);
+            }
+            hash
+        }
+        #[allow(clippy::type_complexity)]
+        let cases: Vec<(
+            &str,
+            crate::entry::ModeId,
+            Preset,
+            bool,
+            bool,
+            &str,
+            &[&str],
+            &str,
+            usize,
+            usize,
+            f32,
+            usize,
+            usize,
+            u64,
+        )> = vec![
+            (
+                "list_plain",
+                crate::entry::ModeId::Dmenu,
+                Preset::List,
+                false,
+                true,
+                "",
+                &[],
+                "",
+                0,
+                3,
+                1.0,
+                4,
+                20,
+                16935969602257871400,
+            ),
+            (
+                "list_scroll",
+                crate::entry::ModeId::Dmenu,
+                Preset::List,
+                false,
+                true,
+                "",
+                &[],
+                "",
+                5,
+                8,
+                1.0,
+                4,
+                20,
+                17737047859186450049,
+            ),
+            (
+                "list_prompt_tabs",
+                crate::entry::ModeId::Dmenu,
+                Preset::List,
+                false,
+                true,
+                "Applications",
+                &["drun", "run", "ssh"],
+                "app",
+                2,
+                6,
+                1.0,
+                4,
+                20,
+                14756108413697120268,
+            ),
+            (
+                "list_long_tabs",
+                crate::entry::ModeId::Dmenu,
+                Preset::List,
+                false,
+                true,
+                "Applications",
+                &["desktop-applications", "recent-commands", "ssh-hosts"],
+                "app",
+                2,
+                6,
+                1.0,
+                4,
+                20,
+                10981062207894564223,
+            ),
+            (
+                "grid",
+                crate::entry::ModeId::Images,
+                Preset::Grid,
+                false,
+                true,
+                "",
+                &[],
+                "",
+                1,
+                2,
+                1.0,
+                3,
+                20,
+                163622189225206166,
+            ),
+            (
+                "grid_split",
+                crate::entry::ModeId::Images,
+                Preset::GridSplit,
+                false,
+                true,
+                "",
+                &[],
+                "",
+                1,
+                2,
+                1.0,
+                3,
+                20,
+                13098473027196596872,
+            ),
+            (
+                "list_split",
+                crate::entry::ModeId::Images,
+                Preset::ListSplit,
+                false,
+                true,
+                "",
+                &[],
+                "",
+                1,
+                2,
+                1.0,
+                3,
+                20,
+                5969186129650751384,
+            ),
+            (
+                "inspect_hud",
+                crate::entry::ModeId::Images,
+                Preset::Grid,
+                true,
+                true,
+                "",
+                &[],
+                "",
+                1,
+                2,
+                1.0,
+                3,
+                20,
+                14615599904053650674,
+            ),
+            (
+                "inspect_nohud",
+                crate::entry::ModeId::Images,
+                Preset::Grid,
+                true,
+                false,
+                "",
+                &[],
+                "",
+                1,
+                2,
+                1.0,
+                3,
+                20,
+                18355112927841983659,
+            ),
+            (
+                "list_scale2",
+                crate::entry::ModeId::Dmenu,
+                Preset::List,
+                false,
+                true,
+                "Run",
+                &["run", "ssh"],
+                "ls",
+                3,
+                4,
+                2.0,
+                4,
+                20,
+                3591159423655814497,
+            ),
+            (
+                "grid_scale2",
+                crate::entry::ModeId::Images,
+                Preset::GridSplit,
+                false,
+                true,
+                "",
+                &[],
+                "",
+                2,
+                3,
+                2.0,
+                3,
+                20,
+                13044494258842934907,
+            ),
+            (
+                "browser_list_preset",
+                crate::entry::ModeId::Images,
+                Preset::List,
+                false,
+                true,
+                "",
+                &[],
+                "",
+                2,
+                3,
+                1.0,
+                4,
+                20,
+                14342443876268241857,
+            ),
+            (
+                "dmenu_grid_preset",
+                crate::entry::ModeId::Dmenu,
+                Preset::Grid,
+                false,
+                true,
+                "",
+                &[],
+                "",
+                2,
+                3,
+                1.0,
+                3,
+                20,
+                14342443876268241857,
+            ),
+            (
+                "scrolled_grid",
+                crate::entry::ModeId::Images,
+                Preset::Grid,
+                false,
+                true,
+                "",
+                &[],
+                "",
+                14,
+                17,
+                1.0,
+                3,
+                40,
+                5152717179073964935,
+            ),
+        ];
+        for (
+            name,
+            mode,
+            preset,
+            inspect,
+            hud,
+            prompt,
+            tabs,
+            input,
+            scroll,
+            selected,
+            scale,
+            image_cols,
+            rows,
+            expected,
+        ) in cases
+        {
+            let Some(mut fx) = fixture(
+                mode, preset, inspect, hud, prompt, tabs, input, scroll, selected, scale,
+                image_cols, rows,
+            ) else {
+                return;
+            };
+            fx.render();
+            let hash = fnv(fx.renderer.pixmap.data());
+            assert_eq!(hash, expected, "scenario {name}");
+        }
+    }
+
+    #[test]
+    fn frame_layout_matches_render_regions_and_hit_testing() {
+        // Browser ListSplit: clicking the preview pane must not select the row
+        // rendered behind it, while the list pane still selects rows.
+        let Some(mut fx) = fixture(
+            crate::entry::ModeId::Images,
+            Preset::ListSplit,
+            false,
+            true,
+            "",
+            &[],
+            "",
+            1,
+            2,
+            1.0,
+            3,
+            20,
+        ) else {
+            return;
+        };
+        let layout = fx.renderer.frame_layout_with_media(&fx.app, true);
+        let preview = layout.preview.expect("preview pane");
+        let meta = layout.preview_meta.expect("preview metadata");
+        // A point in the image area of the preview pane.
+        let px = preview.x + preview.w / 2.0;
+        let py = preview.y + preview.h / 2.0;
+        assert_eq!(hit::hit_test(&layout, px, py), hit::Hit::Preview);
+        let mx = meta.x + meta.w / 2.0;
+        let my = meta.y + meta.h / 2.0;
+        assert_eq!(hit::hit_test(&layout, mx, my), hit::Hit::PreviewMeta);
+        // The list pane selects the row under the pointer.
+        let row_rect = layout.row_rect(fx.app.scroll + 1).expect("row 1 visible");
+        assert_eq!(
+            hit::hit_test(&layout, row_rect.x + 10.0, row_rect.y + row_rect.h / 2.0),
+            hit::Hit::Row(fx.app.scroll + 1)
+        );
+        // Without a media view the browser falls back to a plain list: no
+        // preview region and clicks below the header hit rows.
+        let list = fx.renderer.frame_layout_with_media(&fx.app, false);
+        assert!(list.preview.is_none());
+        assert_eq!(
+            hit::hit_test(&list, px, py),
+            hit::Hit::Row(fx.app.scroll + (py - list.list.y) as usize / layout.row_height as usize)
+        );
+
+        // Inspect view: canvas and HUD come from the shared geometry helper.
+        fx.app.inspect = true;
+        let inspect = fx.renderer.frame_layout_with_media(&fx.app, true);
+        let canvas = inspect.inspect_canvas.expect("canvas");
+        assert_eq!(
+            hit::hit_test(
+                &inspect,
+                canvas.x + canvas.w / 2.0,
+                canvas.y + canvas.h / 2.0
+            ),
+            hit::Hit::InspectCanvas
+        );
+        let hud = inspect.inspect_hud.expect("hud");
+        assert_eq!(
+            hit::hit_test(&inspect, hud.x + 5.0, hud.y + hud.h / 2.0),
+            hit::Hit::InspectHud
+        );
+        fx.app.hud_visible = false;
+        let hidden = fx.renderer.frame_layout_with_media(&fx.app, true);
+        assert!(hidden.inspect_hud.is_none());
+    }
+
+    #[test]
+    fn frame_layout_header_tabs_match_measurements() {
+        let Some(fx) = fixture(
+            crate::entry::ModeId::Dmenu,
+            Preset::List,
+            false,
+            true,
+            "Applications",
+            &["drun", "run", "ssh"],
+            "app",
+            2,
+            6,
+            1.0,
+            4,
+            20,
+        ) else {
+            return;
+        };
+        let layout = fx.renderer.frame_layout(&fx.app);
+        assert!(layout.tabs.len() == 3, "tabs shown with room");
+        let input_right = layout.tabs.last().map(|t| t.x).unwrap_or(0.0);
+        assert!(
+            layout.input.right() < input_right,
+            "input stops before tabs"
+        );
+        for (index, tab) in layout.tabs.iter().enumerate() {
+            let label = &fx.app.mode_tabs[index];
+            let width = fx.renderer.text.text_width(label);
+            assert!((tab.w - width).abs() < 0.01);
+            assert_eq!(
+                hit::hit_test(&layout, tab.x + tab.w / 2.0, tab.y + tab.h / 2.0),
+                hit::Hit::Tab(index)
+            );
+        }
+        // A prompt that crowds the tabs hides them, as the renderer does.
+        let Some(mut crowded) = fixture(
+            crate::entry::ModeId::Dmenu,
+            Preset::List,
+            false,
+            true,
+            &"Applications ".repeat(8),
+            &["desktop-applications", "recent-commands", "ssh-hosts"],
+            "app",
+            2,
+            6,
+            1.0,
+            4,
+            20,
+        ) else {
+            return;
+        };
+        crowded.app.recompute();
+        let crowded_layout = crowded.renderer.frame_layout(&crowded.app);
+        assert!(crowded_layout.tabs.is_empty(), "crowded header hides tabs");
     }
 }

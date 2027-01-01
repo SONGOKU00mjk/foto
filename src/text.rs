@@ -726,6 +726,50 @@ impl TextRenderer {
         text.chars().map(|c| self.char_advance(c)).sum()
     }
 
+    /// Width that [`TextRenderer::draw_text`] actually uses for `text` in a
+    /// box of `max_width`: the full advance width, or the truncated width
+    /// including the trailing ellipsis when the text does not fit.
+    pub fn drawn_width(&self, text: &str, max_width: f32) -> f32 {
+        if text.is_empty() || max_width <= 0.0 {
+            return 0.0;
+        }
+        #[cfg(feature = "rtl")]
+        {
+            let direction = TextDirection::Ltr;
+            let bidi = ParagraphBidiInfo::new(text, direction.bidi_level());
+            if bidi.is_pure_ltr && !bidi.paragraph_level.is_rtl() && self.primary_covers_all(text) {
+                self.drawn_width_plain(text, max_width)
+            } else {
+                self.layout_rtl(text, direction, max_width).1
+            }
+        }
+        #[cfg(not(feature = "rtl"))]
+        {
+            self.drawn_width_plain(text, max_width)
+        }
+    }
+
+    fn drawn_width_plain(&self, text: &str, max_width: f32) -> f32 {
+        let total = self.text_width_plain(text);
+        if total <= max_width {
+            return total;
+        }
+        let ellipsis_width = self.char_advance('…');
+        if ellipsis_width > max_width {
+            return 0.0;
+        }
+        let budget = max_width - ellipsis_width;
+        let mut width = 0.0f32;
+        for c in text.chars() {
+            let advance = self.char_advance(c);
+            if width + advance > budget {
+                break;
+            }
+            width += advance;
+        }
+        width + ellipsis_width
+    }
+
     /// Width of text. Under "rtl" strings that need bidi/shaping use the shaped
     /// width (Auto direction); pure-LTR strings keep summing per-char advances.
     pub fn text_width(&self, text: &str) -> f32 {

@@ -19,6 +19,7 @@ pub mod drun;
 pub mod entry;
 pub mod exec;
 pub mod frecency;
+pub mod hit;
 #[cfg(feature = "config-kdl")]
 pub mod kdl;
 pub mod keybind;
