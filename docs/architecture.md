@@ -26,7 +26,7 @@ The current code targets wlroots-style compositors exposing `zwlr_layer_shell_v1
 | `src/kdl.rs` | KDL subset parser producing the same `ConfigFile` (`config-kdl` feature). |
 | `src/rasi.rs` | `.rasi` comment stripping, `@import`/`@theme` resolution, selector mapping, compiled cache (`rasi` feature). |
 | `src/entry.rs` | `ModeId`, `Entry`, `Action` (launch, open directory, wallpaper, window, dmenu), `MediaInfo`, `SortMode`, `CommandSpec`. |
-| `src/app.rs` | Mode-agnostic list state: filtering, sorting, navigation, grid/list movement, inspect/HUD, marks, acceptance, favorites, custom slots, script command. |
+| `src/app.rs` | Mode-agnostic list state: filtering, sorting, navigation, grid/list movement, inspect/HUD, marks, acceptance, favorites (config base + overlay, effective list), slideshow state machine, HUD mtime cache, custom slots, script command. |
 | `src/matcher.rs` | Fuzzy, prefix, exact, and regex matching with highlight positions and smart-case. |
 | `src/keybind.rs` | Chord parsing, action names, default bindings, XKB keysym-to-key mapping. |
 | `src/hit.rs` | Shared frame geometry and hit-testing (`FrameLayout`, `Hit`, `hit_test`, grid and inspect geometry) consumed by rendering and pointer input. |
@@ -36,12 +36,13 @@ The current code targets wlroots-style compositors exposing `zwlr_layer_shell_v1
 | `src/ssh.rs` | Host extraction from `~/.ssh/config` and `known_hosts`. |
 | `src/frecency.rs` | Launch counts/recency persisted to the state directory and turned into ranking bias. |
 | `src/exec.rs` | Detached process launch with `setsid`; terminal wrapping for terminal entries. |
-| `src/wallpaper.rs` | Backend adapters, auto-detection, placeholder expansion, spawn-and-replace process matching. |
+| `src/wallpaper.rs` | Backend adapters, auto-detection, placeholder expansion, spawn-and-replace process matching, slideshow worker thread (`spawn_apply`). |
+| `src/favorites.rs` | Favorites overlay (`$XDG_STATE_HOME/foto/favorites`, magic `FOTOFAV1`): atomic private save, corrupt-tolerant load, config+overlay merge, CLI path normalization. |
 | `src/script.rs`, `src/dmenu.rs` | `modi` callback execution/parsing and streaming dmenu stdin parsing with headers/metadata. |
 | `src/media/decode.rs` | Raster, SVG/SVGZ, animated GIF/WebP, AVIF, and JPEG XL decoding with dimension/allocation limits. |
 | `src/media/cache.rs` | Persistent thumbnail cache with TTL and LRU pruning. |
 | `src/media/scheduler.rs` | Worker pool, visible/lookahead/preview priorities, generation cancellation, deduplication. |
-| `src/media/session.rs` | Viewport-driven media state: grid thumbs, preview, icons, animation playback, failed/in-flight tracking. |
+| `src/media/session.rs` | Viewport-driven media state: grid thumbs, preview, icons, animation playback, failed/in-flight tracking, inspect zoom LOD (debounced higher-bucket re-decode). |
 | `src/media/sources.rs` | Image folder walking (symlink-loop safe), filebrowser listings, stdin image lists, entry construction. |
 | `src/media/icons.rs` | Icon-theme lookup and fallback (folders, MIME, executables). |
 | `src/ui.rs`, `src/ui_media.rs` | Layout geometry, CPU renderer (tiny-skia + fontdue), text, list/grid/inspect/preview drawing. |

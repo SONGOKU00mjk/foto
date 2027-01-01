@@ -1,14 +1,16 @@
 //! Mode-agnostic list state, filtering, navigation and acceptance logic.
 
 use crate::config::{CommandTemplate, MouseConfig, WallpaperConfig};
-use crate::entry::{Action, CommandSpec, Entry, ModeId, SortMode};
+use crate::entry::{format_timestamp_local, Action, CommandSpec, Entry, ModeId, SortMode};
+use crate::favorites::{self, FavoritesOverlay};
 use crate::hit::{self, Rect};
 use crate::keybind::{Action as KeyAction, KeyMap};
 use crate::matcher::{CaseMode, MatchMode, QueryMatcher};
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
-use std::time::Instant;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
@@ -173,6 +175,35 @@ pub enum InspectPress {
 /// click for reset-to-fit.
 pub const INSPECT_DOUBLE_CLICK_SLOP: f32 = 6.0;
 
+/// Interval used when the images slideshow_interval is not configured.
+pub const SLIDESHOW_DEFAULT_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Slideshow state. Active carries the next due instant; Inactive has none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Slideshow {
+    pub active: bool,
+    pub next_due: Option<Instant>,
+    pub interval: Duration,
+}
+
+impl Default for Slideshow {
+    fn default() -> Self {
+        Slideshow {
+            active: false,
+            next_due: None,
+            interval: SLIDESHOW_DEFAULT_INTERVAL,
+        }
+    }
+}
+
+/// Cached HUD mtime string for the selected image: rebuilt only when the
+/// selected row, its entry index, or its modified_secs changes.
+#[derive(Default)]
+pub(crate) struct HudMtimeCache {
+    key: Option<(Option<usize>, usize, u64)>,
+    text: Option<String>,
+}
+
 pub struct App {
     pub mode: ModeId,
     pub entries: Vec<Entry>,
@@ -206,8 +237,19 @@ pub struct App {
     pub current_dir: Option<PathBuf>,
     /// Whether dotfiles are visible in the filebrowser.
     pub show_hidden: bool,
-    /// Configured favorites for quick-jump actions.
+    /// Effective favorites for quick-jump actions, menu labels and badges:
+    /// config base merged with the state overlay.
     pub favorites: Vec<PathBuf>,
+    /// Configured favorites ([images] favorites) before the overlay.
+    favorite_base: Vec<PathBuf>,
+    /// Added / removed (tombstone) overlay loaded from the state file.
+    favorite_overlay: FavoritesOverlay,
+    /// Whether the overlay changed since the last successful save.
+    favorites_dirty: bool,
+    /// Slideshow state (see Slideshow).
+    slideshow: Slideshow,
+    /// Cached HUD mtime text (selection-keyed).
+    hud_mtime: RefCell<HudMtimeCache>,
     /// Whether Tab/Shift+Tab mode switching is enabled for this window.
     pub cycle_modes: bool,
     /// Optional mode-switcher strip labels and active index.
@@ -389,6 +431,11 @@ impl App {
             current_dir: None,
             show_hidden: false,
             favorites: Vec::new(),
+            favorite_base: Vec::new(),
+            favorite_overlay: FavoritesOverlay::default(),
+            favorites_dirty: false,
+            slideshow: Slideshow::default(),
+            hud_mtime: RefCell::new(HudMtimeCache::default()),
             cycle_modes: false,
             mode_tabs: Vec::new(),
             mode_tab_index: 0,
@@ -675,6 +722,7 @@ impl App {
 
     /// Replace the whole mode/entry set (used by mode switching).
     pub fn replace_mode(&mut self, mode: ModeId, entries: Vec<Entry>, prompt: String) {
+        self.stop_slideshow();
         self.clear_status();
         self.mode = mode;
         self.prompt = prompt;
@@ -694,6 +742,7 @@ impl App {
             changed = true;
         }
         if changed {
+            self.stop_slideshow();
             self.clear_status();
             self.recompute();
         }
@@ -702,6 +751,7 @@ impl App {
 
     pub fn backspace(&mut self) -> bool {
         if self.input.pop().is_some() {
+            self.stop_slideshow();
             self.clear_status();
             self.recompute();
             true
@@ -724,6 +774,7 @@ impl App {
     /// Select the row at absolute index `row`, ignoring unselectable rows and
     /// out-of-range indices. Returns true when the selection changed.
     pub fn select_row_at(&mut self, row: usize) -> bool {
+        self.stop_slideshow();
         let selectable = self
             .rows
             .get(row)
@@ -1010,6 +1061,7 @@ impl App {
             self.inspect = !self.inspect;
             if !self.inspect {
                 self.menu = None;
+                self.stop_slideshow();
                 self.reset_inspect_view();
             }
         }
@@ -1018,6 +1070,7 @@ impl App {
     pub fn exit_inspect(&mut self) {
         self.inspect = false;
         self.menu = None;
+        self.stop_slideshow();
         self.reset_inspect_view();
     }
 
@@ -1085,8 +1138,8 @@ impl App {
         items
     }
 
-    fn is_favorite_path(&self, path: &PathBuf) -> bool {
-        self.favorites.iter().any(|fav| fav == path)
+    fn is_favorite_path(&self, path: &Path) -> bool {
+        self.is_favorite(path)
     }
 
     /// Label of one menu item, reflecting the current favorite state.
@@ -1126,6 +1179,7 @@ impl App {
         if !self.inspect || !self.selected_is_image() {
             return false;
         }
+        self.stop_slideshow();
         let items = self.context_menu_items();
         self.inspect_view.pan_drag = None;
         self.inspect_view.last_canvas_click = None;
@@ -1197,11 +1251,7 @@ impl App {
             },
             MenuItem::ToggleFavorite => {
                 if let Some(path) = self.selected_media_path() {
-                    if let Some(pos) = self.favorites.iter().position(|fav| fav == &path) {
-                        self.favorites.remove(pos);
-                    } else {
-                        self.favorites.push(path);
-                    }
+                    self.favorite_toggle_path(&path);
                 }
                 Outcome::Continue
             }
@@ -1405,8 +1455,257 @@ impl App {
         self.current_dir = dir;
     }
 
+    /// Set the configured favorites base; the effective list is rebuilt by
+    /// merging the currently applied overlay.
     pub fn set_favorites(&mut self, favorites: Vec<PathBuf>) {
-        self.favorites = favorites;
+        self.favorite_base = favorites;
+        self.favorites = favorites::merge(&self.favorite_base, &self.favorite_overlay);
+    }
+
+    /// Apply the state overlay (added paths and tombstones) on top of the
+    /// configured base. Does not alter the dirty flag.
+    pub fn apply_favorites_overlay(&mut self, overlay: FavoritesOverlay) {
+        self.favorite_overlay = overlay;
+        self.favorites = favorites::merge(&self.favorite_base, &self.favorite_overlay);
+    }
+
+    /// Whether path is in the effective favorites list.
+    pub fn is_favorite(&self, path: &Path) -> bool {
+        self.favorites.iter().any(|fav| fav == path)
+    }
+
+    /// Add the selected image/directory to favorites. No-op outside browser
+    /// modes or when already effective. Returns true when the overlay changed.
+    pub fn favorite_add_selected(&mut self) -> bool {
+        if !self.mode.is_browser() {
+            return false;
+        }
+        let Some(path) = self.selected_media_path() else {
+            return false;
+        };
+        self.favorite_add_path(&path)
+    }
+
+    /// Remove the selected image/directory from favorites. No-op outside
+    /// browser modes or when not effective. Returns true when the overlay changed.
+    pub fn favorite_remove_selected(&mut self) -> bool {
+        if !self.mode.is_browser() {
+            return false;
+        }
+        let Some(path) = self.selected_media_path() else {
+            return false;
+        };
+        self.favorite_remove_path(&path)
+    }
+
+    /// Toggle favorite membership for path (inspect menu action). Returns the
+    /// new membership; the overlay is marked dirty when it changed.
+    pub fn favorite_toggle_path(&mut self, path: &Path) -> bool {
+        if self.is_favorite(path) {
+            self.favorite_remove_path(path);
+            false
+        } else {
+            self.favorite_add_path(path);
+            true
+        }
+    }
+
+    pub fn favorites_dirty(&self) -> bool {
+        self.favorites_dirty
+    }
+
+    /// Take and clear the pending-save flag.
+    pub fn take_favorites_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.favorites_dirty)
+    }
+
+    /// Current base list and overlay, for persistence.
+    pub fn favorites_snapshot(&self) -> (Vec<PathBuf>, FavoritesOverlay) {
+        (self.favorite_base.clone(), self.favorite_overlay.clone())
+    }
+
+    fn favorite_add_path(&mut self, path: &Path) -> bool {
+        if self.is_favorite(path) {
+            return false;
+        }
+        if !self.favorite_overlay.add(path) {
+            return false;
+        }
+        self.favorites_dirty = true;
+        self.refresh_favorites_rows();
+        true
+    }
+
+    fn favorite_remove_path(&mut self, path: &Path) -> bool {
+        if !self.is_favorite(path) {
+            return false;
+        }
+        if !self.favorite_overlay.remove(path) {
+            return false;
+        }
+        self.favorites_dirty = true;
+        self.refresh_favorites_rows();
+        true
+    }
+
+    /// Rebuild the effective list and rows after an overlay mutation while
+    /// keeping the current selection when that row is still selectable.
+    fn refresh_favorites_rows(&mut self) {
+        self.favorites = favorites::merge(&self.favorite_base, &self.favorite_overlay);
+        let selected = self.selected;
+        self.rebuild_rows();
+        if let Some(row) = selected.filter(|&row| {
+            self.rows
+                .get(row)
+                .is_some_and(|r| self.entries[r.entry].selectable)
+        }) {
+            self.selected = Some(row);
+            self.ensure_visible();
+        } else {
+            self.select_first();
+        }
+    }
+
+    /// Cached local mtime ("YYYY-MM-DD HH:MM") of the selected entry; rebuilds
+    /// the formatted string only when (row, entry, modified_secs) changes.
+    pub fn hud_mtime_text(&self) -> Option<String> {
+        let selected = self.selected?;
+        let row = self.rows.get(selected)?;
+        let entry = self.entries.get(row.entry)?;
+        let modified = entry.media.as_ref().and_then(|media| media.modified_secs);
+        let key = (Some(selected), row.entry, modified.unwrap_or(u64::MAX));
+        {
+            let cache = self.hud_mtime.borrow();
+            if cache.key == Some(key) {
+                return cache.text.clone();
+            }
+        }
+        let text = modified.map(|secs| {
+            let secs = i64::try_from(secs).unwrap_or(i64::MAX);
+            format_timestamp_local(secs)
+        });
+        let mut cache = self.hud_mtime.borrow_mut();
+        cache.key = Some(key);
+        cache.text = text.clone();
+        text
+    }
+
+    // --- Slideshow state ------------------------------------------------
+
+    /// Set the advance interval (clamped to the config range). An active run
+    /// keeps running and is rescheduled from now with the new interval.
+    pub fn set_slideshow_interval(&mut self, interval: Duration) {
+        let interval = crate::config::clamp_slideshow_interval(interval);
+        self.slideshow.interval = interval;
+        if self.slideshow.active {
+            self.slideshow.next_due = Some(Instant::now() + interval);
+        }
+    }
+
+    pub fn slideshow_active(&self) -> bool {
+        self.slideshow.active
+    }
+
+    /// Next instant at which the slideshow should advance while active.
+    pub fn slideshow_deadline(&self) -> Option<Instant> {
+        if self.slideshow.active {
+            self.slideshow.next_due
+        } else {
+            None
+        }
+    }
+
+    pub fn slideshow_due(&self, now: Instant) -> bool {
+        self.slideshow.active
+            && self
+                .slideshow
+                .next_due
+                .is_some_and(|deadline| now >= deadline)
+    }
+
+    /// Start a slideshow in a browser mode when a selectable row exists; stop
+    /// it when already active. Returns whether it is active afterwards.
+    pub fn toggle_slideshow(&mut self, now: Instant) -> bool {
+        if self.slideshow.active {
+            self.stop_slideshow();
+            return false;
+        }
+        if !self.mode.is_browser() || self.first_selectable_row(0, true).is_none() {
+            return false;
+        }
+        if self.inspect && !self.selected_is_image() {
+            return false;
+        }
+        self.slideshow.active = true;
+        self.slideshow.next_due = Some(now + self.slideshow.interval);
+        true
+    }
+
+    /// Stop the slideshow and clear its deadline. Returns true when it was active.
+    pub fn stop_slideshow(&mut self) -> bool {
+        let was_active = self.slideshow.active;
+        self.slideshow.active = false;
+        self.slideshow.next_due = None;
+        was_active
+    }
+
+    /// Advance the slideshow when due. One advance per call; wraps from the
+    /// last selectable row to the first. Returns the new selected image path
+    /// when the new row is an inspectable image, else None.
+    pub fn slideshow_poll(&mut self, now: Instant) -> Option<PathBuf> {
+        if !self.slideshow.active {
+            return None;
+        }
+        let due = self.slideshow.next_due?;
+        if now < due {
+            return None;
+        }
+        // Fixed delay: the next advance is measured from this tick.
+        self.slideshow.next_due = Some(now + self.slideshow.interval);
+        let target = self.slideshow_target_row()?;
+        self.selected = Some(target);
+        self.ensure_visible();
+        let entry = self
+            .rows
+            .get(target)
+            .and_then(|row| self.entries.get(row.entry))?;
+        entry.media.as_ref().and_then(|media| {
+            if !media.is_dir && media.format.is_some() {
+                Some(media.path.clone())
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Next selectable row after the current selection, wrapping around. In
+    /// inspect only inspectable images qualify.
+    fn slideshow_target_row(&self) -> Option<usize> {
+        let len = self.rows.len();
+        if len == 0 {
+            return None;
+        }
+        let start = match self.selected {
+            Some(row) if row < len => row,
+            _ => len - 1,
+        };
+        (1..=len).find_map(|step| {
+            let row = (start + step) % len;
+            let entry = self.rows.get(row).and_then(|r| self.entries.get(r.entry))?;
+            if !entry.selectable {
+                return None;
+            }
+            if self.inspect {
+                let inspectable = entry
+                    .media
+                    .as_ref()
+                    .is_some_and(|media| !media.is_dir && media.format.is_some());
+                if !inspectable {
+                    return None;
+                }
+            }
+            Some(row)
+        })
     }
 
     pub fn set_cycle_modes(&mut self, enabled: bool) {
@@ -1703,6 +2002,21 @@ impl App {
     /// Navigation actions shared by the inspect view and the regular list/grid
     /// view. Returns `None` for actions that are not navigation.
     fn navigation_action(&mut self, action: KeyAction) -> Option<Outcome> {
+        let stop = matches!(
+            action,
+            KeyAction::Up
+                | KeyAction::Down
+                | KeyAction::Left
+                | KeyAction::Right
+                | KeyAction::PageUp
+                | KeyAction::PageDown
+                | KeyAction::Home
+                | KeyAction::End
+                | KeyAction::Accept
+        );
+        if stop {
+            self.stop_slideshow();
+        }
         Some(match action {
             KeyAction::Up => {
                 self.move_up();
@@ -1786,6 +2100,9 @@ impl App {
     }
 
     pub fn handle_action(&mut self, action: KeyAction) -> Outcome {
+        if matches!(action, KeyAction::Accept | KeyAction::Cancel) {
+            self.stop_slideshow();
+        }
         self.clear_status();
         if self.inspect {
             if self.menu.is_some() {
@@ -1823,6 +2140,18 @@ impl App {
                     Outcome::Continue
                 }
                 KeyAction::AcceptTerminal => self.accept_terminal_action(),
+                KeyAction::Slideshow => {
+                    self.toggle_slideshow(Instant::now());
+                    Outcome::Continue
+                }
+                KeyAction::FavoriteAdd => {
+                    self.favorite_add_selected();
+                    Outcome::Continue
+                }
+                KeyAction::FavoriteRemove => {
+                    self.favorite_remove_selected();
+                    Outcome::Continue
+                }
                 KeyAction::ContextMenu => {
                     self.open_context_menu(None);
                     Outcome::Continue
@@ -1891,6 +2220,18 @@ impl App {
                 Outcome::Continue
             }
             KeyAction::Favorite(n) => self.favorite_outcome(n),
+            KeyAction::Slideshow => {
+                self.toggle_slideshow(Instant::now());
+                Outcome::Continue
+            }
+            KeyAction::FavoriteAdd => {
+                self.favorite_add_selected();
+                Outcome::Continue
+            }
+            KeyAction::FavoriteRemove => {
+                self.favorite_remove_selected();
+                Outcome::Continue
+            }
             KeyAction::AcceptTerminal => self.accept_terminal_action(),
             KeyAction::InspectUp | KeyAction::InspectDown | KeyAction::InspectHud => {
                 Outcome::Continue
@@ -3919,5 +4260,359 @@ mod tests {
         app.append_entries(dmenu_entries(&["alpha", "alpine", "beta"]));
         assert_eq!(visible_texts(&app), vec!["alpha", "alpine"]);
         assert_eq!(selected_text(&app), Some("alpine"));
+    }
+
+    // --- Favorites overlay, slideshow, HUD mtime (P4-C) -------------------
+
+    fn favorite_paths(app: &App) -> Vec<String> {
+        app.favorites
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn app_favorite_add_remove_selected() {
+        let mut app = images_app(vec![
+            media_entry("a.png", 10, Some(100), false),
+            media_entry("b.png", 20, Some(200), false),
+        ]);
+        app.set_favorites(vec![PathBuf::from("a.png")]);
+        assert_eq!(favorite_paths(&app), vec!["a.png"]);
+        assert!(app.is_favorite(Path::new("a.png")));
+        assert!(!app.is_favorite(Path::new("b.png")));
+        assert!(!app.favorites_dirty());
+
+        // Adding the already-effective selection is a no-op.
+        assert!(!app.favorite_add_selected());
+        assert!(!app.favorites_dirty());
+
+        assert!(app.select_matching("b.png", None));
+        assert!(app.favorite_add_selected());
+        assert_eq!(favorite_paths(&app), vec!["a.png", "b.png"]);
+        assert!(app.is_favorite(Path::new("b.png")));
+        assert!(app.favorites_dirty());
+        // Second add does not duplicate and does not report a change.
+        assert!(!app.favorite_add_selected());
+        assert_eq!(favorite_paths(&app), vec!["a.png", "b.png"]);
+
+        // Removing reverses the overlay and keeps the row selected.
+        assert!(app.favorite_remove_selected());
+        assert_eq!(favorite_paths(&app), vec!["a.png"]);
+        assert!(!app.is_favorite(Path::new("b.png")));
+        assert_eq!(app.selected_entry().unwrap().text, "b.png");
+        assert!(!app.favorite_remove_selected());
+
+        // toggle_path works both directions and reports the new membership.
+        app.set_favorites(vec![PathBuf::from("a.png")]);
+        assert!(app.favorite_toggle_path(Path::new("c.png")));
+        assert!(!app.favorite_toggle_path(Path::new("a.png")));
+        assert_eq!(favorite_paths(&app), vec!["c.png"]);
+
+        // Non-browser modes ignore favorites edits.
+        let mut drun = App::new(
+            ModeId::Drun,
+            vec![media_entry("tool", 1, None, false)],
+            Settings::default(),
+        );
+        assert!(!drun.favorite_add_selected());
+        assert!(!drun.favorites_dirty());
+    }
+
+    #[test]
+    fn app_favorites_overlay_merges_and_persists_flag() {
+        let mut app = images_app(vec![
+            media_entry("a.png", 10, None, false),
+            media_entry("b.png", 20, None, false),
+        ]);
+        app.set_favorites(vec![PathBuf::from("a.png"), PathBuf::from("b.png")]);
+        let mut overlay = FavoritesOverlay::default();
+        overlay.add(Path::new("c.png"));
+        overlay.remove(Path::new("a.png"));
+        app.apply_favorites_overlay(overlay.clone());
+        assert_eq!(favorite_paths(&app), vec!["b.png", "c.png"]);
+        assert!(!app.favorites_dirty());
+
+        // set_favorites replaces the base but keeps the applied overlay.
+        app.set_favorites(vec![PathBuf::from("a.png"), PathBuf::from("d.png")]);
+        assert_eq!(favorite_paths(&app), vec!["d.png", "c.png"]);
+        let (base, snapshot) = app.favorites_snapshot();
+        assert_eq!(base, vec![PathBuf::from("a.png"), PathBuf::from("d.png")]);
+        assert_eq!(snapshot, overlay);
+
+        // The dirty flag is taken once and cleared. "b.png" is a row that is
+        // not yet effective (only a.png/d.png are configured; overlay removes
+        // a.png and adds c.png/d.png), so add then remove it.
+        assert!(app.select_matching("b.png", None));
+        assert!(!app.is_favorite(Path::new("b.png")));
+        assert!(app.favorite_add_selected());
+        assert!(app.is_favorite(Path::new("b.png")));
+        assert!(app.favorites_dirty());
+        assert!(app.take_favorites_dirty());
+        assert!(!app.favorites_dirty());
+        assert!(!app.take_favorites_dirty());
+        assert!(app.favorite_remove_selected());
+        assert!(app.favorites_dirty());
+        assert!(app.take_favorites_dirty());
+        let (_, snapshot) = app.favorites_snapshot();
+        assert!(snapshot.is_removed(Path::new("b.png")));
+        assert!(!snapshot.is_added(Path::new("b.png")));
+    }
+
+    #[test]
+    fn slideshow_toggle_and_interval() {
+        let mut app = images_app(vec![
+            media_entry("a.png", 10, None, false),
+            media_entry("b.png", 20, None, false),
+        ]);
+        let now = Instant::now();
+        assert!(!app.slideshow_active());
+        assert_eq!(app.slideshow_deadline(), None);
+        // Default interval is 5 s from the toggle instant.
+        assert!(app.toggle_slideshow(now));
+        assert!(app.slideshow_active());
+        assert_eq!(app.slideshow_deadline(), Some(now + Duration::from_secs(5)));
+        assert!(!app.slideshow_due(now));
+        assert!(app.slideshow_due(now + Duration::from_secs(5)));
+        // Toggling again stops it.
+        assert!(!app.toggle_slideshow(now));
+        assert!(!app.slideshow_active());
+        assert_eq!(app.slideshow_deadline(), None);
+
+        // Interval changes clamp and reschedule an active run from now.
+        app.set_slideshow_interval(Duration::from_millis(10));
+        let t0 = Instant::now();
+        assert!(app.toggle_slideshow(t0));
+        assert_eq!(
+            app.slideshow_deadline(),
+            Some(t0 + Duration::from_millis(500))
+        );
+        let before = Instant::now();
+        app.set_slideshow_interval(Duration::from_secs(2));
+        let after = Instant::now();
+        let deadline = app.slideshow_deadline().unwrap();
+        assert!(deadline >= before + Duration::from_secs(2));
+        assert!(deadline <= after + Duration::from_secs(2));
+        app.set_slideshow_interval(Duration::from_secs(9999));
+        assert!(app.slideshow_deadline().unwrap() <= Instant::now() + Duration::from_secs(3600));
+        assert!(app.slideshow_deadline().unwrap() > Instant::now() + Duration::from_secs(3599));
+
+        // Non-browser and empty apps never start a slideshow.
+        let mut dmenu = dmenu_app(&["a", "b"]);
+        assert!(!dmenu.toggle_slideshow(Instant::now()));
+        assert!(!dmenu.slideshow_active());
+        let mut empty = images_app(Vec::new());
+        assert!(!empty.toggle_slideshow(Instant::now()));
+        assert!(!empty.slideshow_active());
+    }
+
+    #[test]
+    fn slideshow_poll_advances_and_wraps() {
+        let mut app = images_app(vec![
+            media_entry("a.png", 10, None, false),
+            media_entry("b.png", 20, None, false),
+            media_entry("c.png", 30, None, false),
+        ]);
+        let t0 = Instant::now();
+        assert!(app.toggle_slideshow(t0));
+        assert_eq!(app.selected_entry().unwrap().text, "a.png");
+        // Not due: no selection change.
+        assert_eq!(app.slideshow_poll(t0 + Duration::from_millis(4999)), None);
+        assert_eq!(app.selected_entry().unwrap().text, "a.png");
+
+        // At due: advances exactly one row and re-arms from the tick.
+        let t1 = t0 + Duration::from_secs(5);
+        assert_eq!(app.slideshow_poll(t1), Some(PathBuf::from("b.png")));
+        assert_eq!(app.selected_entry().unwrap().text, "b.png");
+        assert_eq!(app.slideshow_deadline(), Some(t1 + Duration::from_secs(5)));
+        assert!(app.slideshow_active());
+        // A second poll at the same instant does not advance twice.
+        assert_eq!(app.slideshow_poll(t1), None);
+        assert_eq!(app.selected_entry().unwrap().text, "b.png");
+
+        // Late tick: one advance, next due measured from the late tick.
+        let late = t1 + Duration::from_secs(12);
+        assert_eq!(app.slideshow_poll(late), Some(PathBuf::from("c.png")));
+        assert_eq!(
+            app.slideshow_deadline(),
+            Some(late + Duration::from_secs(5))
+        );
+
+        // Last row wraps around to the first selectable row.
+        let t2 = late + Duration::from_secs(5);
+        assert_eq!(app.slideshow_poll(t2), Some(PathBuf::from("a.png")));
+        assert_eq!(app.selected_entry().unwrap().text, "a.png");
+
+        // Inactive slideshow never advances.
+        app.stop_slideshow();
+        assert_eq!(app.slideshow_poll(t2 + Duration::from_secs(60)), None);
+        assert_eq!(app.selected_entry().unwrap().text, "a.png");
+        assert!(app.slideshow_poll(t2).is_none());
+    }
+
+    #[test]
+    fn slideshow_poll_returns_image_path_only() {
+        // A directory row in the filebrowser advances selection without
+        // requesting a wallpaper apply.
+        let mut note = media_entry("note.txt", 1, None, false);
+        note.media.as_mut().unwrap().format = None;
+        let mut app = App::new(
+            ModeId::Filebrowser,
+            vec![media_entry("dir", 0, None, true), note],
+            Settings::default(),
+        );
+        app.set_sort(Some(SortMode::Name));
+        let t0 = Instant::now();
+        assert!(app.toggle_slideshow(t0));
+        assert_eq!(app.selected_entry().unwrap().text, "dir");
+        let t1 = t0 + Duration::from_secs(5);
+        assert_eq!(app.slideshow_poll(t1), None);
+        assert_eq!(app.selected_entry().unwrap().text, "note.txt");
+        // The run keeps going even when the advanced row is not an image.
+        assert!(app.slideshow_active());
+        assert_eq!(app.slideshow_deadline(), Some(t1 + Duration::from_secs(5)));
+
+        // In inspect mode only inspectable images are advance targets.
+        let mut inspect = images_app(vec![
+            media_entry("a.png", 10, None, false),
+            media_entry("sub", 0, None, true),
+            media_entry("b.png", 20, None, false),
+        ]);
+        inspect.handle_action(KeyAction::Inspect);
+        assert!(inspect.inspect_active());
+        let t0 = Instant::now();
+        assert!(inspect.toggle_slideshow(t0));
+        assert_eq!(
+            inspect.slideshow_poll(t0 + Duration::from_secs(5)),
+            Some(PathBuf::from("b.png"))
+        );
+        assert_eq!(inspect.selected_entry().unwrap().text, "b.png");
+    }
+
+    #[test]
+    fn slideshow_stops_on_manual_events() {
+        let entries = || {
+            vec![
+                media_entry("a.png", 10, None, false),
+                media_entry("b.png", 20, None, false),
+            ]
+        };
+        let start = |app: &mut App, t0: Instant| {
+            assert!(app.toggle_slideshow(t0));
+            assert!(app.slideshow_active());
+        };
+        let t0 = Instant::now();
+        // Manual navigation, accept, cancel.
+        for action in [
+            KeyAction::Down,
+            KeyAction::Up,
+            KeyAction::PageDown,
+            KeyAction::End,
+            KeyAction::Accept,
+            KeyAction::Cancel,
+        ] {
+            let mut app = images_app(entries());
+            start(&mut app, t0);
+            let _ = app.handle_action(action);
+            assert!(!app.slideshow_active(), "{action:?} stopped slideshow");
+            assert_eq!(app.slideshow_deadline(), None);
+        }
+        // Pointer selection.
+        let mut app = images_app(entries());
+        start(&mut app, t0);
+        assert!(app.select_row_at(1));
+        assert!(!app.slideshow_active());
+        // Clicking the already-selected row still stops it.
+        let mut app = images_app(entries());
+        start(&mut app, t0);
+        assert!(!app.select_row_at(0));
+        assert!(!app.slideshow_active());
+        // Mode replacement.
+        let mut app = images_app(entries());
+        start(&mut app, t0);
+        app.replace_mode(ModeId::Images, entries(), String::new());
+        assert!(!app.slideshow_active());
+        // Text editing.
+        let mut app = images_app(entries());
+        start(&mut app, t0);
+        assert!(app.insert_text("x"));
+        assert!(!app.slideshow_active());
+        let mut app = images_app(entries());
+        start(&mut app, t0);
+        app.insert_text("x");
+        assert!(app.backspace());
+        assert!(!app.slideshow_active());
+        // Leaving inspect via Cancel stops; entering inspect does not.
+        let mut app = images_app(entries());
+        start(&mut app, t0);
+        app.handle_action(KeyAction::Inspect);
+        assert!(app.inspect_active());
+        assert!(app.slideshow_active());
+        app.handle_action(KeyAction::Cancel);
+        assert!(!app.inspect_active());
+        assert!(!app.slideshow_active());
+        // Opening the context menu stops.
+        let mut app = images_app(entries());
+        app.handle_action(KeyAction::Inspect);
+        start(&mut app, t0);
+        assert!(app.open_context_menu(None));
+        assert!(!app.slideshow_active());
+        // The slideshow's own advance does not stop the run.
+        let mut app = images_app(entries());
+        start(&mut app, t0);
+        assert!(app.slideshow_poll(t0 + Duration::from_secs(5)).is_some());
+        assert!(app.slideshow_active());
+    }
+
+    #[test]
+    fn slideshow_survives_zoom_and_hud_toggle() {
+        let mut app = images_app(vec![
+            media_entry("a.png", 10, None, false),
+            media_entry("b.png", 20, None, false),
+        ]);
+        app.handle_action(KeyAction::Inspect);
+        assert!(app.inspect_active());
+        let t0 = Instant::now();
+        assert!(app.toggle_slideshow(t0));
+        app.handle_action(KeyAction::InspectHud);
+        assert!(app.slideshow_active());
+        app.handle_action(KeyAction::InspectZoomIn);
+        assert!(app.slideshow_active());
+        app.handle_action(KeyAction::InspectZoomReset);
+        assert!(app.slideshow_active());
+        assert_eq!(app.slideshow_deadline(), Some(t0 + Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn hud_mtime_cache_rebuilds_only_on_selection_change() {
+        let modified = 1_700_000_000u64;
+        let mut app = images_app(vec![
+            media_entry("a.png", 10, Some(modified), false),
+            media_entry("b.png", 20, None, false),
+            media_entry("c.png", 30, Some(modified + 3660), false),
+        ]);
+        let expected = format_timestamp_local(modified as i64);
+        assert_eq!(expected.len(), 16);
+        assert_eq!(app.hud_mtime_text(), Some(expected.clone()));
+        let key = app.hud_mtime.borrow().key;
+        assert_eq!(key, Some((Some(0), app.rows[0].entry, modified)));
+
+        // Hit: the cached string is returned without reformatting.
+        app.hud_mtime.borrow_mut().text = Some("sentinel".to_string());
+        assert_eq!(app.hud_mtime_text(), Some("sentinel".to_string()));
+
+        // Selection change invalidates the cache and rebuilds the string.
+        assert!(app.select_matching("b.png", None));
+        assert_eq!(app.hud_mtime_text(), None);
+        assert!(app.select_matching("c.png", None));
+        let second = format_timestamp_local((modified + 3660) as i64);
+        assert_eq!(app.hud_mtime_text(), Some(second));
+        assert_ne!(
+            app.hud_mtime.borrow().key,
+            Some((Some(0), app.rows[0].entry, modified))
+        );
+        // Re-reading the same selection is a cache hit.
+        app.hud_mtime.borrow_mut().text = Some("sentinel-2".to_string());
+        assert_eq!(app.hud_mtime_text(), Some("sentinel-2".to_string()));
     }
 }

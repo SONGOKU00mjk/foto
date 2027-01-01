@@ -79,6 +79,11 @@ impl<'a> Decoder<'a> {
         Ok(out)
     }
 
+    /// Raw bytes, for formats that store arbitrary (possibly non-UTF-8) data.
+    pub fn bytes(&mut self, n: usize) -> Result<&'a [u8], &'static str> {
+        self.take(n)
+    }
+
     pub fn u8(&mut self) -> Result<u8, &'static str> {
         Ok(self.take(1)?[0])
     }

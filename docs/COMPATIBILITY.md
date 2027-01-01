@@ -9,7 +9,7 @@
 | `drun` | Applications from XDG application directories, frecency-ranked. |
 | `run` | Executables from `$PATH`, cached. |
 | `dmenu` | Stdin picker; one-shot, never in the Tab cycle. |
-| `images` | Image browser; `Enter` applies a wallpaper. |
+| `images` | Image browser; `Enter` applies a wallpaper, `s` toggles the slideshow, `Ctrl+F`/`Ctrl+Shift+F` add/remove favorites (persisted overlay merged with `[images] favorites`; `★` badge on favorite rows). |
 | `wallpaper` | Alias for `images`. `--show wallpaper` / `default_mode = "wallpaper"` open the picker. |
 | `filebrowser` | Directory browser; files open with `xdg-open`. |
 | `window` | Foreign-toplevel list/activation. |
@@ -64,11 +64,15 @@ Subcommands:
 ```sh
 foto images [PATH...]      # image browser; "-" reads image paths from stdin
 foto wallpaper [PATH...]   # direct apply for one file; picker otherwise
+foto favorites list [--config <path>]  # effective favorites, one path per line
+foto favorites add <path>  # add PATH to the favorites overlay
+foto favorites remove <path>  # hide PATH with a tombstone
 ```
 
 - `foto wallpaper PATH` applies `PATH` **directly** only when it is the single path, is not `-`, and is not a directory. It exits 0 on success and prints the adapter error on failure. No window opens, so there is no focused output; `{output}` requires `[wallpaper] output`.
 - With no path, a directory, multiple paths, or `-`, `foto wallpaper` opens the image picker.
 - Flags may appear before or after paths; relative paths are resolved from the current directory.
+- `foto favorites ...` is dispatched before mode selection and needs no compositor. `list` prints the effective favorites (config `[images] favorites` merged with the overlay at `$XDG_STATE_HOME/foto/favorites`) one per line and exits 0; `add` and `remove` update the overlay atomically (private permissions), print nothing, and exit 0. `PATH` is normalized like the UI (`~` expansion and relative-to-current-directory). Errors (overlay unreadable/corrupt, config failure, bad usage) print `foto: favorites: ...` or a usage message on stderr and exit 1; `--help` exits 0. A corrupt overlay fails `favorite` CLI commands instead of being silently replaced, while the GUI ignores it with a stderr warning and keeps config favorites.
 
 Intentional differences from Rofi/Fuzzel:
 
@@ -278,6 +282,8 @@ There are no CLI flags for these settings. RTL shaping requires a build with the
 | `mpvpaper` | `mpvpaper <mpvpaper_args...> OUTPUT PATH` | spawn-and-replace; output is the focused/configured output or `all` |
 | `custom` | `[wallpaper] command` | shell string or argv list; takes precedence over `backend` |
 
+Slideshow (`images`/`wallpaper` browser, `s`, `[images] slideshow_interval`, clamped 500 ms–3600 s, default 5 s) applies each selected image through the same wallpaper backend/command path on a detached worker thread, advancing once per interval and wrapping at the end of the list; it is stopped by manual navigation/accept/cancel/mode switch/text edit/pointer selection. A higher-resolution inspect zoom re-decodes from the same thumbnail cache in the background (200 ms debounce, at most one outstanding request, up to the 8192 bucket) and falls back to upscaling the current preview while it loads.
+
 Placeholders for `command`, `[custom]`, and `wbg_args`/`mpvpaper_args`: `{path}`, `{raw_path}`, `{filename}`, `{dir}`, `{output}`, `{width}`, `{height}` (shell-quoted in shell templates, raw in argv; `{path}` raw in argv). Missing `{output}` or unreadable dimensions fail before running the command.
 
 Failure behavior: missing binaries, empty/invalid options, failed `awww`/`swww`/`hyprctl` requests, and spawn errors surface a non-zero exit with the adapter's error (including stderr when available). The only automatic retry is the hyprpaper legacy-to-new request fallback.
@@ -309,7 +315,7 @@ Animated GIF and WebP play in split preview and inspect. Animation decoding is b
 
 What is covered in CI:
 
-- Unit tests for CLI parsing, config/KDL, Rofi theme imports/cache/selectors/non-ASCII, dmenu headers/metadata, script callbacks/data/custom-input placement, drun/run cache invalidation, keybindings, app navigation/grid math/favorites/inspect, wallpaper args/detection/process matching, media decoding (SVGZ, animation limits/cancellation, static WebP), cache LRU/TTL, scheduler generations, symlink loops, and Wayland helpers.
+- Unit tests for CLI parsing (including `foto favorites list|add|remove`), config/KDL (including `slideshow_interval` parsing/clamping), Rofi theme imports/cache/selectors/non-ASCII, dmenu headers/metadata, script callbacks/data/custom-input placement, drun/run cache invalidation, keybindings, app navigation/grid math/favorites overlay/slideshow/inspect, HUD mtime formatting, zoom/pan LOD bucket selection and debounce/cache reuse, wallpaper args/detection/process matching/slideshow worker thread, favorites CLI, media decoding (SVGZ, animation limits/cancellation, static WebP), cache LRU/TTL, scheduler generations, symlink loops, fit-path pixel identity, and Wayland helpers.
 - `scripts/test-install.sh` runs offline and verifies installer syntax, removed options, dry-run plans without clone/fetch, `--package` validation, and `--no-deps` handling.
 
 What the live compatibility suite covers (`scripts/compat-smoke.py`, run manually in a Wayland session with `wp_virtual_keyboard` support and mock wallpaper tools):

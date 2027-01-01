@@ -298,39 +298,62 @@ fn human_size(bytes: u64) -> String {
     }
 }
 
-fn info_line(entry: &Entry, view: &MediaView, app: &App) -> String {
+fn info_line(entry: &Entry, view: &MediaView, app: &App, with_mtime: bool) -> String {
     let position = app
         .selected
         .map(|selected| format!("{} / {}", selected + 1, app.rows.len()))
         .unwrap_or_else(|| format!("0 / {}", app.rows.len()));
-    match &entry.media {
+    let mtime = if with_mtime {
+        app.hud_mtime_text()
+    } else {
+        None
+    };
+    let mut line = match &entry.media {
         Some(media) => {
             if media.is_dir {
-                return format!("{}  |  directory  |  {position}", entry.text);
-            }
-            let (width, height) = view
-                .dimensions
-                .get(&media.path)
-                .copied()
-                .or_else(|| media.width.zip(media.height))
-                .unwrap_or((0, 0));
-            let dimensions = if width > 0 && height > 0 {
-                format!("{width}x{height}")
+                match &mtime {
+                    Some(mtime) => {
+                        format!("{}  |  directory  |  {mtime}  |  {position}", entry.text)
+                    }
+                    None => format!("{}  |  directory  |  {position}", entry.text),
+                }
             } else {
-                "…".to_string()
-            };
-            let format_name = media.format.as_deref().unwrap_or("unknown");
-            format!(
-                "{}  |  {}  |  {}  |  {}  |  {}",
-                entry.text,
-                dimensions,
-                format_name,
-                human_size(media.file_size),
-                position
-            )
+                let (width, height) = view
+                    .dimensions
+                    .get(&media.path)
+                    .copied()
+                    .or_else(|| media.width.zip(media.height))
+                    .unwrap_or((0, 0));
+                let dimensions = if width > 0 && height > 0 {
+                    format!("{width}x{height}")
+                } else {
+                    "…".to_string()
+                };
+                let format_name = media.format.as_deref().unwrap_or("unknown");
+                match &mtime {
+                    Some(mtime) => format!(
+                        "{}  |  {}  |  {}  |  {}  |  {mtime}  |  {position}",
+                        entry.text,
+                        dimensions,
+                        format_name,
+                        human_size(media.file_size),
+                    ),
+                    None => format!(
+                        "{}  |  {}  |  {}  |  {}  |  {position}",
+                        entry.text,
+                        dimensions,
+                        format_name,
+                        human_size(media.file_size),
+                    ),
+                }
+            }
         }
         None => entry.text.clone(),
+    };
+    if app.slideshow_active() {
+        line.push_str("  |  slideshow");
     }
+    line
 }
 
 fn selected_entry(app: &App) -> Option<&Entry> {
@@ -433,7 +456,7 @@ fn draw_preview_pane(
         sk_color(colors.selection_background.with_opacity(0.75)),
     );
     if let Some(entry) = entry {
-        let line = info_line(entry, view, app);
+        let line = info_line(entry, view, app, false);
         let baseline =
             strip_y + (metadata_h - (text.ascent() - text.descent())) / 2.0 + text.ascent();
         text.draw_text_styled(
@@ -509,6 +532,36 @@ fn draw_list_pane(
                 } else {
                     content_x += icon_size + adv;
                 }
+            }
+        }
+        if entry
+            .media
+            .as_ref()
+            .is_some_and(|media| app.is_favorite(&media.path))
+        {
+            let star = if text.covers_char('★') { "★" } else { "*" };
+            let star_w = text.text_width_directional(star, crate::text::TextDirection::Auto);
+            let star_x = if rtl {
+                content_edge - star_w
+            } else {
+                content_x
+            };
+            text.draw_text_styled(
+                pm,
+                star_x,
+                baseline,
+                star,
+                colors.highlight,
+                colors.highlight,
+                &[],
+                star_w.max(1.0),
+                crate::text::TextDirection::Auto,
+                align,
+            );
+            if rtl {
+                content_edge -= star_w + adv;
+            } else {
+                content_x += star_w + adv;
             }
         }
         let color = if selected {
@@ -670,6 +723,36 @@ fn draw_grid(
                 sk_color(colors.highlight.with_opacity(0.9)),
             );
         }
+        if entry
+            .media
+            .as_ref()
+            .is_some_and(|media| app.is_favorite(&media.path))
+        {
+            // Top-right star badge; mirrors the mark badge but on the
+            // opposite edge so both can be shown at once. The embedded
+            // default font lacks U+2605, so fall back to ASCII '*' rather
+            // than drawing a tofu box.
+            let star = if text.covers_char('★') { "★" } else { "*" };
+            let star_w = 18.0 * scale;
+            let star_x = if layout.rtl {
+                x + 4.0 * scale
+            } else {
+                x + cell_w - 4.0 * scale - star_w
+            };
+            let baseline = y + 4.0 * scale + 18.0 * scale - 4.0 * scale;
+            text.draw_text_styled(
+                pm,
+                star_x,
+                baseline,
+                star,
+                colors.highlight,
+                colors.highlight,
+                &[],
+                star_w,
+                crate::text::TextDirection::Auto,
+                align,
+            );
+        }
         if caption_h > 0.0 {
             let baseline = y + cell_h + (caption_h - line_box) / 2.0 + text.ascent();
             let color = if selected {
@@ -780,7 +863,7 @@ fn draw_inspect(
             sk_color(colors.selection_background.with_opacity(0.85)),
         );
         if let Some(entry) = entry {
-            let line = inspect_hud_line(info_line(entry, view, app), app.inspect_zoom());
+            let line = inspect_hud_line(info_line(entry, view, app, true), app.inspect_zoom());
             let baseline = hud.y + (hud.h - (text.ascent() - text.descent())) / 2.0 + text.ascent();
             text.draw_text_styled(
                 pm,
@@ -1061,5 +1144,157 @@ mod tests {
             inspect_hud_line(base.clone(), 1.333),
             format!("{base}  |  133%")
         );
+    }
+
+    fn info_entry(
+        text: &str,
+        is_dir: bool,
+        modified: Option<u64>,
+        format: Option<&str>,
+    ) -> crate::entry::Entry {
+        use crate::entry::MediaInfo;
+        crate::entry::Entry {
+            text: text.to_string(),
+            extra: None,
+            info: None,
+            icon: None,
+            selectable: true,
+            source_index: 0,
+            action: crate::entry::Action::None,
+            bias: 0,
+            frecency_key: None,
+            origin: crate::entry::ModeId::Images,
+            media: Some(MediaInfo {
+                path: std::path::PathBuf::from(text),
+                is_dir,
+                file_size: 2048,
+                modified_secs: modified,
+                format: format.map(str::to_string),
+                width: None,
+                height: None,
+                random_rank: 0,
+            }),
+        }
+    }
+
+    fn info_app(entry: &crate::entry::Entry) -> crate::app::App {
+        use crate::app::{App, Settings};
+        use crate::entry::ModeId;
+        let mut app = App::new(ModeId::Images, vec![entry.clone()], Settings::default());
+        app.selected = Some(0);
+        app
+    }
+
+    fn empty_view<'a>(
+        grid: &'a std::collections::HashMap<std::path::PathBuf, std::sync::Arc<tiny_skia::Pixmap>>,
+        dims: &'a std::collections::HashMap<std::path::PathBuf, (u32, u32)>,
+        icons: &'a std::collections::HashMap<String, std::sync::Arc<tiny_skia::Pixmap>>,
+    ) -> crate::ui::MediaView<'a> {
+        use crate::ui::MediaView;
+        MediaView {
+            grid,
+            preview: None,
+            dimensions: dims,
+            icons,
+        }
+    }
+
+    #[test]
+    fn info_line_hud_includes_mtime_and_slideshow() {
+        use super::info_line;
+        use std::collections::HashMap;
+        let entry = info_entry("photo.png", false, Some(0), Some("PNG"));
+        let mut app = info_app(&entry);
+        let grid = HashMap::new();
+        let dims = HashMap::new();
+        let icons = HashMap::new();
+        let view = empty_view(&grid, &dims, &icons);
+        let hud = info_line(&entry, &view, &app, true);
+        // 1970-01-01 00:00 UTC is either that or the local offset, never a
+        // missing segment: the HUD always shows one formatted timestamp.
+        assert!(hud.contains("  |  "), "{hud}");
+        let mtime = app.hud_mtime_text().expect("mtime");
+        assert_eq!(mtime.len(), 16, "YYYY-MM-DD HH:MM: {mtime}");
+        assert!(hud.contains(&format!("  |  {mtime}  |  1 / 1")), "{hud}");
+        // Preview strip keeps its HEAD form: no mtime segment.
+        let strip = info_line(&entry, &view, &app, false);
+        assert!(!strip.contains(&mtime), "{strip}");
+        assert!(strip.ends_with("  |  1 / 1"), "{strip}");
+        // Inactive slideshow adds nothing to either line.
+        assert!(!app.slideshow_active());
+        // Active slideshow appends to both the HUD and the preview strip.
+        app.toggle_slideshow(std::time::Instant::now());
+        assert!(app.slideshow_active());
+        let hud_active = info_line(&entry, &view, &app, true);
+        let strip_active = info_line(&entry, &view, &app, false);
+        assert!(hud_active.ends_with("  |  slideshow"), "{hud_active}");
+        assert!(strip_active.ends_with("  |  slideshow"), "{strip_active}");
+        // No mtime: the segment and its separator are both omitted.
+        let no_mtime = info_entry("plain.png", false, None, Some("PNG"));
+        let app2 = info_app(&no_mtime);
+        let hud2 = info_line(&no_mtime, &view, &app2, true);
+        assert!(hud2.ends_with("  |  1 / 1"), "{hud2}");
+        assert!(!hud2.contains("  |    |  "), "{hud2}");
+        assert_eq!(hud2.matches("  |  ").count(), 4, "{hud2}");
+    }
+
+    #[test]
+    fn info_line_dir_hud_has_mtime() {
+        use super::info_line;
+        use std::collections::HashMap;
+        let entry = info_entry("albums", true, Some(0), None);
+        let app = info_app(&entry);
+        let grid = HashMap::new();
+        let dims = HashMap::new();
+        let icons = HashMap::new();
+        let view = empty_view(&grid, &dims, &icons);
+        let mtime = app.hud_mtime_text().expect("mtime");
+        let hud = info_line(&entry, &view, &app, true);
+        assert_eq!(hud, format!("albums  |  directory  |  {mtime}  |  1 / 1"));
+        let strip = info_line(&entry, &view, &app, false);
+        assert_eq!(strip, "albums  |  directory  |  1 / 1");
+    }
+
+    #[test]
+    fn fit_render_unchanged_zoom_1() {
+        // The fit path (zoom 1, pan 0) must draw exactly what the existing
+        // draw_fitted_high path draws: same Bicubic filter, same translate,
+        // same target rect, same pixels.
+        use super::{draw_fitted_high, draw_inspect_image};
+        let mut source = match tiny_skia::Pixmap::new(7, 5) {
+            Some(pixmap) => pixmap,
+            None => return,
+        };
+        for (i, px) in source.pixels_mut().iter_mut().enumerate() {
+            let v = (i * 37 % 256) as u8;
+            *px = tiny_skia::PremultipliedColorU8::from_rgba(v, 255 - v, v / 2 + 40, 255)
+                .expect("opaque");
+        }
+        let canvas = crate::hit::Rect::from_xywh(10.0, 20.0, 120.0, 90.0);
+        let mut fit_pm = tiny_skia::Pixmap::new(200, 150).expect("pixmap");
+        draw_fitted_high(
+            &mut fit_pm.as_mut(),
+            &source,
+            canvas.x,
+            canvas.y,
+            canvas.w,
+            canvas.h,
+        );
+        let mut zoom_pm = tiny_skia::Pixmap::new(200, 150).expect("pixmap");
+        draw_inspect_image(
+            &mut zoom_pm.as_mut(),
+            &source,
+            canvas,
+            (canvas.w, canvas.h),
+            1.0,
+            (0.0, 0.0),
+        );
+        assert_eq!(
+            fit_pm.data(),
+            zoom_pm.data(),
+            "fit path (zoom 1, pan 0) must be pixel-identical to draw_fitted_high"
+        );
+        // Sanity: the image actually painted non-background pixels.
+        assert!(fit_pm.data().iter().any(|&b| b != 0));
     }
 }

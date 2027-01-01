@@ -110,6 +110,9 @@ favorites = []
 # Fallback directory for "images", and the starting directory for "filebrowser"
 # (before favorites[0], then the current directory).
 # root = "~/Pictures/Wallpapers"
+# Wallpaper slideshow interval: integer seconds or a duration like "5s" /
+# "500ms" / "1m". Clamped to 0.5s..3600s. Toggle with "s" in images/filebrowser.
+# slideshow_interval = 5
 # Recursively scan directories (max_depth limits how deep, 0-64).
 recursive = true
 max_depth = 8

@@ -170,6 +170,26 @@ pub fn run_custom_action(
     run_custom(template, &ctx)
 }
 
+/// Run the configured wallpaper action on a detached worker thread so the UI
+/// thread is never blocked (used by slideshow). The thread runs the same
+/// apply path; done receives Ok(path) when the action completed or
+/// Err(message) when it failed.
+pub fn spawn_apply(
+    config: WallpaperConfig,
+    path: PathBuf,
+    focused_output: Option<String>,
+    done: std::sync::mpsc::Sender<Result<PathBuf, String>>,
+) -> Result<(), String> {
+    std::thread::Builder::new()
+        .name("foto-slideshow".to_string())
+        .spawn(move || {
+            let outcome = apply(&config, &path, focused_output.as_deref()).map(|()| path);
+            let _ = done.send(outcome);
+        })
+        .map(|_| ())
+        .map_err(|err| format!("cannot start slideshow worker: {err}"))
+}
+
 /// Apply the configured wallpaper action to `path`.
 ///
 /// `focused_output` is the name of the focused Wayland output reported by the
@@ -1361,6 +1381,57 @@ mod tests {
         assert_eq!(lines.len(), 2, "calls: {calls}");
         assert_eq!(lines[0], "hyprpaper reload ,/tmp/w.png");
         assert_eq!(lines[1], "hyprpaper wallpaper ,/tmp/w.png");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn slideshow_wallpaper_spawn_apply() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+        let dir = crate::test_root().join(format!("foto-slideshow-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let image = dir.join("slide.png");
+        // Minimal 1x1 RGB PNG.
+        fs::write(
+            &image,
+            [
+                0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+                0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+                0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78,
+                0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92,
+                0xef, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+            ],
+        )
+        .unwrap();
+
+        // Success: the custom command exits 0 and done receives the path.
+        let config = WallpaperConfig {
+            command: Some(CommandTemplate::Shell("true".to_string())),
+            ..WallpaperConfig::default()
+        };
+        let (tx, rx) = mpsc::channel();
+        let started = Instant::now();
+        spawn_apply(config, image.clone(), Some("DP-1".to_string()), tx).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "spawn_apply must not block the UI thread"
+        );
+        let outcome = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("worker result");
+        assert_eq!(outcome, Ok(image.clone()));
+
+        // Failure: a missing image fails in apply and surfaces an Err message.
+        let missing = dir.join("missing.png");
+        let (tx, rx) = mpsc::channel();
+        spawn_apply(WallpaperConfig::default(), missing.clone(), None, tx).unwrap();
+        let outcome = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("worker result");
+        let err = outcome.expect_err("missing image must fail");
+        assert!(!err.is_empty(), "error message should explain the failure");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -175,6 +175,9 @@ pub enum Action {
     ToggleHidden,
     ContextMenu,
     Copy,
+    Slideshow,
+    FavoriteAdd,
+    FavoriteRemove,
     InspectZoomIn,
     InspectZoomOut,
     InspectZoomReset,
@@ -210,6 +213,11 @@ impl Action {
             "toggle-hidden" | "hidden" => Ok(Action::ToggleHidden),
             "context-menu" | "contextmenu" | "menu" => Ok(Action::ContextMenu),
             "copy" => Ok(Action::Copy),
+            "slideshow" | "slideshow-toggle" | "slide-show" => Ok(Action::Slideshow),
+            // Must precede the `favorite-` numeric arm below, which would
+            // otherwise try to parse "add"/"remove" as a favorite index.
+            "favorite-add" | "favorites-add" => Ok(Action::FavoriteAdd),
+            "favorite-remove" | "favorites-remove" => Ok(Action::FavoriteRemove),
             "inspect-zoom-in" | "zoom-in" => Ok(Action::InspectZoomIn),
             "inspect-zoom-out" | "zoom-out" => Ok(Action::InspectZoomOut),
             "inspect-zoom-reset" | "zoom-reset" => Ok(Action::InspectZoomReset),
@@ -290,6 +298,9 @@ impl KeyMap {
         map.bind_list(Action::ToggleHidden, &["ctrl+h"]);
         map.bind_list(Action::ContextMenu, &["Menu"]);
         map.bind_list(Action::Copy, &["ctrl+c"]);
+        map.bind_list(Action::Slideshow, &["s"]);
+        map.bind_list(Action::FavoriteAdd, &["ctrl+f"]);
+        map.bind_list(Action::FavoriteRemove, &["ctrl+shift+f"]);
         map.bind_list(Action::InspectZoomIn, &["=", "+", "shift+plus"]);
         map.bind_list(Action::InspectZoomOut, &["-"]);
         map.bind_list(Action::InspectZoomReset, &["0"]);
@@ -680,5 +691,81 @@ mod tests {
             key_from_event(xkbcommon::xkb::keysyms::KEY_KP_Add, "+"),
             Some(Key::Char('+'))
         );
+    }
+}
+
+#[cfg(test)]
+mod slideshow_favorite_key_tests {
+    use super::*;
+
+    #[test]
+    fn parses_slideshow_and_favorite_edit_actions() {
+        for name in ["slideshow", "slideshow-toggle", "slide-show"] {
+            assert_eq!(Action::parse(name).unwrap(), Action::Slideshow, "{name}");
+        }
+        for name in ["favorite-add", "favorites-add"] {
+            assert_eq!(Action::parse(name).unwrap(), Action::FavoriteAdd, "{name}");
+        }
+        for name in ["favorite-remove", "favorites-remove"] {
+            assert_eq!(
+                Action::parse(name).unwrap(),
+                Action::FavoriteRemove,
+                "{name}"
+            );
+        }
+        // Numeric favorite indexing is unchanged.
+        assert_eq!(Action::parse("favorite-1").unwrap(), Action::Favorite(1));
+        assert_eq!(Action::parse("favorite-9").unwrap(), Action::Favorite(9));
+        assert!(Action::parse("favorite-0").is_err());
+        assert!(Action::parse("favorite-10").is_err());
+        assert!(Action::parse("favorite-foo").is_err());
+        assert!(Action::parse("slideshow-bogus").is_err());
+    }
+
+    #[test]
+    fn defaults_bind_s_ctrl_f_ctrl_shift_f() {
+        let map = KeyMap::defaults();
+        assert_eq!(
+            map.action_for(&Chord::parse("s").unwrap()),
+            Some(Action::Slideshow)
+        );
+        assert_eq!(
+            map.action_for(&Chord::parse("ctrl+f").unwrap()),
+            Some(Action::FavoriteAdd)
+        );
+        assert_eq!(
+            map.action_for(&Chord::parse("ctrl+shift+f").unwrap()),
+            Some(Action::FavoriteRemove)
+        );
+        // The three new chords are distinct and were not bound before.
+        let ctrl_f = Chord::parse("ctrl+f").unwrap();
+        let ctrl_shift_f = Chord::parse("ctrl+shift+f").unwrap();
+        assert_ne!(ctrl_f, ctrl_shift_f);
+        let mut seen = std::collections::HashSet::new();
+        for (chord, action) in &map.bindings {
+            assert!(
+                seen.insert(*chord),
+                "duplicate chord binding {:?} ({:?})",
+                chord,
+                action
+            );
+        }
+        // Action::parse round-trips the action names used in config keybinds.
+        for (name, expected) in [
+            ("slideshow", Action::Slideshow),
+            ("favorite-add", Action::FavoriteAdd),
+            ("favorite-remove", Action::FavoriteRemove),
+        ] {
+            assert_eq!(Action::parse(name).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn slideshow_and_favorites_not_inspect_only() {
+        assert!(!Action::Slideshow.is_inspect_only());
+        assert!(!Action::FavoriteAdd.is_inspect_only());
+        assert!(!Action::FavoriteRemove.is_inspect_only());
+        assert!(!Action::Copy.is_inspect_only());
+        assert!(Action::InspectHud.is_inspect_only());
     }
 }

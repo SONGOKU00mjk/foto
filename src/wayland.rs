@@ -199,6 +199,9 @@ pub struct Runtime {
     /// Registry flags: the compositor advertises a data-control manager.
     ext_data_control: bool,
     wlr_data_control: bool,
+    /// Slideshow wallpaper apply: one outstanding worker at a time.
+    slideshow_rx: Option<mpsc::Receiver<Result<PathBuf, String>>>,
+    slideshow_outstanding: Option<PathBuf>,
 }
 
 /// Pending fast-failure check for a freshly spawned clipboard helper.
@@ -292,6 +295,8 @@ impl Runtime {
             status_until: None,
             ext_data_control: false,
             wlr_data_control: false,
+            slideshow_rx: None,
+            slideshow_outstanding: None,
         })
     }
 
@@ -755,6 +760,11 @@ impl Runtime {
                         self.copy_current();
                         return true;
                     }
+                    // Plain `s` (no ctrl/alt/super) stays type-to-filter text
+                    // outside inspect; a modified or remapped chord dispatches.
+                    // Inspect consumes it as the slideshow toggle.
+                    KeyAction::Slideshow
+                        if !self.app.inspect_active() && !has_command_modifier(&chord) => {}
                     // Inspect-only actions (h/j/k/l/t by default) fall through
                     // to ordinary text input when the inspect view is inactive.
                     action if action.is_inspect_only() && !self.app.inspect_active() => {}
@@ -762,6 +772,7 @@ impl Runtime {
                         // Fall through to text input so Space can be typed.
                     }
                     KeyAction::ModeNext | KeyAction::ModePrev => {
+                        self.app.stop_slideshow();
                         if self.app.cycle_modes {
                             let forward = action == KeyAction::ModeNext;
                             self.outcome = Some(WindowOutcome::SwitchMode { forward });
@@ -1731,6 +1742,7 @@ impl Runtime {
     }
 
     fn handle_script_accept(&mut self) {
+        self.app.stop_slideshow();
         // Enter on a matched row accepts it; Enter with an unmatched custom
         // query invokes the script with ROFI_RETV=2 and the query as argument.
         if self.app.rows.is_empty() && !self.app.input.is_empty() && !self.app.only_match {
@@ -1763,6 +1775,89 @@ impl Runtime {
         self.running = false;
         self.repeat_key = None;
         self.repeat_next = None;
+    }
+
+    /// Drive the inspect LOD layer: read the canvas from the current frame
+    /// layout and let MediaSession debounce/request a higher-bucket decode.
+    fn service_lod(&mut self, now: Instant) -> bool {
+        if !self.app.inspect_active() {
+            if let Some(media) = self.media.as_mut() {
+                media.reset_lod();
+            }
+            return false;
+        }
+        let canvas = self
+            .renderer
+            .as_ref()
+            .and_then(|renderer| renderer.frame_layout(&self.app).inspect_canvas)
+            .filter(|canvas| canvas.w > 0.0 && canvas.h > 0.0);
+        let Some(canvas) = canvas else {
+            return false;
+        };
+        let media = self.media.as_mut();
+        media.is_some_and(|media| media.service_lod(&self.app, (canvas.w, canvas.h), now))
+    }
+
+    /// Advance the slideshow when due; at most one wallpaper apply is in
+    /// flight. Returns true when the selection or status changed.
+    fn poll_slideshow(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        if let Some(rx) = self.slideshow_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(_)) => {
+                    self.slideshow_outstanding = None;
+                }
+                Ok(Err(err)) => {
+                    self.slideshow_outstanding = None;
+                    self.set_status_toast(format!("slideshow: {err}"));
+                    changed = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.slideshow_rx = Some(rx);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.slideshow_outstanding = None;
+                }
+            }
+        }
+        if self.app.slideshow_active()
+            && self.app.slideshow_due(now)
+            && self.slideshow_outstanding.is_none()
+        {
+            let before_selected = self.app.selected;
+            let before_due = self.app.slideshow_deadline();
+            if let Some(path) = self.app.slideshow_poll(now) {
+                let config = self.app.wallpaper_config().cloned().unwrap_or_default();
+                let focused = self.focused_output_name();
+                let (tx, rx) = mpsc::channel();
+                match crate::wallpaper::spawn_apply(config, path.clone(), focused, tx) {
+                    Ok(()) => {
+                        self.slideshow_rx = Some(rx);
+                        self.slideshow_outstanding = Some(path);
+                    }
+                    Err(err) => {
+                        self.set_status_toast(format!("slideshow: {err}"));
+                    }
+                }
+            }
+            // poll always reschedules when due, even when the new row is a
+            // directory (selection moved, no wallpaper applied).
+            if self.app.selected != before_selected || self.app.slideshow_deadline() != before_due {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Persist the favorites overlay when the App marked it dirty.
+    fn persist_favorites(&mut self) {
+        if !self.app.take_favorites_dirty() {
+            return;
+        }
+        let (_, overlay) = self.app.favorites_snapshot();
+        if let Err(err) = overlay.save(&crate::favorites::default_path()) {
+            self.set_status_toast(format!("favorites: {err}"));
+        }
     }
 
     fn on_thumb_result(&mut self, result: ThumbResult) {
@@ -1835,10 +1930,18 @@ impl Runtime {
             if media.poll_animation(now) {
                 changed = true;
             }
+            if self.service_lod(now) {
+                changed = true;
+            }
             if changed {
                 self.dirty = true;
             }
         }
+        let now = Instant::now();
+        if self.poll_slideshow(now) {
+            self.dirty = true;
+        }
+        self.persist_favorites();
         if self.dirty {
             if let Err(err) = self.render_if_ready() {
                 self.fatal_error = Some(err);
@@ -1898,6 +2001,19 @@ impl Runtime {
             .clipboard_grace
             .is_some()
             .then(|| Duration::from_millis(5));
+        let slideshow = self
+            .app
+            .slideshow_deadline()
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        let slideshow_busy = self
+            .slideshow_outstanding
+            .is_some()
+            .then(|| Duration::from_millis(5));
+        let lod = self
+            .media
+            .as_ref()
+            .and_then(|media| media.lod_deadline())
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
         [
             repeat,
             icons,
@@ -1907,11 +2023,21 @@ impl Runtime {
             status,
             grace_deadline,
             grace_poll,
+            slideshow,
+            slideshow_busy,
+            lod,
         ]
         .into_iter()
         .flatten()
         .min()
     }
+}
+
+/// Whether a chord carries a command modifier (ctrl/alt/super). Shift alone
+/// does not qualify, so a remapped Shift+letter still types text. Used only
+/// to decide whether plain Slideshow chords fall through to text input.
+fn has_command_modifier(chord: &Chord) -> bool {
+    chord.mods.ctrl || chord.mods.alt || chord.mods.super_
 }
 
 /// Raw window title fallback chain matching the window entry builder:

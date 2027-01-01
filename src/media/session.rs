@@ -130,6 +130,64 @@ fn animation_worker_loop(jobs: mpsc::Receiver<AnimationJob>) {
     }
 }
 
+/// Debounce before a zoom-triggered higher-resolution decode is requested.
+pub const LOD_DEBOUNCE: Duration = Duration::from_millis(200);
+/// Highest bucket a LOD decode may request (matches the preview_bucket cap).
+pub const LOD_MAX_BUCKET: u32 = 8192;
+
+/// Smallest power-of-two bucket in 64..=8192 that can supply needed_px pixels
+/// on the image's longest side.
+pub(crate) fn lod_bucket_for(needed_px: u32) -> u32 {
+    let mut bucket = 64u32;
+    while bucket < needed_px && bucket < LOD_MAX_BUCKET {
+        bucket = bucket.saturating_mul(2);
+    }
+    bucket.clamp(64, LOD_MAX_BUCKET)
+}
+
+/// Pure LOD decision: returns the bucket this zoom needs, or None when no
+/// re-decode is required (zoom <= 1, already loaded, or capped).
+///
+/// fit is the fitted display size of the image on the inspect canvas;
+/// img_dims is the source image size (longest side bounds the needed
+/// pixels); loaded_bucket is the bucket currently supplying the preview;
+/// max_bucket is the session preview bucket (config-scaled, <= 8192).
+pub(crate) fn lod_target_bucket(
+    zoom: f32,
+    fit: (f32, f32),
+    img_dims: (u32, u32),
+    loaded_bucket: u32,
+    max_bucket: u32,
+) -> Option<u32> {
+    if !zoom.is_finite() || zoom <= 1.0 {
+        return None;
+    }
+    let max_bucket = max_bucket.clamp(64, LOD_MAX_BUCKET);
+    let source_max = img_dims.0.max(img_dims.1).max(1);
+    let displayed = fit.0.max(fit.1) * zoom;
+    if !displayed.is_finite() || displayed <= 0.0 {
+        return None;
+    }
+    let needed = (displayed.ceil() as u32).min(source_max).max(1);
+    let target = lod_bucket_for(needed).min(max_bucket);
+    (target > loaded_bucket).then_some(target)
+}
+
+/// Zoom/pan LOD state machine (max one outstanding decode).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LodState {
+    Idle,
+    Debouncing {
+        path: PathBuf,
+        bucket: u32,
+        due: Instant,
+    },
+    InFlight {
+        path: PathBuf,
+        bucket: u32,
+    },
+}
+
 fn hash_bytes(hash: &mut u64, bytes: &[u8]) {
     for byte in bytes {
         *hash ^= *byte as u64;
@@ -165,6 +223,8 @@ pub struct MediaSession {
     icon_bucket: u32,
     generation: u64,
     signature: u64,
+    lod_state: LodState,
+    preview_loaded_bucket: u32,
 }
 
 impl MediaSession {
@@ -198,6 +258,8 @@ impl MediaSession {
             icon_bucket: 0,
             generation: 0,
             signature: 0,
+            lod_state: LodState::Idle,
+            preview_loaded_bucket: 0,
         }
     }
 
@@ -242,6 +304,8 @@ impl MediaSession {
             self.grid_thumbs.clear();
             self.preview_thumb = None;
             self.preview_path = None;
+            self.preview_loaded_bucket = 0;
+            self.reset_lod();
             self.icons.clear();
             self.icon_tx = None;
             self.icon_rx = None;
@@ -273,6 +337,8 @@ impl MediaSession {
         if self.preview_path != selected_path {
             self.preview_thumb = None;
             self.preview_path = None;
+            self.preview_loaded_bucket = 0;
+            self.reset_lod();
         }
 
         // Identify the current visible window (plus a small lookahead).
@@ -374,6 +440,8 @@ impl MediaSession {
         } else {
             self.preview_thumb = None;
             self.preview_path = None;
+            self.preview_loaded_bucket = 0;
+            self.reset_lod();
         }
         self.prepare_animation(if wants_preview {
             selected_path.as_deref()
@@ -629,12 +697,144 @@ impl MediaSession {
             return false;
         };
         if preview {
-            if id.bucket == self.preview_bucket {
+            if id.bucket >= self.preview_bucket && id.bucket >= self.preview_loaded_bucket {
                 self.preview_thumb = Some(pixmap);
                 self.preview_path = Some(id.path.clone());
+                self.preview_loaded_bucket = id.bucket;
             }
         } else if id.bucket == self.grid_bucket {
             self.grid_thumbs.insert(id.path.clone(), pixmap);
+        }
+        true
+    }
+
+    /// Drop any debounce/in-flight LOD tracking. Called when inspect closes,
+    /// the selection changes, or the preview is cleared.
+    pub fn reset_lod(&mut self) {
+        self.lod_state = LodState::Idle;
+    }
+
+    /// Next instant at which a debounced LOD request fires, if any.
+    pub fn lod_deadline(&self) -> Option<Instant> {
+        match &self.lod_state {
+            LodState::Debouncing { due, .. } => Some(*due),
+            _ => None,
+        }
+    }
+
+    /// Called once per tick while inspect is active. Computes the bucket the
+    /// current zoom needs and drives Idle -> Debouncing -> InFlight. Returns
+    /// true when a higher-bucket decode was requested or a cached bucket was
+    /// promoted.
+    pub fn service_lod(&mut self, app: &App, canvas: (f32, f32), now: Instant) -> bool {
+        if !app.inspect_active() {
+            self.reset_lod();
+            return false;
+        }
+        let Some(path) = Self::selected_image_path(app) else {
+            self.reset_lod();
+            return false;
+        };
+        // Animated previews come from the animation worker; never LOD-decode a
+        // GIF/WebP static frame over an active animation.
+        if self
+            .animation
+            .as_ref()
+            .is_some_and(|animation| animation.path == path)
+            || self.animation_loading.as_deref() == Some(path.as_path())
+        {
+            self.reset_lod();
+            return false;
+        }
+        let Some(preview) = self.preview_thumb.as_ref() else {
+            self.reset_lod();
+            return false;
+        };
+        if self.preview_path.as_deref() != Some(path.as_path()) {
+            self.reset_lod();
+            return false;
+        }
+        let dims = self
+            .dimensions
+            .get(&path)
+            .copied()
+            .unwrap_or_else(|| (preview.width().max(1), preview.height().max(1)));
+        let img_dims = (dims.0.max(1), dims.1.max(1));
+        let fit = crate::hit::fit_size((img_dims.0 as f32, img_dims.1 as f32), canvas);
+        // LOD may go above the preview bucket: the higher-resolution
+        // decode is the whole point of zooming past the base preview. Capped at
+        // the same 8192 ceiling as preview_bucket (frozen decision).
+        let target = lod_target_bucket(
+            app.inspect_zoom(),
+            fit,
+            img_dims,
+            self.preview_loaded_bucket,
+            LOD_MAX_BUCKET,
+        )
+        .filter(|&bucket| {
+            // A bucket that already failed is never retried, so stop debouncing
+            // instead of waking up every LOD_DEBOUNCE forever.
+            !self.failed.contains(&ThumbId {
+                path: path.clone(),
+                bucket,
+            })
+        });
+        match self.lod_state.clone() {
+            LodState::InFlight { .. } => false,
+            LodState::Debouncing {
+                path: p,
+                bucket,
+                due,
+            } => match target {
+                None => {
+                    self.lod_state = LodState::Idle;
+                    false
+                }
+                Some(t) if p == path && t == bucket => {
+                    if now < due {
+                        return false;
+                    }
+                    self.lod_state = LodState::Idle;
+                    self.start_lod_request(&path, t)
+                }
+                Some(t) => {
+                    // Desired bucket changed (or selection changed): restart
+                    // the debounce window for the latest target.
+                    self.lod_state = LodState::Debouncing {
+                        path,
+                        bucket: t,
+                        due: now + LOD_DEBOUNCE,
+                    };
+                    false
+                }
+            },
+            LodState::Idle => match target {
+                None => false,
+                Some(t) => {
+                    self.lod_state = LodState::Debouncing {
+                        path,
+                        bucket: t,
+                        due: now + LOD_DEBOUNCE,
+                    };
+                    false
+                }
+            },
+        }
+    }
+
+    fn start_lod_request(&mut self, path: &Path, bucket: u32) -> bool {
+        let requested = self.request(path, bucket, true, Priority::Preview, true);
+        if !requested {
+            return false;
+        }
+        if self.preview_loaded_bucket >= bucket {
+            // The sync cache load promoted the bucket immediately.
+            self.lod_state = LodState::Idle;
+        } else {
+            self.lod_state = LodState::InFlight {
+                path: path.to_path_buf(),
+                bucket,
+            };
         }
         true
     }
@@ -646,23 +846,26 @@ impl MediaSession {
         preview: bool,
         priority: Priority,
         sync_cache: bool,
-    ) {
+    ) -> bool {
         let id = ThumbId {
             path: path.to_path_buf(),
             bucket,
         };
         if preview {
-            if self.preview_path.as_deref() == Some(path) && self.preview_thumb.is_some() {
-                return;
+            if self.preview_path.as_deref() == Some(path)
+                && self.preview_thumb.is_some()
+                && bucket <= self.preview_loaded_bucket
+            {
+                return false;
             }
         } else if self.grid_thumbs.contains_key(path) {
-            return;
+            return false;
         }
         if self.failed.contains(&id) || self.in_flight.contains(&id) {
-            return;
+            return false;
         }
         if sync_cache && self.load_from_cache(&id, preview) {
-            return;
+            return true;
         }
         self.in_flight.insert(id.clone());
         self.scheduler.request(
@@ -670,6 +873,7 @@ impl MediaSession {
             if preview { u64::MAX } else { self.generation },
             priority,
         );
+        true
     }
 
     /// Receive a decoded thumbnail. Results for old selections are kept only
@@ -696,17 +900,31 @@ impl MediaSession {
                         self.grid_thumbs
                             .insert(result.id.path.clone(), pixmap.clone());
                     }
-                    if result.id.bucket == self.preview_bucket
+                    if result.id.bucket >= self.preview_bucket
                         && selected_path == Some(result.id.path.as_path())
+                        && result.id.bucket >= self.preview_loaded_bucket
                     {
                         self.preview_thumb = Some(pixmap);
                         self.preview_path = Some(result.id.path.clone());
+                        self.preview_loaded_bucket = result.id.bucket;
                     }
+                }
+                if matches!(
+                    &self.lod_state,
+                    LodState::InFlight { path, .. } if path == &result.id.path
+                ) {
+                    self.lod_state = LodState::Idle;
                 }
             }
             Err(_) => {
                 // Failed decodes show a placeholder and are not retried every
                 // frame. The entry is dropped from the set on viewport change.
+                if matches!(
+                    &self.lod_state,
+                    LodState::InFlight { path, .. } if path == &result.id.path
+                ) {
+                    self.lod_state = LodState::Idle;
+                }
                 self.failed.insert(result.id);
             }
         }
@@ -1110,6 +1328,399 @@ mod tests {
         session.on_result(result, Some(&still));
         assert!(session.preview_thumb.is_some());
         assert!(session.animation.is_none());
+        drop(session);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- Zoom/pan LOD -----------------------------------------------------
+
+    fn decoded(width: u32, height: u32, source: (u32, u32)) -> DecodedImage {
+        DecodedImage {
+            width,
+            height,
+            rgba: vec![255; (width * height * 4) as usize],
+            source_width: source.0,
+            source_height: source.1,
+        }
+    }
+
+    fn thumb_result(path: &Path, bucket: u32, result: Result<DecodedImage, String>) -> ThumbResult {
+        ThumbResult {
+            id: ThumbId {
+                path: path.to_path_buf(),
+                bucket,
+            },
+            generation: u64::MAX,
+            result,
+            from_cache: false,
+        }
+    }
+
+    /// App in images inspect with the given entries selected on the first row.
+    fn lod_app(paths: &[&Path]) -> App {
+        let entries = paths
+            .iter()
+            .enumerate()
+            .map(|(index, path)| image_entry(path.to_path_buf(), index, "PNG"))
+            .collect();
+        let mut app = App::new(ModeId::Images, entries, Default::default());
+        app.set_sort(Some(crate::entry::SortMode::Name));
+        app.toggle_inspect();
+        assert!(app.inspect_active());
+        app
+    }
+
+    const LOD_CANVAS: (f32, f32) = (400.0, 300.0);
+
+    /// Zoom the inspect view around the canvas centre with notches of 1.25x.
+    fn zoom_inspect(app: &mut App, notches: f32) {
+        let canvas = crate::hit::Rect::from_xywh(0.0, 0.0, LOD_CANVAS.0, LOD_CANVAS.1);
+        let fit = (LOD_CANVAS.0, LOD_CANVAS.1);
+        let centre = (canvas.x + canvas.w / 2.0, canvas.y + canvas.h / 2.0);
+        app.inspect_wheel(notches, centre, canvas, fit);
+        assert!(app.inspect_zoom() > 1.0);
+    }
+
+    /// Seed the preview fields directly so LOD tests do not depend on a
+    /// decode completing first.
+    fn seed_preview(session: &mut MediaSession, path: &Path, loaded_bucket: u32) {
+        session.preview_bucket = 256;
+        session.preview_thumb = Some(Arc::new(Pixmap::new(2, 2).unwrap()));
+        session.preview_path = Some(path.to_path_buf());
+        session.preview_loaded_bucket = loaded_bucket;
+        session.dimensions.insert(path.to_path_buf(), (4000, 3000));
+    }
+
+    #[test]
+    fn lod_bucket_for_bounds() {
+        assert_eq!(lod_bucket_for(0), 64);
+        assert_eq!(lod_bucket_for(1), 64);
+        assert_eq!(lod_bucket_for(64), 64);
+        assert_eq!(lod_bucket_for(65), 128);
+        assert_eq!(lod_bucket_for(512), 512);
+        assert_eq!(lod_bucket_for(513), 1024);
+        assert_eq!(lod_bucket_for(2048), 2048);
+        assert_eq!(lod_bucket_for(2049), 4096);
+        assert_eq!(lod_bucket_for(8192), 8192);
+        assert_eq!(lod_bucket_for(99999), 8192);
+        let mut previous = 0;
+        for needed in 0..=9000u32 {
+            let bucket = lod_bucket_for(needed);
+            assert!(bucket.is_power_of_two(), "{bucket} not a power of two");
+            assert!((64..=8192).contains(&bucket));
+            assert!(bucket >= needed.min(8192));
+            assert!(bucket >= previous);
+            previous = bucket;
+        }
+    }
+
+    #[test]
+    fn lod_target_none_at_fit_or_known() {
+        let fit = (400.0, 300.0);
+        let img = (4000, 3000);
+        // At fit or below there is nothing to re-decode.
+        assert_eq!(lod_target_bucket(1.0, fit, img, 64, 8192), None);
+        assert_eq!(lod_target_bucket(0.5, fit, img, 64, 8192), None);
+        assert_eq!(lod_target_bucket(f32::NAN, fit, img, 64, 8192), None);
+        // One 1.25x step displays 500 px -> 512 bucket.
+        assert_eq!(lod_target_bucket(1.25, fit, img, 64, 8192), Some(512));
+        // Documented case: zoom 2, fit 400x300, 800px source -> 1024 bucket
+        // (the displayed 800 px needs the next power of two).
+        assert_eq!(
+            lod_target_bucket(2.0, (400.0, 300.0), (800, 600), 64, 8192),
+            Some(1024)
+        );
+        // Already loaded at or above the target: nothing to do.
+        assert_eq!(
+            lod_target_bucket(2.0, (400.0, 300.0), (800, 600), 1024, 8192),
+            None
+        );
+        assert_eq!(
+            lod_target_bucket(2.0, (400.0, 300.0), (800, 600), 2048, 8192),
+            None
+        );
+        // Capped by max_bucket (the config preview_bucket ceiling).
+        assert_eq!(lod_target_bucket(8.0, fit, img, 64, 512), Some(512));
+        // Never asks for more pixels than the source has: a 300px source at
+        // 8x asks for 300 px -> 512 bucket.
+        assert_eq!(
+            lod_target_bucket(8.0, (400.0, 300.0), (300, 200), 64, 8192),
+            Some(512)
+        );
+        // The 8192 cap holds even for huge sources/canvases.
+        assert_eq!(
+            lod_target_bucket(8.0, (1600.0, 1200.0), (10000, 8000), 4096, 100000),
+            Some(8192)
+        );
+        // Degenerate canvas/zoom produce no target.
+        assert_eq!(lod_target_bucket(2.0, (0.0, 0.0), img, 64, 8192), None);
+    }
+
+    type ThumbFn = Arc<dyn Fn(&ThumbId) -> Result<DecodedImage, String> + Send + Sync>;
+
+    fn lod_session_with_thumb(
+        name: &str,
+        thumb: ThumbFn,
+    ) -> (MediaSession, mpsc::Receiver<ThumbResult>, PathBuf) {
+        let dir = crate::test_root().join(format!("foto-lod-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = Arc::new(ThumbCache::new(
+            dir.join("thumbs"),
+            1024 * 1024,
+            Duration::from_secs(60),
+        ));
+        let (tx, rx) = mpsc::channel();
+        let scheduler = ThumbScheduler::with_thumb_fn(
+            cache,
+            Arc::new(move |result| {
+                let _ = tx.send(result);
+            }),
+            1,
+            thumb,
+        );
+        (
+            MediaSession::new(ImagesConfig::default(), scheduler),
+            rx,
+            dir,
+        )
+    }
+
+    #[test]
+    fn lod_debounces_200ms_single_request() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        let jobs = Arc::new(AtomicUsize::new(0));
+        let jobs_for_thumb = jobs.clone();
+        let (mut session, rx, dir) = lod_session_with_thumb(
+            "lod-debounce",
+            Arc::new(move |_id| {
+                jobs_for_thumb.fetch_add(1, AtomicOrdering::SeqCst);
+                Ok(decoded(2, 2, (4000, 3000)))
+            }),
+        );
+        let path = dir.join("big.png");
+        let mut app = lod_app(&[path.as_path()]);
+        seed_preview(&mut session, &path, 64);
+
+        let t0 = Instant::now();
+        // Zoom 1.25^4 -> 977 px displayed -> 1024 bucket. First tick only
+        // arms the debounce; no decoder job is queued yet.
+        zoom_inspect(&mut app, 4.0);
+        assert!(!session.service_lod(&app, LOD_CANVAS, t0));
+        assert_eq!(jobs.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(session.lod_deadline(), Some(t0 + LOD_DEBOUNCE));
+
+        // Zooming further at t0+100ms changes the target to 4096; the debounce
+        // window restarts and still no request is issued.
+        zoom_inspect(&mut app, 10.0);
+        let t1 = t0 + Duration::from_millis(100);
+        assert!(!session.service_lod(&app, LOD_CANVAS, t1));
+        assert_eq!(jobs.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(session.lod_deadline(), Some(t1 + LOD_DEBOUNCE));
+
+        // The original deadline is stale now: nothing fires at t0+200.
+        let t2 = t0 + Duration::from_millis(199);
+        assert!(!session.service_lod(&app, LOD_CANVAS, t2));
+        assert_eq!(jobs.load(AtomicOrdering::SeqCst), 0);
+
+        // At the restarted deadline exactly one 4096 request is issued.
+        let t3 = t1 + LOD_DEBOUNCE;
+        assert!(session.service_lod(&app, LOD_CANVAS, t3));
+        assert_eq!(session.lod_deadline(), None);
+        let result = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("LOD decode result");
+        assert_eq!(result.id.path, path);
+        assert_eq!(result.id.bucket, 4096);
+        assert_eq!(jobs.load(AtomicOrdering::SeqCst), 1);
+
+        // While InFlight no second request is made, even at a later deadline.
+        assert!(!session.service_lod(&app, LOD_CANVAS, t3 + LOD_DEBOUNCE));
+        assert_eq!(jobs.load(AtomicOrdering::SeqCst), 1);
+
+        // Delivering the result promotes the bucket and returns to Idle; a
+        // follow-up tick now sees the target as already loaded.
+        session.on_result(result, Some(&path));
+        assert_eq!(session.preview_loaded_bucket, 4096);
+        assert!(!session.service_lod(&app, LOD_CANVAS, t3 + LOD_DEBOUNCE));
+        assert_eq!(jobs.load(AtomicOrdering::SeqCst), 1);
+        drop(session);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lod_promotes_higher_bucket_never_downgrades() {
+        let (mut session, _rx, dir) = session_with_channel("lod-promote");
+        let path = dir.join("promote.png");
+        let mut app = lod_app(&[path.as_path()]);
+        seed_preview(&mut session, &path, 64);
+
+        // 512 is accepted and promoted (>= preview_bucket 256).
+        session.on_result(
+            thumb_result(&path, 512, Ok(decoded(4, 4, (4000, 3000)))),
+            Some(&path),
+        );
+        assert_eq!(session.preview_loaded_bucket, 512);
+        assert_eq!(session.preview_thumb.as_ref().unwrap().width(), 4);
+
+        // A larger bucket replaces it.
+        session.on_result(
+            thumb_result(&path, 2048, Ok(decoded(8, 8, (4000, 3000)))),
+            Some(&path),
+        );
+        assert_eq!(session.preview_loaded_bucket, 2048);
+        assert_eq!(session.preview_thumb.as_ref().unwrap().width(), 8);
+
+        // A later lower-bucket result never downgrades the preview.
+        session.on_result(
+            thumb_result(&path, 512, Ok(decoded(4, 4, (4000, 3000)))),
+            Some(&path),
+        );
+        assert_eq!(session.preview_loaded_bucket, 2048);
+        assert_eq!(session.preview_thumb.as_ref().unwrap().width(), 8);
+
+        // A failed in-flight LOD decode returns to Idle and records the bucket
+        // as failed, so it is not retried.
+        session.lod_state = LodState::InFlight {
+            path: path.clone(),
+            bucket: 4096,
+        };
+        session.on_result(
+            thumb_result(&path, 4096, Err("decode failed".to_string())),
+            Some(&path),
+        );
+        assert_eq!(session.lod_state, LodState::Idle);
+        assert!(session.failed.contains(&ThumbId {
+            path: path.clone(),
+            bucket: 4096,
+        }));
+
+        // Zoom 8x on a 4000px source needs 4096; the failed bucket stops the
+        // debounce from ever arming.
+        zoom_inspect(&mut app, 10.0);
+        assert!(!session.service_lod(&app, LOD_CANVAS, Instant::now()));
+        assert_eq!(session.lod_deadline(), None);
+        assert_eq!(session.lod_state, LodState::Idle);
+        drop(session);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lod_resets_on_selection_change_and_inspect_exit() {
+        let (mut session, _rx, dir) = session_with_channel("lod-reset");
+        let first = dir.join("a.png");
+        let second = dir.join("b.png");
+        let mut app = lod_app(&[first.as_path(), second.as_path()]);
+        seed_preview(&mut session, &first, 64);
+        zoom_inspect(&mut app, 4.0);
+
+        let now = Instant::now();
+        assert!(!session.service_lod(&app, LOD_CANVAS, now));
+        assert!(session.lod_deadline().is_some());
+        assert!(matches!(session.lod_state, LodState::Debouncing { .. }));
+
+        // Moving to another row invalidates the preview; LOD resets and the
+        // pending debounce is dropped.
+        assert!(app.select_matching("b.png", None));
+        assert!(!session.service_lod(&app, LOD_CANVAS, now));
+        assert_eq!(session.lod_deadline(), None);
+        assert_eq!(session.lod_state, LodState::Idle);
+
+        // Zooming the new image arms a fresh debounce, then leaving inspect
+        // drops it again.
+        seed_preview(&mut session, &second, 64);
+        app.inspect_wheel(
+            4.0,
+            (LOD_CANVAS.0 / 2.0, LOD_CANVAS.1 / 2.0),
+            crate::hit::Rect::from_xywh(0.0, 0.0, LOD_CANVAS.0, LOD_CANVAS.1),
+            LOD_CANVAS,
+        );
+        assert!(!session.service_lod(&app, LOD_CANVAS, now));
+        assert!(session.lod_deadline().is_some());
+        app.exit_inspect();
+        assert!(!app.inspect_active());
+        assert!(!session.service_lod(&app, LOD_CANVAS, now));
+        assert_eq!(session.lod_deadline(), None);
+        assert_eq!(session.lod_state, LodState::Idle);
+        drop(session);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lod_skips_animation() {
+        let (mut session, _rx, dir) = session_with_channel("lod-anim");
+        let path = dir.join("anim.gif");
+        let mut app = lod_app(&[path.as_path()]);
+        seed_preview(&mut session, &path, 64);
+        let frame = AnimationFrame {
+            pixmap: Arc::new(Pixmap::new(2, 2).unwrap()),
+            delay: Duration::from_millis(100),
+        };
+        session.animation = Some(AnimationState::new(
+            path.clone(),
+            vec![frame],
+            Instant::now(),
+        ));
+        zoom_inspect(&mut app, 4.0);
+        assert!(!session.service_lod(&app, LOD_CANVAS, Instant::now()));
+        assert_eq!(session.lod_state, LodState::Idle);
+        assert_eq!(session.lod_deadline(), None);
+
+        // While the animation worker is still loading the path, LOD stays off
+        // as well.
+        session.animation = None;
+        session.animation_loading = Some(path.clone());
+        assert!(!session.service_lod(&app, LOD_CANVAS, Instant::now()));
+        assert_eq!(session.lod_deadline(), None);
+        drop(session);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lod_cache_reuse() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+        let jobs = Arc::new(AtomicUsize::new(0));
+        let jobs_for_thumb = jobs.clone();
+        let (mut session, rx, dir) = lod_session_with_thumb(
+            "lod-cache",
+            Arc::new(move |_id| {
+                jobs_for_thumb.fetch_add(1, AtomicOrdering::SeqCst);
+                Ok(decoded(2, 2, (4000, 3000)))
+            }),
+        );
+        let path = dir.join("cached.png");
+        std::fs::write(&path, b"cached").unwrap();
+        // Pre-populate the persistent cache at the bucket zoom 1.25^7 needs
+        // (fit 400 px * 4.768 = 1908 px -> 2048 bucket).
+        let key = ThumbKey::for_path(&path, 2048).unwrap();
+        session
+            .scheduler
+            .cache()
+            .store(&key, &decoded(8, 8, (4000, 3000)))
+            .unwrap();
+        let mut app = lod_app(&[path.as_path()]);
+        seed_preview(&mut session, &path, 64);
+        zoom_inspect(&mut app, 7.0);
+
+        let t0 = Instant::now();
+        assert!(!session.service_lod(&app, LOD_CANVAS, t0));
+        assert_eq!(
+            session.lod_state,
+            LodState::Debouncing {
+                path: path.clone(),
+                bucket: 2048,
+                due: t0 + LOD_DEBOUNCE,
+            }
+        );
+        // At the deadline the cache hit promotes synchronously: no worker job
+        // and no channel result.
+        assert!(session.service_lod(&app, LOD_CANVAS, t0 + LOD_DEBOUNCE));
+        assert_eq!(jobs.load(AtomicOrdering::SeqCst), 0);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(session.preview_loaded_bucket, 2048);
+        assert_eq!(session.preview_thumb.as_ref().unwrap().width(), 8);
+        assert_eq!(session.lod_state, LodState::Idle);
+        assert_eq!(session.lod_deadline(), None);
         drop(session);
         let _ = std::fs::remove_dir_all(&dir);
     }

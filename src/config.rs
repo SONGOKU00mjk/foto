@@ -624,6 +624,8 @@ pub struct ImagesFile {
     pub cache_ttl_days: Option<u64>,
     pub bucket: Option<u32>,
     pub preview_bucket: Option<u32>,
+    /// Slideshow advance interval (integer seconds or duration string).
+    pub slideshow_interval: Option<SlideshowInterval>,
 }
 
 /// Raw `[mouse]` section from the config file.
@@ -708,6 +710,8 @@ pub struct ImagesConfig {
     pub bucket: u32,
     /// Thumbnail bucket size for split-preview and inspect images.
     pub preview_bucket: u32,
+    /// Slideshow advance interval (clamped to 500 ms..=3600 s).
+    pub slideshow_interval: Duration,
 }
 
 impl Default for ImagesConfig {
@@ -726,6 +730,7 @@ impl Default for ImagesConfig {
             cache_ttl: Duration::from_secs(90 * 24 * 3600),
             bucket: 512,
             preview_bucket: 2048,
+            slideshow_interval: SLIDESHOW_DEFAULT,
         }
     }
 }
@@ -1370,6 +1375,9 @@ impl Config {
                 return Err("images.preview_bucket must be between 64 and 8192".to_string());
             }
             config.preview_bucket = bucket;
+        }
+        if let Some(interval) = file.slideshow_interval {
+            config.slideshow_interval = clamp_slideshow_interval(interval.0);
         }
         Ok(config)
     }
@@ -2553,5 +2561,142 @@ mod tests {
         assert!(Config::from_file_str("[history]\nenabled = \"yes\"").is_err());
         assert!(Config::from_file_str("[history]\nrecents = 1").is_err());
         assert!(Config::from_file_str("[history]\nmax_entries = -5").is_err());
+    }
+}
+
+/// Minimum slideshow interval (config clamp lower bound).
+pub const SLIDESHOW_MIN: Duration = Duration::from_millis(500);
+/// Maximum slideshow interval (config clamp upper bound).
+pub const SLIDESHOW_MAX: Duration = Duration::from_secs(3600);
+/// Default slideshow interval.
+pub const SLIDESHOW_DEFAULT: Duration = Duration::from_secs(5);
+
+/// Parse a slideshow interval: integer seconds (`5`) or a duration string
+/// (`5s`, `500ms`, `1m`, `1h`). Fractional values are rejected.
+pub fn parse_interval_ms(input: &str) -> Result<u64, String> {
+    let text = input.trim();
+    if text.is_empty() {
+        return Err(format!("invalid slideshow interval '{input}'"));
+    }
+    let (digits, multiplier) = if let Some(rest) = text.strip_suffix("ms") {
+        (rest, 1u64)
+    } else if let Some(rest) = text.strip_suffix('s') {
+        (rest, 1000u64)
+    } else if let Some(rest) = text.strip_suffix('m') {
+        (rest, 60_000u64)
+    } else if let Some(rest) = text.strip_suffix('h') {
+        (rest, 3_600_000u64)
+    } else {
+        (text, 1000u64)
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid slideshow interval '{input}'"));
+    }
+    let value: u64 = digits
+        .parse()
+        .map_err(|_| format!("invalid slideshow interval '{input}'"))?;
+    Ok(value.saturating_mul(multiplier))
+}
+
+/// Clamp an interval to 500 ms..=3600 s.
+pub fn clamp_slideshow_interval(duration: Duration) -> Duration {
+    duration.clamp(SLIDESHOW_MIN, SLIDESHOW_MAX)
+}
+
+/// Raw `slideshow_interval` value: accepts TOML integer seconds or a duration
+/// string like `"5s"` / `"500ms"` (rejects floats and negatives).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlideshowInterval(pub Duration);
+
+impl<'de> Deserialize<'de> for SlideshowInterval {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Int(i64),
+            Float(f64),
+            Str(String),
+        }
+        let parse_err =
+            || de::Error::custom("expected integer seconds or a duration like '5s' or '500ms'");
+        match Raw::deserialize(deserializer)? {
+            Raw::Int(secs) if secs >= 0 => Ok(SlideshowInterval(Duration::from_secs(secs as u64))),
+            Raw::Int(_) => Err(parse_err()),
+            Raw::Float(value) => {
+                let _ = value;
+                Err(parse_err())
+            }
+            Raw::Str(text) => parse_interval_ms(&text)
+                .map(|ms| SlideshowInterval(Duration::from_millis(ms)))
+                .map_err(|_| parse_err()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod slideshow_interval_tests {
+    use super::*;
+    use crate::config::Config;
+
+    #[test]
+    fn parse_interval_forms() {
+        assert_eq!(parse_interval_ms("5"), Ok(5000));
+        assert_eq!(parse_interval_ms("5s"), Ok(5000));
+        assert_eq!(parse_interval_ms("500ms"), Ok(500));
+        assert_eq!(parse_interval_ms("1m"), Ok(60_000));
+        assert_eq!(parse_interval_ms("1h"), Ok(3_600_000));
+        assert_eq!(parse_interval_ms(" 7s "), Ok(7000));
+        for bad in ["fast", "-1", "0.5", "5x", "", "s", "5 s"] {
+            assert!(parse_interval_ms(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn interval_clamp() {
+        assert_eq!(
+            clamp_slideshow_interval(Duration::from_millis(0)),
+            SLIDESHOW_MIN
+        );
+        assert_eq!(
+            clamp_slideshow_interval(Duration::from_millis(100)),
+            SLIDESHOW_MIN
+        );
+        assert_eq!(
+            clamp_slideshow_interval(Duration::from_secs(9999)),
+            SLIDESHOW_MAX
+        );
+        assert_eq!(
+            clamp_slideshow_interval(Duration::from_secs(5)),
+            Duration::from_secs(5)
+        );
+    }
+
+    #[test]
+    fn toml_slideshow_interval_int_and_string() {
+        let config = Config::from_file_str("[images]\nslideshow_interval = 3\n").unwrap();
+        assert_eq!(config.images.slideshow_interval, Duration::from_secs(3));
+        let config = Config::from_file_str("[images]\nslideshow_interval = \"500ms\"\n").unwrap();
+        assert_eq!(config.images.slideshow_interval, Duration::from_millis(500));
+        let config = Config::from_file_str("[images]\nslideshow_interval = \"0s\"\n").unwrap();
+        assert_eq!(config.images.slideshow_interval, SLIDESHOW_MIN);
+        let config = Config::from_file_str("[images]\nslideshow_interval = 9999\n").unwrap();
+        assert_eq!(config.images.slideshow_interval, SLIDESHOW_MAX);
+        let config = Config::from_file_str("[images]\nroot = \"/tmp\"\n").unwrap();
+        assert_eq!(config.images.slideshow_interval, SLIDESHOW_DEFAULT);
+        let err = Config::from_file_str("[images]\nslideshow_interval = \"fast\"\n").unwrap_err();
+        assert!(
+            err.contains("expected integer seconds or a duration like '5s' or '500ms'"),
+            "{err}"
+        );
+        let err = Config::from_file_str("[images]\nslideshow_interval = 0.5\n").unwrap_err();
+        assert!(
+            err.contains("expected integer seconds or a duration like '5s' or '500ms'"),
+            "{err}"
+        );
+        let err = Config::from_file_str("[images]\nslideshow_interval = -1\n").unwrap_err();
+        assert!(
+            err.contains("expected integer seconds or a duration like '5s' or '500ms'"),
+            "{err}"
+        );
     }
 }

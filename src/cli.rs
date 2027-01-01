@@ -71,6 +71,14 @@ USAGE:
     foto [OPTIONS]
     foto images [PATH...]
     foto wallpaper [PATH...]
+    foto favorites list|add|remove [PATH] [--config <path>]
+
+FAVORITES:
+    foto favorites list          Print effective favorites (config [images] favorites
+                                 merged with the state overlay), one per line
+    foto favorites add <path>    Add PATH to the overlay (re-adds a tombstoned path)
+    foto favorites remove <path> Hide PATH with a tombstone
+    Run 'foto favorites --help' for details; these commands need no compositor.
 
 MODES:
     --show <mode>, -show <mode>    Open a specific mode: drun, run, dmenu,
@@ -941,5 +949,299 @@ mod tests {
         );
         let cli = Cli::parse_from(["--show", "history"]).unwrap();
         assert_eq!(cli.mode(), Some("history"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `foto favorites` subcommand (v1: list / add / remove)
+// ---------------------------------------------------------------------------
+
+/// Parsed `foto favorites` subcommand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FavoritesCommand {
+    /// Print effective favorites (config base merged with the overlay).
+    List { config: Option<PathBuf> },
+    /// Add a path to the overlay (drops a tombstone for it).
+    Add { path: PathBuf },
+    /// Hide a path with a tombstone (also removes an added path).
+    Remove { path: PathBuf },
+}
+
+/// Why `foto favorites` did not produce a command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FavoritesCliError {
+    /// `--help` / `-h` was requested.
+    Help,
+    /// Usage error; message goes to stderr (exit code 2).
+    Usage(String),
+}
+
+pub const FAVORITES_HELP: &str = "\
+foto favorites — inspect and edit the favorites overlay
+
+USAGE:
+    foto favorites list [--config <path>]
+    foto favorites add <path>
+    foto favorites remove <path>
+
+    list     Print effective favorites (config [images] favorites merged with the
+             overlay at $XDG_STATE_HOME/foto/favorites), one path per line.
+    add      Add PATH to the overlay (re-adds a path hidden by a tombstone).
+    remove   Hide PATH with a tombstone (also removes an added path).
+
+    --config <path>   Config file used by 'list' only
+    -h, --help        Show this help
+";
+
+/// Recognize `foto favorites ...` arguments. Returns `None` when the arguments
+/// are not a favorites invocation (the caller continues with `Cli::parse_from`).
+/// The first argument must be exactly `favorites`; everything else is parsed
+/// here so `foto images favorites` keeps treating `favorites` as a path.
+pub fn parse_favorites_command<I, S>(args: I) -> Option<Result<FavoritesCommand, FavoritesCliError>>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<OsString>,
+{
+    let args: Vec<String> = args
+        .into_iter()
+        .map(|a| a.into().to_string_lossy().into_owned())
+        .collect();
+    if args.first().map(String::as_str) != Some("favorites") {
+        return None;
+    }
+    let rest = &args[1..];
+    if rest.is_empty() {
+        return Some(Err(FavoritesCliError::Usage(
+            "missing favorites command; expected list, add, or remove".to_string(),
+        )));
+    }
+    if rest.iter().any(|a| a == "--help" || a == "-h") {
+        return Some(Err(FavoritesCliError::Help));
+    }
+    let sub = rest[0].as_str();
+    let tail = &rest[1..];
+    match sub {
+        "list" => {
+            let mut config = None;
+            let mut i = 0usize;
+            while i < tail.len() {
+                let arg = &tail[i];
+                let (flag, inline) = match arg.split_once('=') {
+                    Some((f, v)) => (f.to_string(), Some(v.to_string())),
+                    None => (arg.clone(), None),
+                };
+                match flag.as_str() {
+                    "--config" | "-config" => {
+                        let value = match inline {
+                            Some(v) => v,
+                            None => {
+                                i += 1;
+                                match tail.get(i) {
+                                    Some(v) => v.clone(),
+                                    None => {
+                                        return Some(Err(FavoritesCliError::Usage(
+                                            "missing value for '--config'".to_string(),
+                                        )));
+                                    }
+                                }
+                            }
+                        };
+                        config = Some(PathBuf::from(value));
+                    }
+                    other if other.starts_with('-') && other != "-" => {
+                        return Some(Err(FavoritesCliError::Usage(format!(
+                            "unknown option '{other}' for 'foto favorites'; try 'foto favorites --help'"
+                        ))));
+                    }
+                    other => {
+                        return Some(Err(FavoritesCliError::Usage(format!(
+                            "unexpected argument '{other}' for 'foto favorites list'"
+                        ))));
+                    }
+                }
+                i += 1;
+            }
+            Some(Ok(FavoritesCommand::List { config }))
+        }
+        "add" | "remove" => {
+            let label = if sub == "add" { "add" } else { "remove" };
+            let mut paths: Vec<&String> = Vec::new();
+            let mut started = false;
+            for arg in tail {
+                if !started && arg == "--" {
+                    started = true;
+                    continue;
+                }
+                if !started && arg.starts_with('-') && arg != "-" {
+                    return Some(Err(FavoritesCliError::Usage(format!(
+                        "unknown option '{arg}' for 'foto favorites'; try 'foto favorites --help'"
+                    ))));
+                }
+                paths.push(arg);
+            }
+            if paths.is_empty() {
+                return Some(Err(FavoritesCliError::Usage(format!(
+                    "missing path for 'foto favorites {label}'"
+                ))));
+            }
+            if paths.len() > 1 {
+                return Some(Err(FavoritesCliError::Usage(format!(
+                    "unexpected argument '{}' for 'foto favorites {label}'",
+                    paths[1]
+                ))));
+            }
+            let raw = paths[0];
+            match crate::favorites::normalize_cli_path(raw) {
+                Ok(path) => Some(Ok(if sub == "add" {
+                    FavoritesCommand::Add { path }
+                } else {
+                    FavoritesCommand::Remove { path }
+                })),
+                Err(err) => Some(Err(FavoritesCliError::Usage(err))),
+            }
+        }
+        other => Some(Err(FavoritesCliError::Usage(format!(
+            "unknown favorites command '{other}'; expected list, add, or remove"
+        )))),
+    }
+}
+
+#[cfg(test)]
+mod favorites_cli_tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Option<Result<FavoritesCommand, FavoritesCliError>> {
+        parse_favorites_command(args.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn parse_favorites_command_dispatch_gate() {
+        // Not a favorites invocation -> generic parser handles it.
+        assert!(parse(&[]).is_none());
+        assert!(parse(&["images", "favorites"]).is_none());
+        assert!(parse(&["--show", "images"]).is_none());
+        assert!(parse(&["favorites2"]).is_none());
+    }
+
+    #[test]
+    fn parse_favorites_command_list() {
+        assert_eq!(
+            parse(&["favorites", "list"]).unwrap().unwrap(),
+            FavoritesCommand::List { config: None }
+        );
+        assert_eq!(
+            parse(&["favorites", "list", "--config", "/tmp/c.toml"])
+                .unwrap()
+                .unwrap(),
+            FavoritesCommand::List {
+                config: Some(PathBuf::from("/tmp/c.toml"))
+            }
+        );
+        assert_eq!(
+            parse(&["favorites", "list", "--config=/tmp/c.toml"])
+                .unwrap()
+                .unwrap(),
+            FavoritesCommand::List {
+                config: Some(PathBuf::from("/tmp/c.toml"))
+            }
+        );
+        assert_eq!(
+            parse(&["favorites", "list", "-config", "/tmp/c.toml"])
+                .unwrap()
+                .unwrap(),
+            FavoritesCommand::List {
+                config: Some(PathBuf::from("/tmp/c.toml"))
+            }
+        );
+        let err = parse(&["favorites", "list", "--config"])
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            err,
+            FavoritesCliError::Usage("missing value for '--config'".into())
+        );
+        let err = parse(&["favorites", "list", "extra"]).unwrap().unwrap_err();
+        assert_eq!(
+            err,
+            FavoritesCliError::Usage(
+                "unexpected argument 'extra' for 'foto favorites list'".into()
+            )
+        );
+    }
+
+    #[test]
+    fn parse_favorites_command_add_remove() {
+        assert_eq!(
+            parse(&["favorites", "add", "/tmp/a"]).unwrap().unwrap(),
+            FavoritesCommand::Add {
+                path: PathBuf::from("/tmp/a")
+            }
+        );
+        assert_eq!(
+            parse(&["favorites", "remove", "/tmp/a"]).unwrap().unwrap(),
+            FavoritesCommand::Remove {
+                path: PathBuf::from("/tmp/a")
+            }
+        );
+        let err = parse(&["favorites", "add"]).unwrap().unwrap_err();
+        assert_eq!(
+            err,
+            FavoritesCliError::Usage("missing path for 'foto favorites add'".into())
+        );
+        let err = parse(&["favorites", "remove"]).unwrap().unwrap_err();
+        assert_eq!(
+            err,
+            FavoritesCliError::Usage("missing path for 'foto favorites remove'".into())
+        );
+        let err = parse(&["favorites", "add", "/tmp/a", "/tmp/b"])
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            err,
+            FavoritesCliError::Usage(
+                "unexpected argument '/tmp/b' for 'foto favorites add'".into()
+            )
+        );
+        let err = parse(&["favorites", "add", "--bogus", "x"])
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            err,
+            FavoritesCliError::Usage(
+                "unknown option '--bogus' for 'foto favorites'; try 'foto favorites --help'".into()
+            )
+        );
+    }
+
+    #[test]
+    fn parse_favorites_command_help_and_usage_errors() {
+        assert_eq!(
+            parse(&["favorites"]).unwrap().unwrap_err(),
+            FavoritesCliError::Usage(
+                "missing favorites command; expected list, add, or remove".into()
+            )
+        );
+        assert_eq!(
+            parse(&["favorites", "--help"]).unwrap().unwrap_err(),
+            FavoritesCliError::Help
+        );
+        assert_eq!(
+            parse(&["favorites", "-h"]).unwrap().unwrap_err(),
+            FavoritesCliError::Help
+        );
+        assert_eq!(
+            parse(&["favorites", "add", "--help"]).unwrap().unwrap_err(),
+            FavoritesCliError::Help
+        );
+        assert_eq!(
+            parse(&["favorites", "x"]).unwrap().unwrap_err(),
+            FavoritesCliError::Usage(
+                "unknown favorites command 'x'; expected list, add, or remove".into()
+            )
+        );
+        assert!(FAVORITES_HELP.contains("foto favorites list [--config <path>]"));
+        assert!(FAVORITES_HELP.contains("foto favorites add <path>"));
+        assert!(FAVORITES_HELP.contains("foto favorites remove <path>"));
+        assert!(HELP.contains("foto favorites list|add|remove"));
     }
 }

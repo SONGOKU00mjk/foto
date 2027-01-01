@@ -352,6 +352,36 @@ fn opt_bool(node: &Node, name: &str) -> Result<Option<bool>, String> {
     }
 }
 
+/// Slideshow interval: integer/float seconds (0.5 -> 500 ms) or a duration
+/// string such as "5s" / "500ms".
+fn opt_interval(node: &Node, name: &str) -> Result<Option<std::time::Duration>, String> {
+    let value = if let Some(value) = node.props.get(name) {
+        Some(value)
+    } else {
+        match node.child(name) {
+            Some(child) => child.arg(0),
+            None => None,
+        }
+    };
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    match value {
+        Value::Number(n) if n.is_finite() && *n >= 0.0 => {
+            Ok(Some(std::time::Duration::from_secs_f64(*n)))
+        }
+        Value::Bare(text) | Value::String(text) => crate::config::parse_interval_ms(text)
+            .map(|ms| Some(std::time::Duration::from_millis(ms)))
+            .map_err(|_| {
+                "images.slideshow_interval: expected integer seconds or a duration like '5s' or '500ms'"
+                    .to_string()
+            }),
+        other => Err(format!(
+            "images.slideshow_interval: expected integer seconds or a duration like '5s' or '500ms', got {other:?}"
+        )),
+    }
+}
+
 fn opt_number(node: &Node, name: &str) -> Result<Option<f64>, String> {
     if let Some(value) = node.props.get(name) {
         return Ok(Some(value_number(value)?));
@@ -547,6 +577,8 @@ pub fn parse_config(input: &str) -> Result<ConfigFile, String> {
                 images.bucket = opt_number(node, "bucket")?.map(|value| value as u32);
                 images.preview_bucket =
                     opt_number(node, "preview_bucket")?.map(|value| value as u32);
+                images.slideshow_interval =
+                    opt_interval(node, "slideshow_interval")?.map(crate::config::SlideshowInterval);
                 file.images = images;
             }
             "wallpaper" => {
@@ -919,5 +951,40 @@ mod tests {
         assert!(err.contains("layout.direction"), "{err}");
         let err = parse_config(r##"layout { text_align "justify" }"##).unwrap_err();
         assert!(err.contains("layout.text_align"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod slideshow_kdl_tests {
+    use super::parse_config;
+    use crate::config::{Config, SLIDESHOW_DEFAULT, SLIDESHOW_MAX, SLIDESHOW_MIN};
+    use std::time::Duration;
+
+    #[test]
+    fn kdl_slideshow_interval_int_and_string() {
+        let cfg =
+            Config::from_file(parse_config("images { slideshow_interval 3 }").unwrap()).unwrap();
+        assert_eq!(cfg.images.slideshow_interval, Duration::from_secs(3));
+        let cfg =
+            Config::from_file(parse_config(r#"images { slideshow_interval "500ms" }"#).unwrap())
+                .unwrap();
+        assert_eq!(cfg.images.slideshow_interval, Duration::from_millis(500));
+        let cfg =
+            Config::from_file(parse_config("images { slideshow_interval 0.5 }").unwrap()).unwrap();
+        assert_eq!(cfg.images.slideshow_interval, Duration::from_millis(500));
+        let cfg =
+            Config::from_file(parse_config("images { slideshow_interval 9999 }").unwrap()).unwrap();
+        assert_eq!(cfg.images.slideshow_interval, SLIDESHOW_MAX);
+        let cfg =
+            Config::from_file(parse_config("images { slideshow_interval 0 }").unwrap()).unwrap();
+        assert_eq!(cfg.images.slideshow_interval, SLIDESHOW_MIN);
+        let cfg = Config::from_file(parse_config("images { columns 3 }").unwrap()).unwrap();
+        assert_eq!(cfg.images.slideshow_interval, SLIDESHOW_DEFAULT);
+        let err = parse_config(r#"images { slideshow_interval "fast" }"#).unwrap_err();
+        assert!(err.contains("images.slideshow_interval"), "{err}");
+        assert!(
+            err.contains("expected integer seconds or a duration like '5s' or '500ms'"),
+            "{err}"
+        );
     }
 }

@@ -7,6 +7,7 @@ use foto::dmenu::{self, DmenuBatch};
 use foto::drun;
 use foto::entry::{Entry, ModeId, SortMode};
 use foto::exec;
+use foto::favorites::{self, FavoritesOverlay};
 use foto::frecency::Frecency;
 use foto::history::{self, History, HistoryMode};
 use foto::matcher::CaseMode;
@@ -37,6 +38,23 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<ExitCode, String> {
+    // `foto favorites ...` is a standalone, compositor-free subcommand:
+    // dispatch it before the generic CLI parser, config loading and mode
+    // resolution so it works without a Wayland session.
+    if let Some(parsed) = cli::parse_favorites_command(std::env::args_os().skip(1)) {
+        return match parsed {
+            Ok(cmd) => favorites_cli(cmd),
+            Err(cli::FavoritesCliError::Help) => {
+                print!("{}", cli::FAVORITES_HELP);
+                Ok(ExitCode::SUCCESS)
+            }
+            Err(cli::FavoritesCliError::Usage(msg)) => {
+                eprintln!("foto: {msg}");
+                eprintln!("try 'foto favorites --help'");
+                Ok(ExitCode::from(2))
+            }
+        };
+    }
     let cli = Cli::parse()?;
     if cli.help {
         print!("{}", cli::HELP);
@@ -93,6 +111,62 @@ fn run() -> Result<ExitCode, String> {
     match mode {
         ModeId::Dmenu => run_dmenu(&cli, config),
         other => run_session(&cli, config, other),
+    }
+}
+
+/// Run `foto favorites list|add|remove` without a compositor.
+fn favorites_cli(cmd: cli::FavoritesCommand) -> Result<ExitCode, String> {
+    let overlay_path = favorites::default_path();
+    match cmd {
+        cli::FavoritesCommand::List { config } => {
+            let config = Config::load(config.as_deref())?;
+            let overlay = FavoritesOverlay::load_strict(&overlay_path)?;
+            let effective = favorites::merge(&config.images.favorites, &overlay);
+            let stdout = io::stdout();
+            let mut out = io::BufWriter::new(stdout.lock());
+            for path in &effective {
+                writeln!(out, "{}", path.to_string_lossy())
+                    .map_err(|err| format!("cannot write favorites: {err}"))?;
+            }
+            out.flush()
+                .map_err(|err| format!("cannot flush favorites: {err}"))?;
+            Ok(ExitCode::SUCCESS)
+        }
+        cli::FavoritesCommand::Add { path } => {
+            let mut overlay = FavoritesOverlay::load_strict(&overlay_path)?;
+            if overlay.add(&path) {
+                overlay.save(&overlay_path).map_err(|err| {
+                    format!(
+                        "cannot write favorites overlay {}: {err}",
+                        overlay_path.display()
+                    )
+                })?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        cli::FavoritesCommand::Remove { path } => {
+            let mut overlay = FavoritesOverlay::load_strict(&overlay_path)?;
+            if overlay.remove(&path) {
+                overlay.save(&overlay_path).map_err(|err| {
+                    format!(
+                        "cannot write favorites overlay {}: {err}",
+                        overlay_path.display()
+                    )
+                })?;
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+/// Persist a pending favorites-overlay change after the window has closed
+/// (the tick normally saves first; this covers accept/cancel races).
+fn persist_favorites_if_dirty(app: &mut App) {
+    if app.take_favorites_dirty() {
+        let (_, overlay) = app.favorites_snapshot();
+        if let Err(err) = overlay.save(&favorites::default_path()) {
+            eprintln!("foto: favorites: {err}");
+        }
     }
 }
 
@@ -249,6 +323,7 @@ fn load_mode_entries(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_mode_instance(
     mode: ModeId,
     cli: &Cli,
@@ -257,6 +332,7 @@ fn build_mode_instance(
     frecency: &Frecency,
     history: &History,
     start_dir: Option<PathBuf>,
+    overlay: &FavoritesOverlay,
 ) -> Result<ModeInstance, String> {
     let layout = prepare_layout(config, mode.as_str(), cli)?;
     let (mut entries, current_dir, prompt) = match mode {
@@ -307,7 +383,12 @@ fn build_mode_instance(
         app.set_sort(Some(sort_mode(cli, config)));
     }
     app.set_current_dir(current_dir.clone());
+    // `config.images.favorites` is the effective base (startup overlay merged
+    // in run_session); apply the live overlay so cached/new apps keep the
+    // tombstone/additions and save the full overlay later.
     app.set_favorites(config.images.favorites.clone());
+    app.apply_favorites_overlay(overlay.clone());
+    app.set_slideshow_interval(config.images.slideshow_interval);
     if mode == ModeId::Combi {
         app.set_mode_badges(config.combi.badges);
     }
@@ -398,8 +479,17 @@ fn record_history(
     }
 }
 
-fn run_session(cli: &Cli, config: Config, initial_mode: ModeId) -> Result<ExitCode, String> {
+fn run_session(cli: &Cli, mut config: Config, initial_mode: ModeId) -> Result<ExitCode, String> {
     let seed = current_seed();
+    // Load the favorites overlay once. The effective favorites become the
+    // config base used by initial media entries, favorite-1..9 and the App;
+    // the overlay itself is applied to every App so removals survive.
+    let (startup_overlay, overlay_warning) = FavoritesOverlay::load(&favorites::default_path());
+    if let Some(warning) = overlay_warning {
+        eprintln!("foto: {warning}");
+    }
+    config.images.favorites = favorites::merge(&config.images.favorites, &startup_overlay);
+    let mut session_overlay = startup_overlay;
     let mut frecency = Frecency::load(xdg::frecency_path());
     let mut history = if config.history.enabled {
         History::load(xdg::history_path(), config.history.max_entries)
@@ -435,8 +525,16 @@ fn run_session(cli: &Cli, config: Config, initial_mode: ModeId) -> Result<ExitCo
         .position(|mode| *mode == initial_mode)
         .unwrap_or(0);
     let mut current_mode = initial_mode;
-    let mut current =
-        build_mode_instance(current_mode, cli, &config, seed, &frecency, &history, None)?;
+    let mut current = build_mode_instance(
+        current_mode,
+        cli,
+        &config,
+        seed,
+        &frecency,
+        &history,
+        None,
+        &session_overlay,
+    )?;
     let mut cached: HashMap<ModeId, ModeInstance> = HashMap::new();
 
     loop {
@@ -445,6 +543,7 @@ fn run_session(cli: &Cli, config: Config, initial_mode: ModeId) -> Result<ExitCo
         current
             .app
             .set_custom_actions(config.custom_actions.clone());
+        current.app.apply_favorites_overlay(session_overlay.clone());
         current.app.set_favorites(config.images.favorites.clone());
         current.app.set_wallpaper_config(config.wallpaper.clone());
         if config.mode_switcher && cycle {
@@ -472,6 +571,8 @@ fn run_session(cli: &Cli, config: Config, initial_mode: ModeId) -> Result<ExitCo
             Some(setup),
         )?;
         current.app = app;
+        persist_favorites_if_dirty(&mut current.app);
+        session_overlay = current.app.favorites_snapshot().1;
         match outcome {
             WindowOutcome::Accept {
                 selection,
@@ -531,6 +632,7 @@ fn run_session(cli: &Cli, config: Config, initial_mode: ModeId) -> Result<ExitCo
                             &frecency,
                             &history,
                             Some(path),
+                            &session_overlay,
                         )?,
                     };
                     // Navigating starts a fresh view; drop the old filter.
@@ -579,6 +681,7 @@ fn run_session(cli: &Cli, config: Config, initial_mode: ModeId) -> Result<ExitCo
                         &frecency,
                         &history,
                         None,
+                        &session_overlay,
                     )?,
                 };
             }
@@ -600,6 +703,7 @@ fn run_session(cli: &Cli, config: Config, initial_mode: ModeId) -> Result<ExitCo
                             &frecency,
                             &history,
                             None,
+                            &session_overlay,
                         )?,
                     };
                 }

@@ -191,6 +191,7 @@ Row metadata from dmenu and script modes (`meta`) is matched as extra searchable
 | `cache_ttl_days` | integer ≥ 1 | `90` | Cache entries not used for longer than this are pruned (age is measured from the last cache load, which refreshes the entry mtime). |
 | `bucket` | integer 64–4096 | `512` | Thumbnail size bucket (longest edge) for grid cells; rounded up to a power of two after display-scale adjustment. |
 | `preview_bucket` | integer 64–8192 | `2048` | Thumbnail size bucket for split preview and inspect. |
+| `slideshow_interval` | integer seconds or duration | `5` | Wallpaper slideshow interval in `images`/`wallpaper` (integer seconds, or a duration string like `"5s"`, `"500ms"`, `"1m"`). Clamped to 500 ms–3600 s. |
 
 `cell_width` is parsed and validated (minimum 16 px) for compatibility with older configs, but the current grid derives cell width from `columns`, the window width, and a minimum readable cell width; changing `cell_width` does not alter the layout.
 
@@ -414,11 +415,20 @@ Chords are case-insensitive. Modifiers: `ctrl` (also `control`, `ctl`), `shift`,
 | Toggle hidden | `toggle-hidden` (`hidden`) | `ctrl+h` | Show/hide dotfiles in `filebrowser`. |
 | Context menu | `context-menu` (`contextmenu`, `menu`) | `Menu` | Opens the inspect context menu in inspect (Copy path, Open, Apply wallpaper, Add/Remove from favorites, Custom slots, Close), centred when opened from the keyboard; a no-op elsewhere. Right-click dispatches the same action anchored at the pointer. While the menu is open, only `up`/`down`, `accept`, `cancel`, and `context-menu` act. |
 | Favorite 1–9 | `favorite-1` … `favorite-9` | `alt+1` … `alt+9` | Jump to `[images] favorites[N-1]` in `images`/`filebrowser`. Ignored in other modes. A non-directory favorite in `filebrowser` opens its parent directory. |
+| Slideshow | `slideshow` (`slideshow-toggle`, `slide-show`) | `s` | Start/stop the wallpaper slideshow in `images`/`filebrowser` (browser modes only; in inspect, only for an image). Outside inspect a plain `s` types in the query/input; a modified remapping (for example `ctrl+s`, which is taken by `sort-next`) dispatches the action. Stops on manual navigation, accept, cancel, mode switch, text edit, or pointer selection. While active, the HUD and preview metadata strip show `slideshow`. |
+| Favorite add | `favorite-add` (`favorites-add`) | `ctrl+f` | Add the selected path to the persistent favorites overlay. Acts in `images`/`filebrowser` and while inspecting an image (selection and inspect stay open). |
+| Favorite remove | `favorite-remove` (`favorites-remove`) | `ctrl+shift+f` | Remove the selected path from favorites (config favorites become tombstones; overlay additions are dropped). |
 | Custom 1–19 | `custom-1` … `custom-19` | unbound | Run the matching `[custom]` slot. A slot without a command does nothing. |
 
 In inspect, the regular navigation actions (`up`, `down`, `left`, `right`, `page-up`, `page-down`, `home`, `end`, `accept`) also apply; `h`/`k`/`j`/`l`/`t` are simply the default inspect bindings. The image zooms from 1x (fit) to 8x in 1.25x steps; at 1x the image is always centred. The context menu opened by `Menu` or right-click offers Copy path, Open, Apply wallpaper, Add/Remove from favorites, `custom-1`-`custom-19`, and Close; only Close leaves inspect. Typing is disabled in inspect, so remapping inspect actions is optional. With the default keymap, `Backspace` with an empty query in `filebrowser` goes to the parent directory; there is no dedicated Backspace action, but binding `Backspace` to another action overrides that behavior.
 
 Favorites only jump in the two browser modes. In `drun`, `run`, `ssh`, `window`, `combi`, `dmenu`, and `script`, favorite keys do nothing.
+
+### Favorites overlay and slideshow
+
+`favorite-add` / `favorite-remove` (also the inspect context menu's Add/Remove from favorites) write to `$XDG_STATE_HOME/foto/favorites`; the overlay is merged with `[images] favorites` at startup and after every change. Effective favorites keep config order minus removed (tombstoned) entries, then overlay additions in the order they were added; duplicates are collapsed. `favorite-1`..`favorite-9` index the effective list, and favorite rows show a `★` badge in list/grid. The overlay is rewritten atomically with private permissions; a corrupt overlay is ignored with a warning on stderr and the config favorites still apply.
+
+The slideshow (`slideshow`, default `s`) advances the selection every `[images] slideshow_interval` (default 5 s) and applies each image through the configured `[wallpaper]` backend or command on a detached worker thread, so the UI never blocks. It wraps at the end of the list and skips non-image rows (a directory row moves the selection without applying a wallpaper). Any manual navigation/accept/cancel/mode switch/text edit/pointer selection stops it. Toggling `s` in inspect while an image is shown starts or stops it; zooming, panning, or toggling the HUD does not.
 
 ## Files and environment
 
@@ -432,6 +442,7 @@ Favorites only jump in the two browser modes. In `drun`, `run`, `ssh`, `window`,
 | `$XDG_STATE_HOME/foto/frecency.bin` | Launch counts and recency used to rank `drun` entries. |
 | `$XDG_STATE_HOME/foto/history.bin` | Input history: accepted text per mode, MRU first (see `[history]`). Corrupt files are ignored safely. |
 | `$XDG_STATE_HOME/foto/hyprpaper-wallpaper` | Last wallpaper applied through `hyprpaper` `compat` mode, used to unload the previous image. |
+| `$XDG_STATE_HOME/foto/favorites` | Favorites overlay (`FOTOFAV1` binary: added paths and removed/tombstone paths). Managed by `favorite-add`/`favorite-remove`, the inspect menu, and `foto favorites list|add|remove`; merged with `[images] favorites`. |
 | `~/.ssh/config`, `~/.ssh/known_hosts` | Host list for `ssh` mode. |
 | `$XDG_DATA_HOME/applications`, `$XDG_DATA_DIRS/applications` | Application directories scanned by `drun` (higher-priority directories shadow lower ones by desktop ID). |
 | `$TERMINAL` | Default terminal when `[general] terminal` is unset; fallback `foot`. |

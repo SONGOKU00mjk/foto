@@ -76,6 +76,9 @@ foto --show window                    # toplevel window switcher
 foto --show ssh                       # SSH hosts
 foto wallpaper ~/Pictures/wall.png    # apply a wallpaper directly
 foto wallpaper ~/Pictures/Wallpapers  # open the wallpaper picker
+foto favorites list                   # effective favorites (config + overlay)
+foto favorites add ~/Pictures/Wallpapers/wall.png
+foto favorites remove ~/Pictures/Wallpapers/old.png
 ```
 
 Use `--lines`, `--width`, `--anchor`, `--prompt`, `--theme`, `--sort`, and `--config` to tweak a run. Global options and per-mode layout overrides live in the config file; start from [config.example.toml](config.example.toml) or [config.example.kdl](config.example.kdl).

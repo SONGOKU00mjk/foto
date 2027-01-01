@@ -76,6 +76,9 @@ images {
     // In filebrowser a non-directory (file or missing) favorite opens its parent directory.
     // favorites "~/Pictures/Wallpapers" "~/Pictures/Screenshots"
     // root "~/Pictures/Wallpapers"
+    // Slideshow interval: integer seconds or a duration ("5s", "500ms", "1m"),
+    // clamped to 0.5s..3600s. Toggle with "s" in images/filebrowser.
+    // slideshow_interval 5
     recursive true
     max_depth 8
     // Preferred columns (1-16; reduced when narrow) and cell aspect ratio.
@@ -218,5 +221,11 @@ keybindings {
     sort-next "ctrl+s"
     toggle-hidden "ctrl+h"
     // favorite-1..favorite-9 default to alt+1..alt+9 (images/filebrowser only).
+    // Wallpaper slideshow toggle (images/filebrowser); a plain "s" types in the
+    // query when remapped to an unmodified key, so default only dispatches on
+    // plain "s" outside text-entry contexts. Add/remove favorites:
+    // slideshow "s"
+    // favorite-add "ctrl+f"
+    // favorite-remove "ctrl+shift+f"
     // custom-1 "ctrl+o"
 }

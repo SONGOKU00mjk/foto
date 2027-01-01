@@ -23,6 +23,12 @@ foto --show images
 
 A `foto wallpaper FILE` run still loads your config and any configured `theme_rasi` before applying, and `--config` and `[wallpaper]` settings apply. CLI layout/theme flags do not affect a direct apply. If `FILE` is not a readable file, the action fails with a message like `wallpaper image is not a readable file`.
 
+## Slideshow
+
+In `images`/`wallpaper` (and `filebrowser` when an image is selected), press `s` to toggle a wallpaper slideshow. Every `[images] slideshow_interval` (default 5 s; integer seconds or a duration such as `"5s"`/`"500ms"`, clamped to 500 ms–3600 s) the selection advances to the next selectable row, wrapping at the end, and the selected image is applied through the configured `[wallpaper]` backend or `command` — the same path as `Enter`, on a detached worker thread so the UI never blocks. Non-image rows (for example directories) can be selected by the advance but no wallpaper is applied for that tick. A new wallpaper is not started while the previous apply is still running; the next tick retries after it finishes.
+
+Manual navigation, `Enter`, `Escape`, a mode switch, typing in the query, or a pointer selection stops the slideshow. When active, the HUD and preview metadata strip show `slideshow`. Start/stop does not depend on zoom/pan or HUD toggling. In inspect, `s` toggles it only while an image is selected; the default `s` binding is ignored outside inspect so it types normally in the query, and a modified remapping dispatches the action.
+
 ## Backends
 
 Select a backend with `[wallpaper] backend`. A `[wallpaper] command` template, when set, takes precedence over the backend.

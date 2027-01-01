@@ -993,6 +993,56 @@ impl Renderer {
                     content_x += badge_width + advance;
                 }
             }
+            if entry
+                .media
+                .as_ref()
+                .is_some_and(|media| app.is_favorite(&media.path))
+            {
+                // Star marker for favorites, after the origin badges.
+                // The embedded default font lacks U+2605; use ASCII '*'
+                // rather than rendering a tofu box.
+                let star = if self.text.covers_char('★') {
+                    "★ "
+                } else {
+                    "* "
+                };
+                let star_color = if selected {
+                    colors.selection_foreground
+                } else {
+                    colors.highlight
+                };
+                if self.rtl {
+                    let star_width = Self::text_width_box(&self.text, star);
+                    let star_x = content_edge - star_width;
+                    Self::draw_text_box(
+                        &mut self.text,
+                        &mut pm,
+                        star_x,
+                        baseline,
+                        star,
+                        star_color,
+                        colors.highlight,
+                        &[],
+                        star_width.max(1.0),
+                        align,
+                    );
+                    content_edge -= star_width + advance;
+                } else {
+                    let star_width = Self::draw_text_box(
+                        &mut self.text,
+                        &mut pm,
+                        content_x,
+                        baseline,
+                        star,
+                        star_color,
+                        colors.highlight,
+                        &[],
+                        (bw - pad - content_x).max(0.0),
+                        align,
+                    );
+                    content_x += star_width + advance;
+                }
+            }
             let (text_x, max_text_width) = if self.rtl {
                 (pad, (content_edge - pad).max(0.0))
             } else {
@@ -1902,5 +1952,224 @@ mod tests {
         // The rendered pixmap actually differs from the LTR render (mirrored
         // chrome), and is not blank.
         assert!(renderer.pixmap.data().iter().any(|&b| b != 0));
+    }
+
+    fn list_media_entry(text: &str) -> crate::entry::Entry {
+        use crate::entry::{Action, Entry, MediaInfo, ModeId};
+        Entry {
+            text: text.to_string(),
+            extra: None,
+            info: None,
+            icon: None,
+            selectable: true,
+            source_index: 0,
+            action: Action::None,
+            bias: 0,
+            frecency_key: None,
+            origin: ModeId::Images,
+            media: Some(MediaInfo {
+                path: PathBuf::from(text),
+                is_dir: false,
+                file_size: 10,
+                modified_secs: Some(0),
+                format: Some("PNG".to_string()),
+                width: Some(10),
+                height: Some(10),
+                random_rank: 0,
+            }),
+        }
+    }
+
+    fn render_list_with_favorites(
+        favorites: &[&str],
+    ) -> Option<(Vec<u8>, u32, hit::Rect, hit::Rect)> {
+        let font = crate::text::load_font_set("monospace", &[]).ok()?;
+        let layout = Layout::default();
+        let geo = compute_geometry(&layout, 960.0, 1080.0);
+        let mut renderer = Renderer::new(
+            font,
+            &layout,
+            &Colors::default(),
+            &geo,
+            1.0,
+            ImageLayout::default(),
+        )
+        .ok()?;
+        let entries = vec![
+            list_media_entry("plain.png"),
+            list_media_entry("starred.png"),
+        ];
+        let mut app = crate::app::App::new(
+            crate::entry::ModeId::Images,
+            entries,
+            crate::app::Settings::default(),
+        );
+        app.set_favorites(favorites.iter().map(PathBuf::from).collect());
+        app.selected = Some(0);
+        app.scroll = 0;
+        app.recompute();
+        let grid = HashMap::new();
+        let dims = HashMap::new();
+        let icons = HashMap::new();
+        let view = MediaView {
+            grid: &grid,
+            preview: None,
+            dimensions: &dims,
+            icons: &icons,
+        };
+        renderer.render(&app, Some(&view));
+        let fl = renderer.frame_layout_with_media(&app, true);
+        let row0 = fl.row_rect(0)?;
+        let row1 = fl.row_rect(1)?;
+        let width = renderer.pixmap.width();
+        Some((renderer.pixmap.data().to_vec(), width, row0, row1))
+    }
+
+    fn rect_bytes(data: &[u8], width: u32, rect: hit::Rect) -> Vec<u8> {
+        let x0 = rect.x.max(0.0) as usize;
+        let y0 = rect.y.max(0.0) as usize;
+        let x1 = ((rect.x + rect.w).ceil() as usize).min(width as usize);
+        let y1 = ((rect.y + rect.h).ceil() as usize).min((data.len() / 4) / width as usize);
+        let mut out = Vec::new();
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let idx = (y * width as usize + x) * 4;
+                out.extend_from_slice(&data[idx..idx + 4]);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn list_row_star_only_for_favorites() {
+        let Some((plain, width, row0, row1)) = render_list_with_favorites(&[]) else {
+            return;
+        };
+        let Some((starred, _, _, _)) = render_list_with_favorites(&["starred.png"]) else {
+            return;
+        };
+        // The non-favorite row renders identically with or without favorites.
+        assert_eq!(
+            rect_bytes(&plain, width, row0),
+            rect_bytes(&starred, width, row0),
+            "non-favorite row must stay pixel-identical"
+        );
+        // The favorite row gains the star marker: its pixels change.
+        assert_ne!(
+            rect_bytes(&plain, width, row1),
+            rect_bytes(&starred, width, row1),
+            "favorite row must show the star marker"
+        );
+        // A favorites list that matches no row leaves the whole list unchanged.
+        let Some((other, _, _, _)) = render_list_with_favorites(&["missing.png"]) else {
+            return;
+        };
+        assert_eq!(plain, other, "unrelated favorites must not change pixels");
+    }
+
+    fn render_grid_with_favorites(
+        favorites: &[&str],
+    ) -> Option<(Vec<u8>, u32, hit::Rect, hit::Rect)> {
+        let font = crate::text::load_font_set("monospace", &[]).ok()?;
+        let layout = Layout {
+            preset: Preset::Grid,
+            ..Layout::default()
+        };
+        let geo = compute_geometry(&layout, 960.0, 1080.0);
+        let mut renderer = Renderer::new(
+            font,
+            &layout,
+            &Colors::default(),
+            &geo,
+            1.0,
+            ImageLayout {
+                columns: 3,
+                aspect: 1.0,
+                show_captions: true,
+            },
+        )
+        .ok()?;
+        let entries = vec![
+            list_media_entry("plain.png"),
+            list_media_entry("starred.png"),
+        ];
+        let mut app = crate::app::App::new(
+            crate::entry::ModeId::Images,
+            entries,
+            crate::app::Settings::default(),
+        );
+        app.set_favorites(favorites.iter().map(PathBuf::from).collect());
+        app.selected = Some(0);
+        app.scroll = 0;
+        app.recompute();
+        let grid = HashMap::new();
+        let dims = HashMap::new();
+        let icons = HashMap::new();
+        let view = MediaView {
+            grid: &grid,
+            preview: None,
+            dimensions: &dims,
+            icons: &icons,
+        };
+        renderer.render(&app, Some(&view));
+        let fl = renderer.frame_layout_with_media(&app, true);
+        let cell0 = fl.row_rect(0)?;
+        let cell1 = fl.row_rect(1)?;
+        let width = renderer.pixmap.width();
+        Some((renderer.pixmap.data().to_vec(), width, cell0, cell1))
+    }
+
+    #[test]
+    fn grid_star_drawn_within_cell() {
+        let Some((plain, width, cell0, cell1)) = render_grid_with_favorites(&[]) else {
+            return;
+        };
+        let Some((starred, _, _, _)) = render_grid_with_favorites(&["starred.png"]) else {
+            return;
+        };
+        // The non-favorite cell stays untouched by a favorite elsewhere.
+        assert_eq!(
+            rect_bytes(&plain, width, cell0),
+            rect_bytes(&starred, width, cell0),
+            "non-favorite cell must stay pixel-identical"
+        );
+        // The favorite cell changes, and every changed pixel lies inside the
+        // cell's top-right quadrant (where the star badge is painted).
+        let mut diff_min_x = usize::MAX;
+        let mut diff_max_x = 0usize;
+        let mut diff_min_y = usize::MAX;
+        let mut diff_max_y = 0usize;
+        let mut count = 0usize;
+        let w = width as usize;
+        let h = plain.len() / 4 / w;
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                if plain[i..i + 4] != starred[i..i + 4] {
+                    count += 1;
+                    diff_min_x = diff_min_x.min(x);
+                    diff_max_x = diff_max_x.max(x);
+                    diff_min_y = diff_min_y.min(y);
+                    diff_max_y = diff_max_y.max(y);
+                }
+            }
+        }
+        assert!(count > 0, "favorite cell must show the star badge");
+        let x0 = cell1.x.max(0.0) as usize;
+        let y0 = cell1.y.max(0.0) as usize;
+        let x1 = ((cell1.x + cell1.w).ceil() as usize).min(w);
+        let y1 = ((cell1.y + cell1.h).ceil() as usize).min(h);
+        assert!(
+            diff_min_x >= x0 && diff_max_x < x1 && diff_min_y >= y0 && diff_max_y < y1,
+            "star diff x {diff_min_x}..={diff_max_x} y {diff_min_y}..={diff_max_y} must stay inside cell {x0}..{x1} {y0}..{y1}"
+        );
+        assert!(
+            diff_min_x >= x0 + (x1 - x0) / 2,
+            "star must sit in the right half of the cell (min x {diff_min_x}, cell {x0}..{x1})"
+        );
+        assert!(
+            diff_max_y < y0 + (y1 - y0) / 2,
+            "star must sit in the top half of the cell (max y {diff_max_y}, cell {y0}..{y1})"
+        );
     }
 }

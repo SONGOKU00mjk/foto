@@ -19,6 +19,7 @@ pub mod dmenu;
 pub mod drun;
 pub mod entry;
 pub mod exec;
+pub mod favorites;
 pub mod frecency;
 pub mod history;
 pub mod hit;

@@ -791,6 +791,13 @@ impl TextRenderer {
         width
     }
 
+    /// Whether the text engine can draw `c` (primary font or a configured
+    /// fallback). Callers use this to pick a glyph the current font set
+    /// actually covers instead of rendering tofu.
+    pub fn covers_char(&self, c: char) -> bool {
+        self.resolve_char(c).is_some()
+    }
+
     /// Width of text laid out with an explicit paragraph direction.
     pub fn text_width_directional(&self, text: &str, direction: TextDirection) -> f32 {
         #[cfg(feature = "rtl")]
@@ -1726,6 +1733,25 @@ mod tests {
         let loaded = load_font_set("JetBrainsMono Nerd Font", &[fixture_font_path()])
             .expect("load_font_set");
         assert_eq!(loaded.face_count(), 2);
+    }
+
+    #[test]
+    fn covers_char_reports_primary_and_fallback_coverage() {
+        let fonts = FontSet::load("JetBrainsMono Nerd Font", &[]).expect("embedded");
+        let renderer = TextRenderer::new_with_fonts(fonts, 20.0);
+        // 'A' is in the embedded primary. An Arabic letter is not covered by
+        // the embedded font; under rtl the coverage scan may find a system
+        // font (this host ships Scheherazade New), so only assert the miss
+        // when system fallback scanning is compiled out.
+        assert!(renderer.covers_char('A'));
+        #[cfg(not(feature = "rtl"))]
+        assert!(!renderer.covers_char('م'));
+        if fixture_available() {
+            let fonts =
+                FontSet::load("JetBrainsMono Nerd Font", &[fixture_font_path()]).expect("fallback");
+            let renderer = TextRenderer::new_with_fonts(fonts, 20.0);
+            assert!(renderer.covers_char('م'));
+        }
     }
 
     #[test]

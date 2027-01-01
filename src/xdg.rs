@@ -87,6 +87,11 @@ pub fn history_path() -> PathBuf {
     state_home().join("foto").join("history.bin")
 }
 
+/// Favorites overlay (additions and tombstones over config `[images] favorites`).
+pub fn favorites_path() -> PathBuf {
+    state_home().join("foto").join("favorites")
+}
+
 pub fn drun_cache_path() -> PathBuf {
     cache_home().join("foto").join("drun-index.bin")
 }
