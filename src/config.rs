@@ -470,6 +470,40 @@ pub struct ImagesFile {
     pub preview_bucket: Option<u32>,
 }
 
+/// Raw `[mouse]` section from the config file.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct MouseFile {
+    pub hover_select: Option<bool>,
+    pub double_click_ms: Option<u64>,
+    pub wheel_rows: Option<usize>,
+    pub wheel_grid_rows: Option<usize>,
+}
+
+/// Resolved mouse/pointer settings (clamped to safe ranges).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MouseConfig {
+    /// Move the keyboard selection with the pointer while hovering rows.
+    pub hover_select: bool,
+    /// Maximum delay between two clicks on the same row to accept it.
+    pub double_click_ms: u64,
+    /// List rows scrolled per wheel notch.
+    pub wheel_rows: usize,
+    /// Grid rows scrolled per wheel notch (one row = `grid_columns` entries).
+    pub wheel_grid_rows: usize,
+}
+
+impl Default for MouseConfig {
+    fn default() -> Self {
+        MouseConfig {
+            hover_select: false,
+            double_click_ms: 400,
+            wheel_rows: 3,
+            wheel_grid_rows: 1,
+        }
+    }
+}
+
 /// Resolved image-browser settings.
 #[derive(Debug, Clone)]
 pub struct ImagesConfig {
@@ -571,6 +605,7 @@ pub struct ConfigFile {
     pub colors: ColorsFile,
     pub matching: MatchingFile,
     pub images: ImagesFile,
+    pub mouse: MouseFile,
     pub wallpaper: WallpaperFile,
     pub combi: CombiFile,
     pub script: ScriptFile,
@@ -804,6 +839,7 @@ pub struct Config {
     pub case_mode: CaseMode,
     pub colors: Colors,
     pub images: ImagesConfig,
+    pub mouse: MouseConfig,
     pub wallpaper: WallpaperConfig,
     /// Configured mode order for Tab/Shift+Tab switching.
     pub mode_order: Vec<ModeId>,
@@ -854,6 +890,7 @@ impl Config {
         let matching_mode = file.matching.mode.unwrap_or_default();
         let case_mode = file.matching.case.unwrap_or_default();
         let images = Self::resolve_images(&file.images)?;
+        let mouse = Self::resolve_mouse(&file.mouse);
         let wallpaper = Self::resolve_wallpaper(&file.wallpaper)?;
         let combi = Self::resolve_combi(&file.combi)?;
         let script = Self::resolve_script(&file.script)?;
@@ -917,6 +954,7 @@ impl Config {
             case_mode,
             colors,
             images,
+            mouse,
             wallpaper,
             mode_order,
             mode_switcher,
@@ -993,6 +1031,24 @@ impl Config {
         }
 
         Ok(Self::defaults())
+    }
+
+    /// Resolve `[mouse]` settings. Out-of-range values are clamped so a
+    /// typo cannot make the pointer unusable.
+    fn resolve_mouse(file: &MouseFile) -> MouseConfig {
+        let defaults = MouseConfig::default();
+        MouseConfig {
+            hover_select: file.hover_select.unwrap_or(defaults.hover_select),
+            double_click_ms: file
+                .double_click_ms
+                .unwrap_or(defaults.double_click_ms)
+                .clamp(100, 2000),
+            wheel_rows: file.wheel_rows.unwrap_or(defaults.wheel_rows).clamp(1, 50),
+            wheel_grid_rows: file
+                .wheel_grid_rows
+                .unwrap_or(defaults.wheel_grid_rows)
+                .clamp(1, 50),
+        }
     }
 
     fn resolve_images(file: &ImagesFile) -> Result<ImagesConfig, String> {
@@ -1855,5 +1911,50 @@ mod tests {
         assert!(Config::from_file_str("[combi]\nmodes = []").is_err());
         assert!(Config::from_file_str("[custom]\nbogus = \"true\"").is_err());
         assert!(Config::from_file_str("[script]\ncommand = \"   \"").is_err());
+    }
+
+    #[test]
+    fn mouse_section_parses_and_clamps() {
+        // Defaults hold when the section is absent.
+        let cfg = Config::defaults();
+        assert_eq!(cfg.mouse, MouseConfig::default());
+        assert!(!cfg.mouse.hover_select);
+        assert_eq!(cfg.mouse.double_click_ms, 400);
+        assert_eq!(cfg.mouse.wheel_rows, 3);
+        assert_eq!(cfg.mouse.wheel_grid_rows, 1);
+
+        let cfg = Config::from_file_str(
+            "[mouse]\nhover_select = true\ndouble_click_ms = 250\nwheel_rows = 5\nwheel_grid_rows = 2\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.mouse,
+            MouseConfig {
+                hover_select: true,
+                double_click_ms: 250,
+                wheel_rows: 5,
+                wheel_grid_rows: 2,
+            }
+        );
+
+        let low = Config::from_file_str(
+            "[mouse]\ndouble_click_ms = 50\nwheel_rows = 0\nwheel_grid_rows = 0\n",
+        )
+        .unwrap();
+        assert_eq!(low.mouse.double_click_ms, 100);
+        assert_eq!(low.mouse.wheel_rows, 1);
+        assert_eq!(low.mouse.wheel_grid_rows, 1);
+
+        let high = Config::from_file_str(
+            "[mouse]\ndouble_click_ms = 5000\nwheel_rows = 99\nwheel_grid_rows = 51\n",
+        )
+        .unwrap();
+        assert_eq!(high.mouse.double_click_ms, 2000);
+        assert_eq!(high.mouse.wheel_rows, 50);
+        assert_eq!(high.mouse.wheel_grid_rows, 50);
+
+        // Invalid types are rejected by TOML deserialization.
+        assert!(Config::from_file_str("[mouse]\nhover_select = \"yes\"").is_err());
+        assert!(Config::from_file_str("[mouse]\nwheel_rows = -1").is_err());
     }
 }

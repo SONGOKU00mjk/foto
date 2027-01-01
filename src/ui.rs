@@ -622,7 +622,8 @@ impl Renderer {
                 .map(|rect| rect.y)
                 .unwrap_or(list_top + offset as f32 * row_height);
             let selected = app.selected == Some(row_index);
-            if selected {
+            let hovered = app.hovered == Some(row_index) && !selected && entry.selectable;
+            if selected || hovered {
                 fill_round_rect(
                     &mut pm,
                     selection_x,
@@ -630,7 +631,11 @@ impl Renderer {
                     selection_w,
                     (row_height - 4.0 * scale).max(0.0),
                     radius.min(row_height / 2.0),
-                    sk_color(colors.selection_background),
+                    sk_color(if selected {
+                        colors.selection_background
+                    } else {
+                        colors.selection_background.with_opacity(0.35)
+                    }),
                 );
             }
             let baseline = row_top + (row_height - line_box) / 2.0 + ascent;

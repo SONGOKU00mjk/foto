@@ -29,6 +29,7 @@ pub enum Key {
     Delete,
     Space,
     Insert,
+    Menu,
     F(u8),
 }
 
@@ -103,6 +104,7 @@ impl Chord {
             Key::Delete => "delete".to_string(),
             Key::Space => "space".to_string(),
             Key::Insert => "insert".to_string(),
+            Key::Menu => "menu".to_string(),
             Key::F(n) => format!("f{n}"),
         });
         out
@@ -126,6 +128,7 @@ fn parse_key(token: &str) -> Result<Key, String> {
         "delete" | "del" => Key::Delete,
         "space" => Key::Space,
         "insert" | "ins" => Key::Insert,
+        "menu" | "context-menu" | "compose" => Key::Menu,
         other => {
             if let Some(rest) = other.strip_prefix('f') {
                 if let Ok(n) = rest.parse::<u8>() {
@@ -165,6 +168,7 @@ pub enum Action {
     AcceptTerminal,
     SortNext,
     ToggleHidden,
+    ContextMenu,
     Favorite(u8),
     Custom(u8),
 }
@@ -191,6 +195,7 @@ impl Action {
             "accept-terminal" => Ok(Action::AcceptTerminal),
             "sort-next" | "sort-cycle" => Ok(Action::SortNext),
             "toggle-hidden" | "hidden" => Ok(Action::ToggleHidden),
+            "context-menu" | "contextmenu" | "menu" => Ok(Action::ContextMenu),
             other if other.starts_with("favorite-") => {
                 let n: u8 = other["favorite-".len()..]
                     .parse()
@@ -253,6 +258,7 @@ impl KeyMap {
         map.bind_list(Action::AcceptTerminal, &["shift+Enter"]);
         map.bind_list(Action::SortNext, &["ctrl+s"]);
         map.bind_list(Action::ToggleHidden, &["ctrl+h"]);
+        map.bind_list(Action::ContextMenu, &["Menu"]);
         for n in 1..=9u8 {
             map.bind_list(Action::Favorite(n), &[format!("alt+{n}").as_str()]);
         }
@@ -325,6 +331,7 @@ pub fn key_from_event(sym: u32, text: &str) -> Option<Key> {
         ks::KEY_Delete => Key::Delete,
         ks::KEY_space => Key::Space,
         ks::KEY_Insert => Key::Insert,
+        ks::KEY_Menu => Key::Menu,
         ks::KEY_F1..=ks::KEY_F24 => Key::F((sym - ks::KEY_F1 + 1) as u8),
         _ => {
             // Identify character keys by their keysym when possible. With
@@ -502,6 +509,28 @@ mod tests {
         assert!(Action::parse("custom-20").is_err());
         assert!(Action::parse("custom-0").is_err());
         assert!(Action::parse("wat").is_err());
+    }
+
+    #[test]
+    fn context_menu_action_and_menu_key() {
+        assert_eq!(Action::parse("context-menu").unwrap(), Action::ContextMenu);
+        assert_eq!(Action::parse("contextmenu").unwrap(), Action::ContextMenu);
+        assert_eq!(Action::parse("menu").unwrap(), Action::ContextMenu);
+        assert_eq!(Chord::parse("Menu").unwrap(), Chord::plain(Key::Menu));
+        assert_eq!(
+            Chord::parse("context-menu").unwrap(),
+            Chord::plain(Key::Menu)
+        );
+        assert_eq!(Chord::plain(Key::Menu).describe(), "menu");
+        let map = KeyMap::defaults();
+        assert_eq!(
+            map.action_for(&Chord::plain(Key::Menu)),
+            Some(Action::ContextMenu)
+        );
+        assert_eq!(
+            key_from_event(xkbcommon::xkb::keysyms::KEY_Menu, ""),
+            Some(Key::Menu)
+        );
     }
 
     #[test]

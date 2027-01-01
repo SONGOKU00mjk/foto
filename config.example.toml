@@ -196,6 +196,15 @@ badges = true
 # is used). Rows use the dmenu metadata format (icon/info/meta/nonselectable).
 # prompt = "Script"
 
+[mouse]
+# Pointer behaviour. Clicking a row selects it; clicking the same row twice
+# within double_click_ms accepts it. The wheel scrolls the viewport, not the
+# selection. The scrollbar can be dragged.
+hover_select = false
+double_click_ms = 400
+wheel_rows = 3
+wheel_grid_rows = 1
+
 [custom]
 # Custom action slots (custom-1..custom-19) for images/filebrowser. Bind keys
 # under [keybindings]. Commands run detached with {path}, {raw_path},
@@ -222,6 +231,9 @@ home = ["Home"]
 end = ["End"]
 accept = ["Enter"]
 cancel = ["Escape"]
+# Right-click dispatches the same action as the Menu key (inspect context
+# menu; a no-op elsewhere).
+context-menu = ["Menu"]
 # Shift+Enter: toggles a mark in multi-select; launches run/combi-run entries
 # in the terminal; otherwise acts like Accept. In script mode it acts like
 # Accept (including the custom-input callback).

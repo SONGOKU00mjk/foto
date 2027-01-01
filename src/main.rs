@@ -127,6 +127,7 @@ fn build_settings(config: &Config, cli: &Cli, layout: &Layout, prompt: String) -
         accept_nth: cli.accept_nth,
         viewport_rows: layout.lines.max(1),
         prompt,
+        mouse: config.mouse,
     }
 }
 
@@ -458,6 +459,22 @@ fn run_session(cli: &Cli, config: Config, initial_mode: ModeId) -> Result<ExitCo
                     None => build_mode_instance(current_mode, cli, &config, seed, &frecency, None)?,
                 };
             }
+            WindowOutcome::SwitchModeIndex(target) => {
+                // Tab clicks request a specific mode; clamp defensively and
+                // treat a click on the active tab as a no-op.
+                let target = target.min(modes.len().saturating_sub(1));
+                if target != index {
+                    cached.insert(current_mode, current);
+                    index = target;
+                    current_mode = modes[index];
+                    current = match cached.remove(&current_mode) {
+                        Some(instance) => instance,
+                        None => {
+                            build_mode_instance(current_mode, cli, &config, seed, &frecency, None)?
+                        }
+                    };
+                }
+            }
         }
     }
 }
@@ -504,6 +521,9 @@ fn run_dmenu(cli: &Cli, config: Config) -> Result<ExitCode, String> {
             Err("internal error: navigation is unsupported in dmenu mode".to_string())
         }
         WindowOutcome::SwitchMode { .. } => {
+            Err("internal error: mode switching is disabled in dmenu mode".to_string())
+        }
+        WindowOutcome::SwitchModeIndex(_) => {
             Err("internal error: mode switching is disabled in dmenu mode".to_string())
         }
     }

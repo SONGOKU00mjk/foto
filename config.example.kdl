@@ -123,6 +123,15 @@ combi {
 //     prompt "Demo"
 // }
 
+// mouse {
+//     // Click selects a row; double-click within double_click_ms accepts it.
+//     // The wheel scrolls the viewport; the scrollbar can be dragged.
+//     hover_select false
+//     double_click_ms 400
+//     wheel_rows 3
+//     wheel_grid_rows 1
+// }
+
 // custom {
 //     // Custom action slots custom-1..custom-19 with {path}, {raw_path},
 //     // {filename}, {dir}, {output}, {width}, {height}. In images/filebrowser
@@ -160,6 +169,8 @@ keybindings {
     end "End"
     accept "Enter"
     cancel "Escape"
+    // Right-click dispatches the same action as the Menu key.
+    context-menu "Menu"
     // Shift+Enter: mark in multi-select, terminal launch for run/combi-run,
     // otherwise Accept (and Accept in script mode including custom input).
     accept-terminal "shift+Enter"

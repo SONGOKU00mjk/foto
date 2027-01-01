@@ -1,6 +1,6 @@
 //! Mode-agnostic list state, filtering, navigation and acceptance logic.
 
-use crate::config::CommandTemplate;
+use crate::config::{CommandTemplate, MouseConfig};
 use crate::entry::{Action, CommandSpec, Entry, ModeId, SortMode};
 use crate::keybind::{Action as KeyAction, KeyMap};
 use crate::matcher::{CaseMode, MatchMode, QueryMatcher};
@@ -22,6 +22,8 @@ pub struct Settings {
     pub accept_nth: Option<usize>,
     pub viewport_rows: usize,
     pub prompt: String,
+    /// Pointer/mouse behaviour (hover select, double-click, wheel speed).
+    pub mouse: MouseConfig,
 }
 
 impl Default for Settings {
@@ -38,6 +40,7 @@ impl Default for Settings {
             accept_nth: None,
             viewport_rows: 8,
             prompt: String::new(),
+            mouse: MouseConfig::default(),
         }
     }
 }
@@ -129,6 +132,10 @@ pub struct App {
     /// Cached `Entry::text.to_lowercase()` values used by the row sort
     /// tiebreakers, so comparing rows does not allocate on every comparison.
     lowercase_keys: Vec<String>,
+    /// Row index under the pointer, if any (pointer hover highlight).
+    pub hovered: Option<usize>,
+    /// Resolved pointer/mouse behaviour for this window.
+    pub mouse: MouseConfig,
 }
 
 fn name_cmp(entries: &[Entry], a: usize, b: usize) -> Ordering {
@@ -266,6 +273,8 @@ impl App {
             script_command: None,
             filtered_query: String::new(),
             lowercase_keys: Vec::new(),
+            hovered: None,
+            mouse: settings.mouse,
         };
         app.lowercase_keys = app.entries.iter().map(|e| e.text.to_lowercase()).collect();
         app.recompute();
@@ -339,6 +348,9 @@ impl App {
         });
         self.rows = rows;
         self.filtered_query = self.input.clone();
+        // A rebuild invalidates the row index under the pointer until the next
+        // pointer motion refreshes it.
+        self.hovered = None;
     }
 
     fn first_selectable_row(&self, from: usize, forward: bool) -> Option<usize> {
@@ -543,6 +555,109 @@ impl App {
             self.recompute();
             true
         }
+    }
+
+    /// Select the row at absolute index `row`, ignoring unselectable rows and
+    /// out-of-range indices. Returns true when the selection changed.
+    pub fn select_row_at(&mut self, row: usize) -> bool {
+        let selectable = self
+            .rows
+            .get(row)
+            .is_some_and(|r| self.entries[r.entry].selectable);
+        if !selectable || self.selected == Some(row) {
+            return false;
+        }
+        self.selected = Some(row);
+        self.ensure_visible();
+        true
+    }
+
+    /// Record the row under the pointer. Returns true when the value changed.
+    pub fn set_hovered(&mut self, row: Option<usize>) -> bool {
+        if self.hovered == row {
+            return false;
+        }
+        self.hovered = row;
+        true
+    }
+
+    /// Number of rows a grid row spans in the current preset (1 in list views).
+    fn scroll_row_span(&self) -> usize {
+        if self.grid_columns > 1 {
+            self.grid_columns
+        } else {
+            1
+        }
+    }
+
+    /// Largest valid scroll offset (0 when everything is visible). Grid views
+    /// stay aligned to whole grid rows.
+    pub fn max_scroll(&self) -> usize {
+        if self.grid_columns > 1 {
+            let cols = self.grid_columns;
+            let capacity = self.viewport_rows.max(1);
+            let visible_rows = (capacity / cols).max(1);
+            let total_rows = self.rows.len().div_ceil(cols);
+            total_rows.saturating_sub(visible_rows) * cols
+        } else {
+            self.rows.len().saturating_sub(self.viewport_rows.max(1))
+        }
+    }
+
+    /// Scroll the viewport to `scroll`, clamping to `max_scroll()` and keeping
+    /// the selection inside the new viewport.
+    pub fn scroll_to(&mut self, scroll: usize) -> bool {
+        let span = self.scroll_row_span();
+        let mut clamped = scroll.min(self.max_scroll());
+        if span > 1 {
+            clamped -= clamped % span;
+        }
+        let clamped = clamped.min(self.max_scroll());
+        let changed = self.scroll != clamped;
+        self.scroll = clamped;
+        let after_keep = self.keep_selection_visible();
+        changed || after_keep
+    }
+
+    /// Scroll by `delta_rows` wheel/scroll rows: list rows in list views and
+    /// whole grid rows (one row = `grid_columns` entries) in grid views.
+    pub fn scroll_by(&mut self, delta_rows: i32) -> bool {
+        let span = self.scroll_row_span();
+        let entries = delta_rows.saturating_mul(span as i32);
+        let target = self.scroll as i64 + entries as i64;
+        let target = target.clamp(0, self.max_scroll() as i64) as usize;
+        self.scroll_to(target)
+    }
+
+    /// Keep the selection visible after scrolling: when the selected row left
+    /// the viewport, move the selection to the nearest visible selectable row.
+    /// Returns true when the selection changed.
+    pub fn keep_selection_visible(&mut self) -> bool {
+        let Some(selected) = self.selected else {
+            return false;
+        };
+        let start = self.scroll.min(self.rows.len());
+        if self.rows.is_empty() || start >= self.rows.len() {
+            return false;
+        }
+        let visible_entries = self.viewport_rows.max(1);
+        let end = (start + visible_entries).min(self.rows.len());
+        if selected >= start && selected < end {
+            return false;
+        }
+        let target = if selected < start {
+            match self.first_selectable_row(start, true) {
+                Some(pos) if pos < end => pos,
+                _ => return false,
+            }
+        } else {
+            match self.first_selectable_row(end - 1, false) {
+                Some(pos) if pos >= start => pos,
+                _ => return false,
+            }
+        };
+        self.selected = Some(target);
+        true
     }
 
     pub fn set_viewport_rows(&mut self, rows: usize) {
@@ -1000,6 +1115,7 @@ impl App {
                     Outcome::Continue
                 }
                 KeyAction::AcceptTerminal => self.accept_terminal_action(),
+                KeyAction::ContextMenu => Outcome::Continue,
                 KeyAction::Cancel | KeyAction::Inspect => {
                     self.inspect = false;
                     Outcome::Continue
@@ -1037,6 +1153,8 @@ impl App {
                 Outcome::Continue
             }
             KeyAction::ModeNext | KeyAction::ModePrev | KeyAction::Custom(_) => Outcome::Continue,
+            // Right-click / Menu key: P2-C opens the inspect context menu here.
+            KeyAction::ContextMenu => Outcome::Continue,
             // Navigation actions were already handled by `navigation_action`.
             _ => Outcome::Continue,
         }

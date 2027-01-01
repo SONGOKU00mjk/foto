@@ -5,7 +5,7 @@
 
 use crate::config::{
     ChordList, Color, ColorsFile, CombiFile, CommandTemplate, ConfigFile, GeneralFile, ImagesFile,
-    LayoutFile, Margins, MatchingFile, ScriptFile, WallpaperFile,
+    LayoutFile, Margins, MatchingFile, MouseFile, ScriptFile, WallpaperFile,
 };
 use std::collections::BTreeMap;
 
@@ -556,6 +556,15 @@ pub fn parse_config(input: &str) -> Result<ConfigFile, String> {
                     prompt: opt_string(node, "prompt")?,
                 };
             }
+            "mouse" => {
+                file.mouse = MouseFile {
+                    hover_select: opt_bool(node, "hover_select")?,
+                    double_click_ms: opt_number(node, "double_click_ms")?.map(|value| value as u64),
+                    wheel_rows: opt_number(node, "wheel_rows")?.map(|value| value as usize),
+                    wheel_grid_rows: opt_number(node, "wheel_grid_rows")?
+                        .map(|value| value as usize),
+                };
+            }
             "custom" => {
                 for child in &node.children {
                     file.custom
@@ -647,6 +656,12 @@ mod tests {
             command "scripts/modi-demo.sh"
             prompt "Demo"
         }
+        mouse {
+            hover_select true
+            double_click_ms 250
+            wheel_rows 5
+            wheel_grid_rows 2
+        }
         custom {
             custom-1 "true {path}"
         }
@@ -688,6 +703,15 @@ mod tests {
         assert_eq!(cfg.combi.modes.len(), 2);
         assert!(!cfg.combi.badges);
         assert_eq!(cfg.script.prompt.as_deref(), Some("Demo"));
+        assert_eq!(
+            cfg.mouse,
+            crate::config::MouseConfig {
+                hover_select: true,
+                double_click_ms: 250,
+                wheel_rows: 5,
+                wheel_grid_rows: 2,
+            }
+        );
         assert!(cfg.custom_actions.contains_key(&1));
         let layout = cfg.layout_for("drun").unwrap();
         assert_eq!(layout.font, "JetBrainsMono Nerd Font");

@@ -25,6 +25,7 @@ pub mod kdl;
 pub mod keybind;
 pub mod matcher;
 pub mod media;
+pub mod pointer;
 #[cfg(feature = "rasi")]
 pub mod rasi;
 pub mod run;

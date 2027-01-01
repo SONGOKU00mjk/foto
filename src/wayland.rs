@@ -4,9 +4,11 @@ use crate::app::{App, DmenuItem, Outcome, Selection};
 use crate::config::{Anchor, Colors, CommandTemplate, ImagesConfig, Layout, Margins};
 use crate::dmenu::DmenuBatch;
 use crate::entry::{Action, Entry, ModeId};
+use crate::hit::FrameLayout;
 use crate::keybind::{self, Action as KeyAction, Chord, Key as ChordKey, Mods};
 use crate::media::scheduler::{ThumbResult, ThumbScheduler};
 use crate::media::session::MediaSession;
+use crate::pointer::{CursorShape, PointerAction, PointerConfig, PointerOutput, PointerState};
 use crate::script::{self, ScriptOutput};
 use crate::shm::{self, ShmBuffer};
 use crate::text;
@@ -27,6 +29,9 @@ use wayland_client::protocol::{
 use wayland_client::{event_created_child, Connection, Dispatch, Proxy, QueueHandle, WEnum};
 use wayland_protocols::ext::foreign_toplevel_list::v1::client::{
     ext_foreign_toplevel_handle_v1, ext_foreign_toplevel_list_v1,
+};
+use wayland_protocols::wp::cursor_shape::v1::client::{
+    wp_cursor_shape_device_v1, wp_cursor_shape_manager_v1,
 };
 use wayland_protocols::wp::fractional_scale::v1::client::{
     wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
@@ -54,6 +59,8 @@ pub enum WindowOutcome {
     SwitchMode {
         forward: bool,
     },
+    /// Tab click requested the configured mode at this index.
+    SwitchModeIndex(usize),
 }
 
 /// Image engine pieces handed to a window by the caller.
@@ -129,6 +136,15 @@ pub struct Runtime {
     viewport: Option<wp_viewport::WpViewport>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
+    pointer_state: PointerState,
+    /// Serial of the latest `wl_pointer.enter` event; required by
+    /// `wp_cursor_shape_device_v1.set_shape`.
+    pointer_enter_serial: Option<u32>,
+    /// Whether the pointer is currently inside our surface (between Enter and
+    /// Leave); used to refresh hover after layout changes.
+    pointer_inside: bool,
+    cursor_shape_manager: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
+    cursor_device: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
 
     xkb_context: xkb::Context,
     _xkb_keymap: Option<xkb::Keymap>,
@@ -146,7 +162,6 @@ pub struct Runtime {
     last_frame: Option<Vec<u8>>,
     last_frame_size: (u32, u32),
 
-    pointer_position: (f64, f64),
     repeat_rate: i32,
     repeat_delay: i32,
     repeat_key: Option<KeyInput>,
@@ -192,6 +207,7 @@ impl Runtime {
             .and_then(|value| value.parse::<i32>().ok());
         let window_mode = app.mode == ModeId::Window;
         let script_command = app.script_command.clone();
+        let pointer_config = PointerConfig::from(app.mouse);
         Ok(Runtime {
             conn,
             qh,
@@ -213,6 +229,11 @@ impl Runtime {
             viewport: None,
             keyboard: None,
             pointer: None,
+            pointer_state: PointerState::new(pointer_config),
+            pointer_enter_serial: None,
+            pointer_inside: false,
+            cursor_shape_manager: None,
+            cursor_device: None,
             xkb_context: xkb::Context::new(xkb::CONTEXT_NO_FLAGS),
             _xkb_keymap: None,
             xkb_state: None,
@@ -226,7 +247,6 @@ impl Runtime {
             next_buffer_id: 1,
             last_frame: None,
             last_frame_size: (0, 0),
-            pointer_position: (0.0, 0.0),
             repeat_rate: 25,
             repeat_delay: 600,
             repeat_key: None,
@@ -296,6 +316,11 @@ impl Runtime {
                 let viewporter: wp_viewporter::WpViewporter =
                     registry.bind(name, version.min(1), qh, ());
                 self.viewporter = Some(viewporter);
+            }
+            "wp_cursor_shape_manager_v1" => {
+                let manager: wp_cursor_shape_manager_v1::WpCursorShapeManagerV1 =
+                    registry.bind(name, version.min(2), qh, ());
+                self.cursor_shape_manager = Some(manager);
             }
             "wl_output" => {
                 let index = self.outputs.len();
@@ -609,6 +634,9 @@ impl Runtime {
         };
         self.app.set_viewport_rows(viewport_rows);
         self.app.set_grid_columns(grid_columns);
+        // Keep hover/cursor in sync with the layout that is about to be drawn
+        // (rows may have been rebuilt, scrolled or resized without motion).
+        self.refresh_pointer();
         if let Some(media) = self.media.as_mut() {
             media.prepare(&self.app, scale, self.layout.preset);
         }
@@ -753,14 +781,7 @@ impl Runtime {
                         return true;
                     }
                     _ => {
-                        let outcome = self.app.handle_action(action);
-                        self.dirty = true;
-                        match outcome {
-                            Outcome::Continue => {}
-                            Outcome::Accept(selection) => self.finish(selection, 0),
-                            Outcome::Navigate(path) => self.navigate(path),
-                            Outcome::Cancel => self.cancel(),
-                        }
+                        self.dispatch_key_action(action);
                         return true;
                     }
                 }
@@ -841,47 +862,239 @@ impl Runtime {
         }
     }
 
-    fn pointer_position_changed(&mut self, x: f64, y: f64) {
-        self.pointer_position = (x, y);
+    /// Layout of the current frame in buffer pixels, used as the single
+    /// geometry source for pointer hit-testing.
+    fn frame_layout(&self) -> Option<FrameLayout> {
+        self.renderer
+            .as_ref()
+            .map(|renderer| renderer.frame_layout(&self.app))
     }
 
-    fn pointer_select_row(&mut self) {
-        let Some(renderer) = self.renderer.as_ref() else {
+    /// Surface scale of the current renderer (1.0 before the first frame).
+    fn pointer_scale(&self) -> f32 {
+        self.renderer
+            .as_ref()
+            .map(|renderer| renderer.scale)
+            .unwrap_or(1.0)
+    }
+
+    /// Re-synchronise the pointer state with the current renderer scale and
+    /// layout (after a resize, mode switch or row rebuild) without selecting.
+    fn refresh_pointer(&mut self) {
+        if !self.pointer_inside {
+            return;
+        }
+        if let Some(scale) = self.renderer.as_ref().map(|renderer| renderer.scale) {
+            let (x, y) = self.pointer_state.logical;
+            self.pointer_state.set_position(x, y, scale);
+        }
+        let Some(layout) = self.frame_layout() else {
             return;
         };
-        let (x, y) = self.pointer_position;
-        let row_index = if renderer.media_grid_columns(&self.app).is_some() {
-            match renderer.media_pointer_row(&self.app, x, y) {
-                Some(row_index) => row_index,
-                // Gaps between cells, the preview pane and clipped rows select
-                // nothing in a grid.
-                None => return,
-            }
-        } else {
-            let scale = renderer.scale as f64;
-            let y = y * scale;
-            let list_top = (renderer.padding + renderer.header_height) as f64;
-            let row_height = renderer.row_height as f64;
-            if y < list_top || row_height <= 0.0 {
-                return;
-            }
-            let slot = ((y - list_top) / row_height).floor();
-            if slot < 0.0 || slot >= renderer.rows as f64 {
-                return;
-            }
-            self.app.scroll + slot as usize
+        // `App::rebuild_rows` clears `hovered` whenever the row list changes
+        // (typing a filter, streaming entries). Re-sync the state machine with
+        // the app before refreshing so the hover under the pointer is
+        // re-established even when the row index did not change.
+        let hovered = self.app.hovered;
+        self.pointer_state.sync_hover(hovered);
+        let out = self.pointer_state.refresh(&layout);
+        self.apply_pointer(&out);
+    }
+
+    fn pointer_enter(&mut self, x: f64, y: f64, serial: u32) {
+        self.pointer_enter_serial = Some(serial);
+        self.pointer_inside = true;
+        let scale = self.pointer_scale();
+        self.pointer_state.reset_for_enter(x, y, scale);
+        let Some(layout) = self.frame_layout() else {
+            return;
         };
-        if let Some(row) = self.app.rows.get(row_index) {
-            if self
-                .app
-                .entries
-                .get(row.entry)
-                .is_some_and(|entry| entry.selectable)
-            {
-                self.app.selected = Some(row_index);
-                self.dirty = true;
+        let out = self.pointer_state.on_enter(&layout, Instant::now());
+        self.apply_pointer(&out);
+    }
+
+    fn pointer_motion(&mut self, x: f64, y: f64) {
+        let scale = self.pointer_scale();
+        self.pointer_state.set_position(x, y, scale);
+        let Some(layout) = self.frame_layout() else {
+            return;
+        };
+        let out = self.pointer_state.on_motion(&layout, Instant::now());
+        self.apply_pointer(&out);
+    }
+
+    fn pointer_leave(&mut self) {
+        self.pointer_inside = false;
+        self.pointer_enter_serial = None;
+        let out = self.pointer_state.on_leave();
+        self.apply_pointer(&out);
+    }
+
+    fn pointer_left_press(&mut self) {
+        let scale = self.pointer_scale();
+        let (x, y) = self.pointer_state.logical;
+        self.pointer_state.set_position(x, y, scale);
+        let Some(layout) = self.frame_layout() else {
+            return;
+        };
+        let out = self.pointer_state.on_left_press(&layout, Instant::now());
+        self.apply_pointer(&out);
+    }
+
+    fn pointer_left_release(&mut self) {
+        let Some(layout) = self.frame_layout() else {
+            self.pointer_state.left_down = false;
+            self.pointer_state.drag = crate::pointer::Drag::None;
+            return;
+        };
+        let out = self.pointer_state.on_left_release(&layout);
+        self.apply_pointer(&out);
+    }
+
+    fn pointer_right_press(&mut self) {
+        let scale = self.pointer_scale();
+        let (x, y) = self.pointer_state.logical;
+        self.pointer_state.set_position(x, y, scale);
+        let Some(layout) = self.frame_layout() else {
+            return;
+        };
+        let out = self.pointer_state.on_right_press(&layout);
+        self.apply_pointer(&out);
+    }
+
+    fn pointer_axis(&mut self, value: f64) {
+        let Some(layout) = self.frame_layout() else {
+            return;
+        };
+        let out = self.pointer_state.on_axis(&layout, value);
+        self.apply_pointer(&out);
+    }
+
+    fn pointer_axis_stop(&mut self) {
+        let out = self.pointer_state.on_axis_stop();
+        self.apply_pointer(&out);
+    }
+
+    /// Apply the effects produced by one pointer event. Hover, selection,
+    /// scroll and inspect transitions mark the window dirty; the cursor shape
+    /// is handed to the compositor only when it actually changed.
+    fn apply_pointer(&mut self, out: &PointerOutput) {
+        for action in &out.actions {
+            match action {
+                PointerAction::Hover(row) => {
+                    if self.app.set_hovered(*row) {
+                        self.dirty = true;
+                    }
+                }
+                PointerAction::Select(row) => {
+                    if self.app.select_row_at(*row) {
+                        self.dirty = true;
+                    }
+                }
+                PointerAction::Accept(row) => {
+                    let selectable = self
+                        .app
+                        .rows
+                        .get(*row)
+                        .and_then(|r| self.app.entries.get(r.entry))
+                        .is_some_and(|entry| entry.selectable);
+                    if crate::pointer::double_click_accepts(self.app.selected, *row, selectable) {
+                        self.accept_from_pointer();
+                    }
+                }
+                PointerAction::ContextMenu => {
+                    // P2-B: a no-op outside inspect. P2-C reads the anchor from
+                    // pointer_state.buffer when it opens the inspect menu.
+                    self.dispatch_key_action(KeyAction::ContextMenu);
+                }
+                PointerAction::SwitchMode(index) => {
+                    self.outcome = Some(WindowOutcome::SwitchModeIndex(*index));
+                    self.running = false;
+                    self.repeat_key = None;
+                    self.repeat_next = None;
+                }
+                PointerAction::ScrollRows(delta) => {
+                    if self.app.scroll_by(*delta) {
+                        self.dirty = true;
+                    }
+                }
+                PointerAction::ScrollTo(scroll) => {
+                    if self.app.scroll_to(*scroll) {
+                        self.dirty = true;
+                    }
+                }
+                PointerAction::EnterInspect => {
+                    if !self.app.inspect_active() {
+                        self.app.toggle_inspect();
+                        if self.app.inspect_active() {
+                            self.dirty = true;
+                        }
+                    }
+                }
+                // P2-C hooks: inspect canvas pan/zoom and inspect wheel.
+                PointerAction::InspectCanvasPress { .. } | PointerAction::InspectWheel { .. } => {}
             }
         }
+        if out.redraw {
+            self.dirty = true;
+        }
+        if let Some(shape) = out.cursor {
+            self.apply_cursor(shape);
+        }
+    }
+
+    /// Accept the row under the pointer through the same path as Enter,
+    /// keeping the script mode's custom-input special case.
+    fn accept_from_pointer(&mut self) {
+        if self.app.mode == ModeId::Script {
+            self.handle_script_accept();
+        } else {
+            self.dispatch_key_action(KeyAction::Accept);
+        }
+    }
+
+    /// Dispatch a keymap action exactly like a keyboard press, so pointer
+    /// right-click (ContextMenu) and keyboard bindings share one path.
+    fn dispatch_key_action(&mut self, action: KeyAction) {
+        let outcome = self.app.handle_action(action);
+        self.dirty = true;
+        match outcome {
+            Outcome::Continue => {}
+            Outcome::Accept(selection) => self.finish(selection, 0),
+            Outcome::Navigate(path) => self.navigate(path),
+            Outcome::Cancel => self.cancel(),
+        }
+    }
+
+    /// Ask the compositor to show `shape` via wp_cursor_shape_manager_v1.
+    /// No-op when the compositor does not advertise the protocol or when no
+    /// enter serial is known (the request requires the latest enter serial).
+    fn apply_cursor(&mut self, shape: CursorShape) {
+        let Some(serial) = self.pointer_enter_serial else {
+            return;
+        };
+        let Some(pointer) = self.pointer.clone() else {
+            return;
+        };
+        if self.cursor_device.is_none() {
+            let Some(manager) = self.cursor_shape_manager.clone() else {
+                return;
+            };
+            let qh = self.qh.clone();
+            self.cursor_device = Some(manager.get_pointer(&pointer, &qh, ()));
+        }
+        let Some(device) = self.cursor_device.as_ref() else {
+            return;
+        };
+        let shape = match shape {
+            CursorShape::Default => wp_cursor_shape_device_v1::Shape::Default,
+            CursorShape::Text => wp_cursor_shape_device_v1::Shape::Text,
+            CursorShape::Pointer => wp_cursor_shape_device_v1::Shape::Pointer,
+            CursorShape::Grab => wp_cursor_shape_device_v1::Shape::Grab,
+            CursorShape::Grabbing => wp_cursor_shape_device_v1::Shape::Grabbing,
+        };
+        device.set_shape(serial, shape);
+        let _ = self.conn.flush();
     }
 
     fn finish(&mut self, selection: Selection, exit_code: i32) {
@@ -1244,14 +1457,7 @@ impl Runtime {
             self.script_custom_accept();
             return;
         }
-        let outcome = self.app.handle_action(KeyAction::Accept);
-        self.dirty = true;
-        match outcome {
-            Outcome::Continue => {}
-            Outcome::Accept(selection) => self.finish(selection, 0),
-            Outcome::Navigate(path) => self.navigate(path),
-            Outcome::Cancel => self.cancel(),
-        }
+        self.dispatch_key_action(KeyAction::Accept);
     }
 
     fn activate_window(&mut self, key: &str) -> Result<(), String> {
@@ -1627,32 +1833,42 @@ impl Dispatch<wl_pointer::WlPointer, ()> for Runtime {
             wl_pointer::Event::Enter {
                 surface_x,
                 surface_y,
+                serial,
                 ..
-            }
-            | wl_pointer::Event::Motion {
+            } => state.pointer_enter(surface_x, surface_y, serial),
+            wl_pointer::Event::Leave { .. } => state.pointer_leave(),
+            wl_pointer::Event::Motion {
                 surface_x,
                 surface_y,
                 ..
-            } => {
-                state.pointer_position_changed(surface_x, surface_y);
-            }
+            } => state.pointer_motion(surface_x, surface_y),
             wl_pointer::Event::Button {
                 button,
                 state: WEnum::Value(button_state),
                 ..
-            } => {
-                if button == 272 && button_state == wl_pointer::ButtonState::Pressed {
-                    state.pointer_select_row();
+            } => match (button, button_state) {
+                (crate::pointer::BTN_LEFT, wl_pointer::ButtonState::Pressed) => {
+                    state.pointer_left_press();
+                }
+                (crate::pointer::BTN_LEFT, wl_pointer::ButtonState::Released) => {
+                    state.pointer_left_release();
+                }
+                (crate::pointer::BTN_RIGHT, wl_pointer::ButtonState::Pressed) => {
+                    state.pointer_right_press();
+                }
+                _ => {}
+            },
+            wl_pointer::Event::Axis { axis, value, .. } => {
+                if matches!(axis, WEnum::Value(wl_pointer::Axis::VerticalScroll)) {
+                    state.pointer_axis(value);
                 }
             }
-            wl_pointer::Event::Axis { value, .. } if !state.app.rows.is_empty() => {
-                if value > 0.0 {
-                    state.app.move_down();
-                } else if value < 0.0 {
-                    state.app.move_up();
+            wl_pointer::Event::AxisStop { axis, .. } => {
+                if matches!(axis, WEnum::Value(wl_pointer::Axis::VerticalScroll)) {
+                    state.pointer_axis_stop();
                 }
-                state.dirty = true;
             }
+            wl_pointer::Event::Frame => {}
             _ => {}
         }
     }
@@ -2075,6 +2291,8 @@ delegate_noop!(Runtime: ignore zxdg_output_manager_v1::ZxdgOutputManagerV1);
 delegate_noop!(Runtime: ignore wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
 delegate_noop!(Runtime: ignore wp_viewporter::WpViewporter);
 delegate_noop!(Runtime: ignore wp_viewport::WpViewport);
+delegate_noop!(Runtime: ignore wp_cursor_shape_manager_v1::WpCursorShapeManagerV1);
+delegate_noop!(Runtime: ignore wp_cursor_shape_device_v1::WpCursorShapeDeviceV1);
 
 /// Run a window until the user accepts, cancels, or the compositor closes it.
 pub fn run_window(

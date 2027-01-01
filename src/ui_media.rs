@@ -369,7 +369,8 @@ fn draw_list_pane(
         };
         let row_top = rect.y() + offset as f32 * row_height;
         let selected = app.selected == Some(row_index);
-        if selected {
+        let hovered = app.hovered == Some(row_index) && !selected && entry.selectable;
+        if selected || hovered {
             fill_round_rect(
                 pm,
                 rect.x(),
@@ -377,7 +378,11 @@ fn draw_list_pane(
                 rect.width(),
                 (row_height - 4.0 * scale).max(0.0),
                 4.0 * scale,
-                sk_color(colors.selection_background),
+                sk_color(if selected {
+                    colors.selection_background
+                } else {
+                    colors.selection_background.with_opacity(0.35)
+                }),
             );
         }
         let baseline = row_top + (row_height - line_box) / 2.0 + text.ascent();
@@ -452,6 +457,7 @@ fn draw_grid(
             break;
         }
         let selected = app.selected == Some(row_index);
+        let hovered = app.hovered == Some(row_index) && !selected && entry.selectable;
         fill_round_rect(
             pm,
             x,
@@ -461,6 +467,8 @@ fn draw_grid(
             6.0 * scale,
             sk_color(if selected {
                 colors.selection_background
+            } else if hovered {
+                colors.selection_background.with_opacity(0.35)
             } else {
                 colors.border.with_opacity(0.35)
             }),
