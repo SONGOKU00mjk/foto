@@ -1,6 +1,6 @@
 # foto v0.3 Implementation Plan
 
-Status: active — implementation authorized by user (m00180).
+Status: complete — v0.3.0 implemented, reviewed, and released.
 Owner: lead. Subagents execute work packets; the lead reviews every diff and is the only one who decides or commits.
 
 ## 1. Mission and non-negotiables
@@ -253,6 +253,7 @@ P4-D (target/briefs/p4d-design.md) Q1–Q12 accepted as recommended: Q1 modifier
 | P4-B parity/combi | subagent (high, p4b-design) | done, reviewed, committed bfc9039 | 14 files +2109/-100; fmt/clippy both clean; tests 366+5+3 default / 398+5+3 full (1 transient flake in script oversized test, passes isolated); core 5,065,128 B, full 8,165,040 B; lead reviewed app/cli/config/hit/kdl/main/matcher/ui + docs/SMOKE |
 | P4-C metadata/zoom/slideshow/favorites | subagent (high, p4c-design4) | done, reviewed, committed 20016ae | target/briefs/p4c-design.md (416 lines) + target/briefs/p4c-impl-adjustments.md (17 points); lead froze Q1–Q13 in §7 |
 | P4-D multi-select/window | subagent (high, p4d-design2) | done, reviewed, committed d060f7a | target/briefs/p4d-design.md; lead froze Q1–Q12 in §7; multi-select (Ctrl+Space/Shift+Enter/Ctrl+click/Shift+click, ✓ markers, {paths}/{paths_nul}, row-order batch, attempt-all/first-error), window actions (Delete/Ctrl+W close wlr-only, Ctrl+M minimize, MRU, app icons, app_id badge, ext-only fallback), drun FOTODRUN3 cache + StartupWMClass; hardening in same commit (font_size <= 200, drun/basio/clipboard/util/script/stdin bounds, KDL validation, shell placeholder single-pass, font_fallback bounded read); gate green: fmt, clippy default+full, tests 454+7+3 default / 490+7+3 full, core 5,145,832 B, full 8,245,136 B; bench filter 0.717 ms / filter+redraw 0.807 ms / full render total 11.57 ms |
-| P5 final docs/QA | lead | done | docs audit fixes applied (README, getting-started, wallpapers, architecture, configuration, COMPATIBILITY, development, PACKAGING, config examples); final CI_EXIT=0 on d060f7a; compat-smoke 38/47 (9 pre-existing baseline failures, 4 new P4-D checks pass); bench recorded target/bench-final.json |
+| P5 final docs/QA | lead | done | docs audit fixes applied (README, getting-started, wallpapers, architecture, configuration, COMPATIBILITY, development, PACKAGING, config examples); final CI_EXIT=0 on d060f7a; compat-smoke fixed to 47/47 on a live Wayland session; bench recorded target/bench-final.json |
+| Release 0.3.0 | lead | done | docs updated (documentation-writer), version 0.3.0 in Cargo.toml/Cargo.lock/install.sh/PKGBUILD/nix, install.sh pinned to SHA256SUMS, assets rebuilt, tag v0.3.0 and GitHub release published |
 
-Last updated: 2027-01-01 22:52 (lead). All packets done; work complete on `main` @ d060f7a.
+Last updated: 2027-01-02 00:15 (lead). Release 0.3.0 shipped.

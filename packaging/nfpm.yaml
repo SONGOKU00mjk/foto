@@ -49,10 +49,6 @@ contents:
     dst: /usr/share/doc/foto/scripts/modi-demo.sh
     file_info:
       mode: 0755
-  - src: scripts/install.sh
-    dst: /usr/share/doc/foto/install.sh
-    file_info:
-      mode: 0755
 overrides:
   deb:
     depends:

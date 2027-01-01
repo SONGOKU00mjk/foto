@@ -17,6 +17,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -147,8 +148,11 @@ def run_foto(args, keys, stdin_data=None, env_extra=None, timeout=8):
     return p.returncode, out.decode(errors='replace'), err.decode(errors='replace')
 
 def start_mock(name, args=()):
+    # Mock daemons must be session leaders (PID == PGID == SID), just like the
+    # detached children foto spawns, so spawn-and-replace can identify them.
     return subprocess.Popen([os.path.join(FAKE, name)] + list(args), env=BASE_ENV,
-                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            start_new_session=True)
 
 def stop(p):
     if p is not None and p.poll() is None:
@@ -271,18 +275,21 @@ def main():
     rc, out, err = run_foto(['--show', 'combi'], ['text=true', 'key=Return'])
     check('combi preserves run entry action', rc == 0, f'rc={rc} err={err!r}')
     # Scope prefixes and per-mode caps: drun has one entry (Alpha App); run is
-    # capped to its first loaded executable, which is the fake awww in FAKE.
+    # capped to its first loaded executable. Restrict PATH to FAKE so the cap
+    # deterministically keeps the fake awww rather than a system binary such
+    # as awk that sorts earlier.
     config(general=f'terminal = "{terminal}"\n',
            extra='[combi]\nmodes = ["drun", "run"]\nbadges = true\n[combi.caps]\nrun = 1\n')
     write(os.path.join(BASE, 'launched.log'), '')
-    rc, out, err = run_foto(['--show', 'combi', '--filter', 'dr > alpha'], ['key=Return'])
+    rc, out, err = run_foto(['--show', 'combi', '--filter', 'dr alpha'], ['key=Return'])
     launched = open(os.path.join(BASE, 'launched.log')).read().strip()
-    check('combi scope prefix dr > launches drun entry',
+    check('combi scope prefix dr launches drun entry',
           rc == 0 and launched.startswith('alpha'), f'rc={rc} launched={launched!r} err={err!r}')
     clear_log()
-    rc, out, err = run_foto(['--show', 'combi', '--filter', 'run > awww'], ['key=Return'])
+    rc, out, err = run_foto(['--show', 'combi', '--filter', 'run awww'], ['key=Return'],
+                            env_extra={'PATH': FAKE})
     log = read_log()
-    check('combi caps run = 1 and run > scope launch capped entry',
+    check('combi caps run = 1 and run scope launch capped entry',
           rc == 0 and log == ['awww'], f'rc={rc} log={log} err={err!r}')
     config(general=f'terminal = "{terminal}"\n',
            extra='[combi]\nmodes = ["drun", "run"]\nbadges = true\n')
@@ -394,17 +401,26 @@ def main():
     log = read_log()
     stop(daemon)
     check('auto detects awww-daemon', rc == 0 and log == [f'awww img {red}'], f'rc={rc} log={log} err={err!r}')
-    sock = '/tmp/foto-test-swww.sock'
-    with open(sock, 'w') as f:
-        f.write('')
+    # A real AF_UNIX socket in the session runtime dir, plus an isolated
+    # XDG_RUNTIME_DIR so the stray /tmp test cannot influence auto-detection.
+    # WAYLAND_DISPLAY is made absolute so foto still reaches the compositor.
+    runtime = os.path.join(BASE, 'runtime')
+    os.makedirs(runtime, exist_ok=True)
+    swww_sock = os.path.join(runtime, 'swww.sock')
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    display = BASE_ENV.get('WAYLAND_DISPLAY', '')
+    if not os.path.isabs(display):
+        display = os.path.join(BASE_ENV.get('XDG_RUNTIME_DIR', ''), display)
     config(wallpaper='backend = "auto"\n')
     clear_log()
-    rc, out, err = run_foto(['wallpaper', red], [])
-    log = read_log()
     try:
-        os.remove(sock)
-    except FileNotFoundError:
-        pass
+        listener.bind(swww_sock)
+        rc, out, err = run_foto(['wallpaper', red], [], env_extra={
+            'XDG_RUNTIME_DIR': runtime, 'WAYLAND_DISPLAY': display})
+    finally:
+        listener.close()
+        shutil.rmtree(runtime, ignore_errors=True)
+    log = read_log()
     check('auto detects swww socket', rc == 0 and log == [f'swww img {red}'], f'rc={rc} log={log} err={err!r}')
     config(wallpaper='backend = "auto"\noutput = "DP-1"\nwait_ms = 100\n')
     clear_log()

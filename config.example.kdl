@@ -77,7 +77,8 @@ images {
     // favorites "~/Pictures/Wallpapers" "~/Pictures/Screenshots"
     // root "~/Pictures/Wallpapers"
     // Slideshow interval: integer seconds or a duration ("5s", "500ms", "1m"),
-    // clamped to 0.5s..3600s. Toggle with "s" in images/filebrowser.
+    // clamped to 0.5s..3600s. Toggle with "s" in inspect (outside inspect a
+    // plain "s" types in the query unless you remap slideshow).
     // slideshow_interval 5
     recursive true
     max_depth 8
@@ -234,9 +235,17 @@ keybindings {
     window-minimize "ctrl+m"
     // Default "s" dispatches Slideshow only in inspect; outside inspect a plain
     // "s" types in the query. Remap it to a modified chord to dispatch outside
-    // inspect. Add/remove favorites:
+    // inspect. Slideshow and favorite add/remove apply in images/filebrowser
+    // modes; zoom/pan actions are inspect-only:
     // slideshow "s"
     // favorite-add "ctrl+f"
     // favorite-remove "ctrl+shift+f"
+    // inspect-zoom-in "=" "+" "shift+plus"
+    // inspect-zoom-out "-"
+    // inspect-zoom-reset "0"
+    // inspect-pan-left "shift+Left"
+    // inspect-pan-right "shift+Right"
+    // inspect-pan-up "shift+Up"
+    // inspect-pan-down "shift+Down"
     // custom-1 "ctrl+o"
 }

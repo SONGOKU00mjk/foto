@@ -6,7 +6,7 @@
   <img src="docs/screenshots/images.png" alt="foto image browser showing a wallpaper preview and thumbnail grid" width="100%">
 </p>
 
-`foto` is a single-shot Wayland client that covers the everyday keyboard workflows of a desktop launcher: application launch, `dmenu` scripting, image and file browsing, per-output wallpapers, window switching, SSH hosts, and combined search. It reads Rofi `.rasi` themes and configs, so existing pickers and scripts mostly keep working. It exits as soon as you pick something or press `Escape`; there is no daemon and no idle process.
+`foto` is a single-shot Wayland client that covers the everyday workflows of a desktop launcher: application launch, `dmenu` scripting, image and file browsing, per-output wallpapers, window switching, SSH hosts, combined search, and input history. It reads Rofi `.rasi` themes and configs, so existing pickers and scripts mostly keep working. It exits as soon as you pick something or press `Escape`; there is no daemon and no idle process.
 
 It is built around three ideas:
 
@@ -27,10 +27,12 @@ It is built around three ideas:
 ## Highlights
 
 - **Modes:** `drun`, `run`, `dmenu`, `images` (alias `wallpaper`), `filebrowser`, `window`, `ssh`, `combi`, `history`, and `script`. `Tab` / `Shift+Tab` cycle the configured modes.
-- **Pickers and scripts:** Rofi single-dash and Fuzzel double-dash flags, streaming dmenu stdin, icons/metadata/nonselectable rows, NUL headers (`prompt`, `no-custom`), multi-select, index and field output, and a script mode with `ROFI_RETV`/`ROFI_INFO`/`ROFI_INPUT`/`ROFI_DATA` (plus `FOTO_*` aliases).
-- **Images:** persistent LRU/TTL thumbnail cache, visible-first async decoding, grid/split layouts, filtering, sorting, favorites, inspect with HUD, animated GIF/WebP preview, SVG and SVGZ, and bounded decoding.
+- **Pickers and scripts:** Rofi single-dash and Fuzzel double-dash flags, streaming dmenu stdin, icons/metadata/nonselectable rows, NUL headers (`prompt`, `no-custom`), multi-select, index and field output, clipboard copy with `Ctrl+C`, and a script mode with `ROFI_RETV`/`ROFI_INFO`/`ROFI_INPUT`/`ROFI_DATA` (plus `FOTO_*` aliases).
+- **Images:** persistent LRU/TTL thumbnail cache, visible-first async decoding, grid/split layouts, filtering, sorting, favorites overlay, inspect with HUD, zoom and pan, wallpaper slideshow, context menu, animated GIF/WebP preview, SVG and SVGZ, and bounded decoding.
 - **Wallpapers:** `awww`/`swww`, `swaybg`, `wally`, `hyprpaper`, `wbg`, `mpvpaper`, or a custom command; `foto wallpaper FILE` applies one file directly; auto-detection and safe spawn-and-replace.
-- **File browser and windows:** directory navigation, hidden-file toggle, previews, `xdg-open` launches; foreign-toplevel listing and activation via `zwlr_foreign_toplevel_manager_v1`, with list-only support through `ext-foreign-toplevel-list-v1`.
+- **File browser and windows:** directory navigation, hidden-file toggle, previews, `xdg-open` launches; foreign-toplevel listing with MRU ordering, activation, close, minimize, and icons via `zwlr_foreign_toplevel_manager_v1`, with list-only support through `ext-foreign-toplevel-list-v1`.
+- **Mouse and Arabic RTL:** click, double-click, hover, wheel scrolling, scrollbar dragging, right-click context menu, and inspect zoom/pan on the pointer; right-to-left chrome, bidi text, and Arabic shaping with system font fallback when built with the `rtl` feature.
+- **History and favorites:** on-disk input history with an optional `history` mode and per-mode recents, plus a persistent favorites overlay managed from the UI or `foto favorites`.
 - **Themes and config:** TOML config (optional KDL via feature), remappable keys, per-mode layouts, and Rofi `.rasi` themes/configs with imports, `@theme`, a compiled cache, selector precedence, and UTF-8 support.
 - **Packaging:** prebuilt Arch/deb/rpm/portable releases, a one-line installer, and a Nix flake.
 
@@ -76,6 +78,7 @@ foto --show window                    # toplevel window switcher
 foto --show ssh                       # SSH hosts
 foto wallpaper ~/Pictures/wall.png    # apply a wallpaper directly
 foto wallpaper ~/Pictures/Wallpapers  # open the wallpaper picker
+foto --show history                   # input history (most recent first)
 foto favorites list                   # effective favorites (config + overlay)
 foto favorites add ~/Pictures/Wallpapers/wall.png
 foto favorites remove ~/Pictures/Wallpapers/old.png
@@ -90,9 +93,9 @@ Use `--lines`, `--width`, `--anchor`, `--prompt`, `--theme`, `--sort`, and `--co
 | `drun` | Desktop applications from `.desktop` files, with icons, localized names/keywords, and frecency ordering. |
 | `run` | Executables from `$PATH`, backed by a cached index; `accept-terminal` / `Shift+Enter` launches in the terminal. |
 | `dmenu` | Stdin line picker; supports Rofi/Fuzzel metadata, icons, NUL headers, multi-select, and index/field output. |
-| `images` / `wallpaper` | Image browser with grids, preview, inspect, animation, and wallpaper application. |
-| `filebrowser` | Directory browser with previews, hidden-file toggle, parent navigation, and `xdg-open`. |
-| `window` | Foreign-toplevel list and activation (list-only on compositors exposing only `ext-foreign-toplevel-list-v1`). |
+| `images` / `wallpaper` | Image browser with grids, preview, inspect (HUD, zoom, pan, context menu), animation, slideshow, favorites, mouse and keyboard control, and wallpaper application. |
+| `filebrowser` | Directory browser with previews, hidden-file toggle, parent navigation, mouse navigation, inspect, and `xdg-open`. |
+| `window` | Foreign-toplevel list ordered by recent use, with icons and activation, close, and minimize (list-only on compositors exposing only `ext-foreign-toplevel-list-v1`). |
 | `ssh` | Hosts from `~/.ssh/config` and `known_hosts`, launched with `ssh` in a terminal. |
 | `combi` | Searches several modes at once, keeps each entry's original action, and launches the selected result. |
 | `history` | Input history recorded by previous accepts, most recent first. Default-on; disabled by `[history] enabled = false`. |
@@ -100,11 +103,13 @@ Use `--lines`, `--width`, `--anchor`, `--prompt`, `--theme`, `--sort`, and `--co
 
 `foto --show <mode>` opens a mode directly; `[general] default_mode` sets the default, and `[general] modes` controls the `Tab` cycle. `images` and `wallpaper` are the same browser: `wallpaper` is an alias that selects it for the wallpaper workflow. `foto --show wallpaper` and `default_mode = "wallpaper"` open the picker; only `foto wallpaper FILE` (a single non-directory path) applies a file directly.
 
-Images: `Left`/`Right` move a grid cell, `Up`/`Down` move a row, `Space` opens inspect (`h`/`j`/`k`/`l` navigate, `t` toggles the HUD), `Ctrl+S` cycles sort, `Alt+1`..`Alt+9` jump to favorites, and `Enter` applies the wallpaper. `Escape` closes inspect or the window.
+Images: `Left`/`Right` move a grid cell, `Up`/`Down` move a row, `Space` opens inspect (`h`/`j`/`k`/`l` navigate, `t` toggles the HUD, `=`/`-`/`0` zoom and reset, `Shift+arrows` pan), `Ctrl+S` cycles sort, `Alt+1`..`Alt+9` jump to favorites, `Ctrl+F`/`Ctrl+Shift+F` add/remove favorites, `s` toggles the slideshow while inspecting, `Ctrl+C` copies the selection, and `Enter` applies the wallpaper. `Escape` closes inspect or the window.
+
+Mouse: in any list or grid, click selects, double-click accepts, the wheel scrolls, and the scrollbar drags; `Ctrl`/`Shift+click` toggle or range-mark rows in multi-select, and right-click opens the inspect context menu. In inspect, drag pans a zoomed image and the wheel zooms around the pointer. Arabic and other right-to-left scripts are supported through `layout.direction`, `text_align`, and `font_fallback` when `foto` is built with the `rtl` feature (included in `full` and the release packages); see [Configuration](docs/configuration.md) and [Compatibility](docs/COMPATIBILITY.md).
 
 ## Documentation
 
-- **Tutorial:** [Getting started](docs/getting-started.md) — install and walk through launcher, dmenu, images, wallpapers, files, themes, and script mode.
+- **Tutorial:** [Getting started](docs/getting-started.md) — install and walk through launcher, dmenu, images, wallpapers, files, multi-select, history, Arabic RTL, themes, and script mode.
 - **How-to guides:** [Wallpapers](docs/wallpapers.md) · [Themes](docs/themes.md) · [Scripting and protocols](docs/scripting.md) · [Development](docs/development.md)
 - **Reference:** [Configuration](docs/configuration.md) · [Compatibility](docs/COMPATIBILITY.md) · [Packaging](docs/PACKAGING.md) · [config.example.toml](config.example.toml) · [config.example.kdl](config.example.kdl)
 - **Explanation:** [Architecture](docs/architecture.md) — event loop, media pipeline, modes, install/packaging flow, design constraints.

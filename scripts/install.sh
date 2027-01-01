@@ -31,7 +31,7 @@
 #   --prefix DIR                   Install root for portable/Cargo (default: ~/.local)
 #   --core                         Build core features from source (release assets are full)
 #   --no-release                   Skip GitHub Releases; use local packages or source
-#   --release-version VERSION      Release version to download (default: 0.2.0)
+#   --release-version VERSION      Release version to download (default: 0.3.0)
 #   --package PATH                 Install this local Arch package (Arch only; no download)
 #   --repo URL                     Source repository and GitHub release slug
 #   --no-deps                      Do not install runtime or build system dependencies
@@ -48,7 +48,7 @@
 # FOTO_RUSTUP_INIT_URL, FOTO_ALLOW_UNVERIFIED_SUM=1.
 set -euo pipefail
 
-DEFAULT_VERSION=0.2.0
+DEFAULT_VERSION=0.3.0
 DEFAULT_REPO_URL=https://github.com/SONGOKU00mjk/foto.git
 VERSION=${FOTO_VERSION:-$DEFAULT_VERSION}
 REPO_URL=${FOTO_REPO_URL:-$DEFAULT_REPO_URL}
@@ -67,7 +67,7 @@ RUSTUP_INIT_SHA256=${FOTO_RUSTUP_INIT_SHA256:-ebecdaf415e016c8f33721c5f8fddcd6bf
 #   curl -fsSL https://github.com/SONGOKU00mjk/foto/releases/download/v$DEFAULT_VERSION/SHA256SUMS | sha256sum
 # Update together with DEFAULT_VERSION when cutting a release. Override with
 # FOTO_RELEASE_SHA256SUMS_SHA256 for custom releases/mirrors.
-RELEASE_SHA256SUMS_SHA256=31dc8a3751824115132619b755576b7bc5a540d191496227360c39c319221937
+RELEASE_SHA256SUMS_SHA256=1917552b26699b310d21ab1dc6a98dbfd9868e008b9337e41ce8362c9f238af0
 # Effective pin: the env override when given, else the embedded pin only for
 # the default release (default repo + DEFAULT_VERSION). A custom version or
 # --repo therefore needs FOTO_RELEASE_SHA256SUMS_SHA256 or --allow-unverified-sum.
@@ -108,7 +108,7 @@ Usage: scripts/install.sh [options]
   --prefix DIR                   Install root for portable/Cargo (default: ~/.local)
   --core                         Build core features from source (release assets are full)
   --no-release                   Skip GitHub Releases; use local packages or source
-  --release-version VERSION      Release version to download (default: 0.2.0)
+  --release-version VERSION      Release version to download (default: 0.3.0)
   --package PATH                 Install this local Arch package (Arch only; no download)
   --repo URL                     Source repository and GitHub release slug
   --no-deps                      Do not install runtime or build system dependencies

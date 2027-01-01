@@ -98,7 +98,7 @@ The suite prints `PASS`/`FAIL` per check and a final total. It covers Rofi/Fuzze
 ./scripts/bench.sh
 ```
 
-`scripts/bench.sh` builds the release binary and the `bench` example and runs it. The harness measures spawn-to-first-frame for `drun`, `run`, and `dmenu`, active RSS, filter/redraw timing with 10,000 entries, and binary size. Set `FOTO_BENCH_IMAGES_DIR=<folder>` (with a warm `XDG_CACHE_HOME`) to also measure the cached image-grid startup. The harness prints medians, min/max, and samples; it also carries the budget targets (for example ≤ 20 ms cold start, ≤ 25 MiB RSS for launchers, ≤ 8 ms filter/redraw, ≤ 35 ms cached grid, ≤ 128 MiB image-mode RSS). Compare like-for-like environments: compositor, display server (native vs nested), and x86_64 hardware all affect results. Do not put unmeasured numbers into documentation.
+`scripts/bench.sh` builds the release binary and the `bench` example and runs it. The harness measures spawn-to-first-frame for `drun`, `run`, and `dmenu`, active RSS, filter/redraw timing with 10,000 entries, binary size, and the full render path without a compositor (`MediaSession::prepare` cache-hit timing, `Renderer::render`, damage diff, and the shm RGBA→ARGB8888 copy). Set `FOTO_BENCH_IMAGES_DIR=<folder>` (with a warm `XDG_CACHE_HOME`) to also measure the cached image-grid startup. The harness prints medians, min/max, p95, and samples, and writes a machine-readable summary to `target/bench-<timestamp>.json` (override or disable it with `FOTO_BENCH_JSON_OUT`). It also carries the budget targets (for example ≤ 20 ms cold start, ≤ 25 MiB RSS for launchers, ≤ 8 ms filter/redraw, ≤ 35 ms cached grid, ≤ 128 MiB image-mode RSS). Compare like-for-like environments: compositor, display server (native vs nested), and x86_64 hardware all affect results. Do not put unmeasured numbers into documentation.
 
 The virtual input helpers are examples:
 
@@ -123,7 +123,7 @@ cargo build --example vkbd --example vptr
 - `.deb` and `.rpm` built with nfpm from `packaging/nfpm.yaml`,
 - `SHA256SUMS`.
 
-The script reads the version from `Cargo.toml` and fails if it does not match `DEFAULT_VERSION` in `scripts/install.sh`. nfpm 2.x is downloaded into `target/nfpm/` when missing and verified against the embedded `NFPM_SHA256` pin before it is extracted; override the binary with `NFPM=/path/to/nfpm`, the version with `NFPM_VERSION`, or the digest with `NFPM_SHA256`. Publishing steps are printed at the end (tag, push, `gh release create`). See [Packaging](PACKAGING.md) for formats, contents, and options.
+The script reads the version from `Cargo.toml` and fails if it does not match `DEFAULT_VERSION` in `scripts/install.sh`. nfpm 2.x is downloaded into `target/nfpm/` when missing and verified against the embedded `NFPM_SHA256` pin before it is extracted; override the binary with `NFPM=/path/to/nfpm`, the version with `NFPM_VERSION`, or the digest with `NFPM_SHA256`. At the end it prints the SHA-256 of the generated `SHA256SUMS`; embed that value as `RELEASE_SHA256SUMS_SHA256` in `scripts/install.sh` and commit it before publishing the tag, assets, and `gh release create`. See [Packaging](PACKAGING.md) for formats, contents, and options.
 
 Before a release, check that version values agree in `Cargo.toml`, `scripts/install.sh` (`DEFAULT_VERSION`), `packaging/arch/PKGBUILD` (`pkgver`), and `packaging/nix/default.nix` (`version`). `package-release.sh` checks only the first two.
 
@@ -184,7 +184,12 @@ To check links locally, a quick script can extract Markdown links and verify rel
 | `compositor does not support zwlr_layer_shell_v1` | The compositor is not wlr-layer-shell compatible (for example River ≥ 0.5, GNOME/Mutter, or X11). Use a supported compositor/session. |
 | `output 'DP-1' not found (available: ...)` | `[layout] output` or `[wallpaper] output` names an output that does not exist. Use one of the listed names or unset it. |
 | `Rofi .rasi themes require building foto with the 'rasi' feature` | The binary is a core build. Rebuild with `--features rasi` or `--features full`, or remove `--theme`/`theme_rasi`. |
+| `layout.direction = "rtl" requires the 'rtl' feature` (or the locale-resolved RTL variant) | The binary is a core build and the resolved layout direction is RTL. Rebuild with `--features rtl` or `--features full`, or set `layout.direction = "ltr"`. |
 | `no system fonts found for '...'` | No usable system font matched and the generic fallback failed (minimal container). Install a font package or use the embedded default family. |
+| Arabic text shows as tofu or boxes | The default embedded font has no Arabic glyphs. `rtl` builds scan installed system fonts for coverage, and `layout.font_fallback` pins a specific installed family or file (for example `"Scheherazade New"` or `"Noto Naskh Arabic"`); a core build needs `font_fallback` because it does not scan system fonts. Build with `--features full` for shaping and bidi. |
+| `clipboard not supported by compositor` toast | The compositor exposes neither `ext_data_control_manager_v1` nor `zwlr_data_control_manager_v1`. Copying still works in compositors with either protocol; nothing else is affected. |
+| `history mode is disabled ([history] enabled = false)` | `--show history` or `default_mode = "history"` was used while recording is off. Set `[history] enabled = true` or pick another mode. |
+| `no pinned SHA256SUMS digest` during install | A custom version/repo or mirror needs `FOTO_RELEASE_SHA256SUMS_SHA256=<sha256-of-SHA256SUMS>`, or `--allow-unverified-sum` to accept the unauthenticated checksum with a warning. |
 | `Cannot read config ...` / `invalid TOML config` | A config file is unreadable or malformed. `--config` and discovery errors include the file path; check bracket/section syntax and value ranges. |
 | `script mode requires [script] command = ...` | `--show script` (or `default_mode = "script"`) was used without `[script] command`. Add a command or remove script from the mode list. |
 | `Script error: ...` row in the window | The initial script invocation failed (non-zero exit or spawn error). The row includes the error/stderr; check the command and permissions. |

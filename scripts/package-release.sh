@@ -104,5 +104,8 @@ VERSION="$VERSION" "$NFPM_BIN" package --config "$ROOT/packaging/nfpm.yaml" --pa
 say "Release assets in target/release-assets/"
 ls -lh "$ASSETS"
 cat "$ASSETS/SHA256SUMS"
-say "Publish with: git tag -a v$VERSION -m \"foto $VERSION\" && git push origin main --tags"
-say "              gh release create v$VERSION target/release-assets/* --title \"foto $VERSION\" --notes-file <notes>"
+PIN=$(sha256sum "$ASSETS/SHA256SUMS" | awk '{print $1}')
+say "SHA256SUMS SHA-256: $PIN"
+say "1. Set RELEASE_SHA256SUMS_SHA256=$PIN in scripts/install.sh and commit it."
+say "2. Publish: git tag -a v$VERSION -m \"foto $VERSION\" && git push origin main --tags"
+say "3.          gh release create v$VERSION target/release-assets/* --title \"foto $VERSION\" --notes-file <notes>"

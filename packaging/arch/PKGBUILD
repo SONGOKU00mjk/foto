@@ -2,7 +2,7 @@
 # Build from a source tarball (use scripts/package-arch.sh to create it):
 #   scripts/package-arch.sh [--features full|core]
 pkgname=foto
-pkgver=0.2.0
+pkgver=0.3.0
 pkgrel=1
 pkgdesc="Keyboard-driven Wayland launcher, dmenu replacement, and image/wallpaper browser"
 arch=('x86_64' 'aarch64')
@@ -18,7 +18,7 @@ sha256sums=('SKIP')
 build() {
     cd "$srcdir/$pkgname-$pkgver"
     export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
-    # Full build includes rasi themes, KDL config, SVG text and AVIF/JXL codecs.
+    # Full build includes rasi themes, KDL config, RTL shaping, SVG text and AVIF/JXL codecs.
     cargo build --release --locked --features full --bin foto
 }
 
@@ -49,5 +49,4 @@ package() {
     install -Dm644 examples/rofi/themes/nord.rasi "$pkgdir/usr/share/doc/$pkgname/examples/rofi/themes/nord.rasi"
     install -Dm755 scripts/modi-demo.sh "$pkgdir/usr/share/doc/$pkgname/examples/modi-demo.sh"
     install -Dm755 scripts/modi-demo.sh "$pkgdir/usr/share/doc/$pkgname/scripts/modi-demo.sh"
-    install -Dm755 scripts/install.sh "$pkgdir/usr/share/doc/$pkgname/install.sh"
 }

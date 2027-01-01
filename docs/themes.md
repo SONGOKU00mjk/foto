@@ -158,7 +158,7 @@ window {
 When applied, mapped values replace the corresponding values from the config file:
 
 - colors: `background`, `foreground`, `selection_background`, `selection_foreground`, `border`, `highlight`;
-- global layout: `font`, `font_size`, `padding`, `border_width`, `border_radius`, `row_height`, `lines`, `width`, `height`.
+- global layout: `font`, `font_size`, `padding`, `border_width`, `border_radius`, `row_height`, `lines`, `width`, `height`, `direction`, `text_align`.
 
 `width`, `height`, and `lines` set by a theme count as explicit, so the browser modes' default sizes (80% / 70% / 6 lines) do not replace them. Per-mode `[modes.<name>]` values and CLI flags still override the theme. Theme colors are not per-mode.
 

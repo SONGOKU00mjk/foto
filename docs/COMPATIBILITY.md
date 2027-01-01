@@ -321,7 +321,7 @@ What is covered in CI:
 What the live compatibility suite covers (`scripts/compat-smoke.py`, run manually in a Wayland session with `wp_virtual_keyboard` support and mock wallpaper tools):
 
 - Rofi/Fuzzel dmenu flags and `--format i`/`--index`; multi-select with `Shift+Enter` and `Ctrl+Space` (Enter prints marked rows one per line in row order); `--filter`, `--counter`, `--selected-row`, `--select` (including the missing-text warning), `--mesg`, and `--placeholder`.
-- `combi` scope prefixes (`dr >`, `run >`) and `[combi] caps` truncation with action preservation.
+- `combi` scope prefixes (`dr alpha`, `run awww`) and `[combi] caps` truncation with action preservation.
 - Custom placeholders; direct `foto wallpaper FILE`; `--dmenu --image-preview`, `images -`, `images PATH...`, `wallpaper PATH...`, `wallpaper` with no path, `default_mode = "wallpaper"`, and `--show wallpaper`.
 - `run` launch and `Shift+Enter` terminal launch; `ssh` terminal launch; `combi` action preservation; `Tab`/`Shift+Tab` state; script selection callback and custom input (`ROFI_RETV=2`); `.rasi` first compile and cache hit.
 - Every wallpaper adapter (awww, swww, hyprpaper reload and compat preload/wallpaper/unload, swaybg, wally, wbg, mpvpaper), auto-detection priority (awww-daemon, swww socket, swaybg over wbg, wally over swaybg), actionable no-daemon error, adapter failure surfacing, and filebrowser `xdg-open`. It also covers multi-mark custom actions in `images` (`{paths}` in row order and argv `{paths_nul}`) and window closing via `Delete` on a wlr compositor (skipped when no wlr protocol or `foot` is available).

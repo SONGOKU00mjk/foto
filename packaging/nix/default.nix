@@ -9,7 +9,7 @@ let
 in
 rustPlatform.buildRustPackage {
   pname = "foto";
-  version = "0.2.0";
+  version = "0.3.0";
   src = lib.cleanSourceWith {
     src = root;
     filter = path: _type:
@@ -17,7 +17,7 @@ rustPlatform.buildRustPackage {
       !(builtins.elem base [ ".git" ".cargo-home" "target" ".github" ]);
   };
   cargoLock.lockFile = ../../Cargo.lock;
-  # Packaging ships the full feature set (rasi, KDL, SVG text, AVIF, JPEG XL).
+  # Packaging ships the full feature set (rasi, KDL, RTL shaping, SVG text, AVIF, JPEG XL).
   buildFeatures = [ "full" ];
   nativeBuildInputs = [ pkg-config ];
   buildInputs = [ dav1d libxkbcommon ];

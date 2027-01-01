@@ -146,9 +146,8 @@ System packages (Arch, deb, rpm) install:
 | `/usr/share/doc/foto/examples/rofi/` | Sample Rofi config and Nord theme. |
 | `/usr/share/doc/foto/examples/modi-demo.sh` | Sample script mode (Arch/deb/rpm). |
 | `/usr/share/doc/foto/scripts/modi-demo.sh` | Same sample at the path referenced by `docs/scripting.md` (all package layouts). |
-| `/usr/share/doc/foto/install.sh` | A copy of the installer for offline/reference use (Arch/deb/rpm). |
 
-The Nix derivation installs README/config examples, `LICENSE`, docs, font assets, Rofi examples, and `scripts/modi-demo.sh` under the docs tree into its output prefix, plus `LICENSE` and the font OFL under `share/licenses/foto/`. It does not install `examples/modi-demo.sh` or `install.sh`.
+The Nix derivation installs README/config examples, `LICENSE`, docs, font assets, Rofi examples, and `scripts/modi-demo.sh` under the docs tree into its output prefix, plus `LICENSE` and the font OFL under `share/licenses/foto/`. It does not install `examples/modi-demo.sh`. The installer is not bundled in any package; use the copy published in the repository or the release's source.
 
 Portable installer (`--method portable` or `--user`) installs under `--prefix` (default `~/.local`):
 
@@ -238,7 +237,8 @@ When a new release is cut, update `RELEASE_SHA256SUMS_SHA256` to the SHA-256 of 
 
 ```sh
 ./scripts/package-release.sh
-# then publish the tag and assets, for example:
+# embed the printed SHA-256 of target/release-assets/SHA256SUMS as
+# RELEASE_SHA256SUMS_SHA256 in scripts/install.sh, commit it, then publish:
 git tag -a v<version> -m "foto <version>"
 git push origin main --tags
 gh release create v<version> target/release-assets/* --title "foto <version>" --generate-notes

@@ -26,9 +26,9 @@ Run `foto` with no arguments:
 foto
 ```
 
-The `drun` mode opens a layer-shell window listing applications from your `.desktop` files. Type to filter, use `Up` / `Down` to move, and press `Enter` to launch. `Escape` closes the picker.
+The `drun` mode opens a layer-shell window listing applications from your `.desktop` files. Type to filter, use `Up` / `Down` to move, and press `Enter` to launch. `Escape` closes the picker. You can also click a row to select it and double-click to launch it; the mouse wheel scrolls the list.
 
-By default, `Tab` and `Shift+Tab` cycle through the configured modes (`drun`, `run`, `images`, `filebrowser`, `window`, `ssh`, `combi`, `history`, plus `script` when configured). Each mode has its own prompt and layout. Use `foto --show <mode>` to open a specific mode directly.
+By default, `Tab` and `Shift+Tab` cycle through the configured modes (`drun`, `run`, `images`, `filebrowser`, `window`, `ssh`, `combi`, `history`, plus `script` when configured), or click a mode tab to jump to it. Each mode has its own prompt and layout. Use `foto --show <mode>` to open a specific mode directly.
 
 Try the other common modes:
 
@@ -37,7 +37,12 @@ foto --show run          # executables from $PATH
 foto --show window       # open windows on wlroots/Hyprland compositors
 foto --show ssh          # hosts from ~/.ssh/config and known_hosts
 foto --show combi        # search several modes at once
+foto --show history      # input history from previous accepts
 ```
+
+### Typing, Arabic, and right-to-left text
+
+`foto` reads text through the compositor keyboard map (xkbcommon) and matches Unicode input. Arabic and other right-to-left scripts render correctly when the binary is built with the `rtl` feature (included in `full` and the release packages): set `layout.direction = "rtl"` (or `"auto"` to follow the locale) and `layout.text_align`. The default embedded font contains no Arabic glyphs, so `rtl` builds lazily fall back to installed coverage fonts such as Scheherazade New or Noto Naskh Arabic; set `layout.font_fallback` to prefer a specific installed family or file (and to supply Arabic glyphs in a core build, which does not scan system fonts). Without the `rtl` feature, a right-to-left layout fails with an error naming the feature; the left-to-right default still matches and displays Arabic text where the font provides glyphs. Typing uses the compositor keymap; there is no input-method (IME) protocol support. See [Configuration](configuration.md#layout) for the layout keys.
 
 ## 3. Pick from stdin with dmenu
 
@@ -64,7 +69,11 @@ foto images ~/Pictures/Wallpapers
 foto wallpaper ~/Pictures/Wallpapers
 ```
 
-The browser has a thumbnail grid and a preview pane. Move with the arrow keys, type to filter, press `Space` to open the fullscreen inspect view, and press `Enter` on an image to apply it as your wallpaper. `Ctrl+S` cycles the sort order. `Alt+1` through `Alt+9` jump to configured favorite folders.
+The browser has a thumbnail grid and a preview pane. Move with the arrow keys, type to filter, press `Space` to open the fullscreen inspect view, and press `Enter` on an image to apply it as your wallpaper. `Ctrl+S` cycles the sort order. `Alt+1` through `Alt+9` jump to configured favorite folders, and `Ctrl+F` / `Ctrl+Shift+F` add or remove the selected path from the persistent favorites overlay (also available as `foto favorites list|add|remove`).
+
+Mouse work in the grid too: click selects a cell, double-click applies it, the wheel scrolls the grid, and the scrollbar can be dragged. Right-click inside inspect opens the context menu (Copy path, Open, Apply wallpaper, Add/Remove from favorites, custom slots, Close).
+
+In inspect, `h`/`j`/`k`/`l` move between images and `t` toggles the HUD; `=` / `+` zoom in, `-` zooms out, `0` resets to fit, and `Shift+arrows` pan. On the pointer, the wheel zooms around the cursor, dragging pans a zoomed image, and double-clicking the canvas resets the fit. While inspecting an image, `s` starts or stops a wallpaper slideshow through the configured backend at `[images] slideshow_interval` (5 s by default); it stops on the next manual navigation, accept, or mode switch. `Ctrl+C` copies the current selection (or the marked rows) to the clipboard and shows a short toast.
 
 To apply one image immediately without opening the browser, pass a single file to `foto wallpaper`:
 
@@ -84,7 +93,15 @@ foto --show filebrowser
 
 The file browser starts in `[images] root`, or the first favorite, or the current directory. Directories are listed first, then images, then other files. A mouse click selects a row (in the grid it selects the clicked cell); clicking the same row or cell again within `[mouse] double_click_ms` (400 ms by default) opens it, like `Enter`. The mouse wheel scrolls the list, and the scrollbar can be dragged. With the keyboard, move with the arrow keys and press `Enter` on a directory to open it. `Enter` on a file opens it with `xdg-open`. With an empty query, `Left` or `Backspace` goes to the parent directory. `Ctrl+H` toggles hidden files. `Space` opens the inspect view for images.
 
-## 6. Try a Rofi theme
+## 6. Mark several rows at once
+
+Multi-select works in every list mode when enabled with `--multi-select`. Mark rows with `Ctrl+Space` or `Shift+Enter` (which toggle the mark and advance), `Ctrl+click`, or `Shift+click` for a range from the anchor row. `Enter` then accepts every marked row in row order: `dmenu` and `script` print one line per row, `drun`/`run` launch each, `images` applies each in order, and `window` activates each; in `window` mode `Delete`/`Ctrl+W` close and `Ctrl+M` minimizes every marked window. Without `--multi-select`, `Shift+Enter` acts like `Enter` and `Ctrl+Space` does nothing.
+
+## 7. Reuse input history
+
+Every accepted selection is recorded (unless disabled or `--password`) to `$XDG_STATE_HOME/foto/history.bin`, most recent first. `foto --show history` lists it and `Enter` prints the chosen text, or set `[history] recents = true` to pin matching recent entries at the top of other modes when they open with an empty query. Disable recording with `[history] enabled = false`.
+
+## 8. Try a Rofi theme
 
 If `foto` was built with the `rasi` feature (included in `full` and in the release packages), you can load a Rofi theme or a Rofi `config.rasi`:
 
@@ -94,7 +111,7 @@ foto --dmenu --theme ~/.config/rofi/config.rasi
 
 The sample [examples/rofi/config.rasi](../examples/rofi/config.rasi) imports `@theme "nord"`; the matching theme is in [examples/rofi/themes/nord.rasi](../examples/rofi/themes/nord.rasi). To make a theme permanent, set `theme_rasi` in your foto config. [Themes](themes.md) explains lookup paths, caching, supported properties, and selector precedence.
 
-## 7. Try script mode
+## 9. Try script mode
 
 Script mode runs an external Rofi `modi`-style program when you type, navigate, or submit custom input. Add a command to your config:
 
