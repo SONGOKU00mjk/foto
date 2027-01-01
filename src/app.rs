@@ -26,6 +26,20 @@ pub struct Settings {
     pub prompt: String,
     /// Pointer/mouse behaviour (hover select, double-click, wheel speed).
     pub mouse: MouseConfig,
+    /// Initial input query (`--filter`). Applied once at `App::new`.
+    pub initial_filter: String,
+    /// `--selected-row`: pending initial row selection (0-based filtered rows).
+    pub selected_row: Option<usize>,
+    /// `--select`: pending initial exact-text selection.
+    pub select_text: Option<String>,
+    /// `--auto-select`: select a sole match while the query is non-empty.
+    pub auto_select: bool,
+    /// `--mesg`: header message; empty string treated as unset.
+    pub mesg: Option<String>,
+    /// `--placeholder`: hint in an empty input; empty string treated as unset.
+    pub placeholder: Option<String>,
+    /// `--counter`: show `matched/total` in the header.
+    pub show_counter: bool,
 }
 
 impl Default for Settings {
@@ -43,6 +57,13 @@ impl Default for Settings {
             viewport_rows: 8,
             prompt: String::new(),
             mouse: MouseConfig::default(),
+            initial_filter: String::new(),
+            selected_row: None,
+            select_text: None,
+            auto_select: false,
+            mesg: None,
+            placeholder: None,
+            show_counter: false,
         }
     }
 }
@@ -223,6 +244,19 @@ pub struct App {
     chrome_rtl: bool,
     /// Transient status toast shown in the header until the next input/action.
     pub status: Option<StatusMessage>,
+    /// `--mesg`: message shown in the header trailing region.
+    pub mesg: Option<String>,
+    /// `--placeholder`: hint shown in the empty input.
+    pub placeholder: Option<String>,
+    /// `--counter`: show `matched/total` in the header.
+    pub show_counter: bool,
+    /// `--auto-select`: select a sole match while the query is non-empty.
+    pub auto_select: bool,
+    /// Active combi prefix scope, derived from `input` in combi mode only.
+    pub scope: Option<ModeId>,
+    /// One-shot initial-selection state, consumed on the first row set.
+    pending_selected_row: Option<usize>,
+    pending_select_text: Option<String>,
 }
 
 fn name_cmp(entries: &[Entry], a: usize, b: usize) -> Ordering {
@@ -326,6 +360,9 @@ fn compare_rows(
 
 impl App {
     pub fn new(mode: ModeId, entries: Vec<Entry>, settings: Settings) -> Self {
+        let input = settings.initial_filter;
+        let mesg = settings.mesg.filter(|s| !s.is_empty());
+        let placeholder = settings.placeholder.filter(|s| !s.is_empty());
         let mut app = App {
             mode,
             entries,
@@ -334,7 +371,7 @@ impl App {
             scroll: 0,
             viewport_rows: settings.viewport_rows.max(1),
             grid_columns: 0,
-            input: String::new(),
+            input,
             prompt: settings.prompt,
             matcher_mode: settings.matcher_mode,
             case_mode: settings.case_mode,
@@ -370,9 +407,17 @@ impl App {
             last_inspect_fit: (0.0, 0.0),
             chrome_rtl: false,
             status: None,
+            mesg,
+            placeholder,
+            show_counter: settings.show_counter,
+            auto_select: settings.auto_select,
+            scope: None,
+            pending_selected_row: settings.selected_row,
+            pending_select_text: settings.select_text,
         };
         app.lowercase_keys = app.entries.iter().map(|e| e.text.to_lowercase()).collect();
         app.recompute();
+        app.apply_initial_selection(app.mode != ModeId::Dmenu);
         app
     }
 
@@ -397,19 +442,32 @@ impl App {
     }
 
     fn rebuild_rows(&mut self) {
+        let parsed = if self.mode == ModeId::Combi {
+            crate::matcher::parse_combi_query(&self.input)
+        } else {
+            crate::matcher::CombiQuery {
+                mode: None,
+                query: self.input.clone(),
+            }
+        };
+        self.scope = parsed.mode;
+        let scope = parsed.mode;
         let matcher = QueryMatcher::new_normalized(
             self.matcher_mode,
-            &self.input,
+            &parsed.query,
             self.case_mode,
             self.normalize_match,
         );
-        let query_empty = self.input.is_empty();
+        let query_empty = parsed.query.is_empty();
         let hide_hidden = self.mode == ModeId::Filebrowser && !self.show_hidden;
         let mut rows: Vec<Row> = Vec::new();
         if query_empty {
             rows.extend(
                 (0..self.entries.len())
-                    .filter(|&entry| !(hide_hidden && entry_is_hidden(&self.entries[entry])))
+                    .filter(|&entry| {
+                        !(hide_hidden && entry_is_hidden(&self.entries[entry]))
+                            && scope.is_none_or(|scope| self.entries[entry].origin == scope)
+                    })
                     .map(|entry| Row {
                         entry,
                         score: 0,
@@ -419,6 +477,9 @@ impl App {
         } else {
             for (entry_idx, entry) in self.entries.iter().enumerate() {
                 if hide_hidden && entry_is_hidden(entry) {
+                    continue;
+                }
+                if scope.is_some_and(|scope| entry.origin != scope) {
                     continue;
                 }
                 if let Some((score, positions)) = Self::match_entry(&matcher, entry) {
@@ -504,6 +565,7 @@ impl App {
     pub fn recompute(&mut self) {
         self.rebuild_rows();
         self.select_first();
+        self.apply_auto_select();
     }
 
     /// Append streamed entries. The visible list, sort order and current
@@ -521,6 +583,7 @@ impl App {
         );
         if self.filtered_query != self.input || self.mode != ModeId::Dmenu {
             self.recompute();
+            self.apply_pending_initial();
             return;
         }
         let query_empty = self.input.is_empty();
@@ -606,6 +669,8 @@ impl App {
             }
         }
         self.ensure_visible();
+        self.apply_auto_select();
+        self.apply_pending_initial();
     }
 
     /// Replace the whole mode/entry set (used by mode switching).
@@ -670,6 +735,119 @@ impl App {
         self.selected = Some(row);
         self.ensure_visible();
         true
+    }
+
+    /// `matched/total`: visible rows after filtering / total entries loaded.
+    pub fn counter_text(&self) -> Option<String> {
+        self.show_counter
+            .then(|| format!("{}/{}", self.rows.len(), self.entries.len()))
+    }
+
+    /// `[drun]` badge for the active combi scope, None outside combi or without prefix.
+    pub fn scope_chip_text(&self) -> Option<String> {
+        if self.mode != ModeId::Combi {
+            return None;
+        }
+        self.scope.map(|mode| format!("[{}]", mode.as_str()))
+    }
+
+    /// Placeholder hint, only while the input is empty (Q13: allowed in password mode).
+    pub fn placeholder_text(&self) -> Option<&str> {
+        if self.input.is_empty() {
+            self.placeholder.as_deref().filter(|s| !s.is_empty())
+        } else {
+            None
+        }
+    }
+
+    /// `-selected-row`: clamp N; select N if selectable, else the nearest
+    /// selectable row at or after N, else the last selectable row. Returns true
+    /// when the selection changed.
+    pub fn select_row_clamped(&mut self, row: usize) -> bool {
+        if self.rows.is_empty() {
+            return false;
+        }
+        let target = if self
+            .rows
+            .get(row)
+            .is_some_and(|r| self.entries[r.entry].selectable)
+        {
+            Some(row)
+        } else {
+            self.first_selectable_row(row, true)
+                .or_else(|| self.first_selectable_row(self.rows.len() - 1, false))
+        };
+        let Some(pos) = target else {
+            return false;
+        };
+        if self.selected == Some(pos) {
+            return false;
+        }
+        self.selected = Some(pos);
+        self.ensure_visible();
+        true
+    }
+
+    /// `-auto-select`: when the raw input is non-empty and exactly one visible
+    /// row is selectable, select it. Never accepts; idempotent.
+    pub fn apply_auto_select(&mut self) {
+        if !self.auto_select || self.input.is_empty() {
+            return;
+        }
+        let mut selectable = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| self.entries[row.entry].selectable);
+        if let Some((pos, _)) = selectable.next() {
+            if selectable.next().is_none() && self.selected != Some(pos) {
+                self.selected = Some(pos);
+                self.ensure_visible();
+            }
+        }
+    }
+
+    /// One-shot `--selected-row` / `--select` handling. When `consume_missing`
+    /// is true a missing `--select` text is warned about and dropped; otherwise
+    /// it stays pending for the first non-empty dmenu batch.
+    fn apply_initial_selection(&mut self, consume_missing: bool) {
+        if !consume_missing {
+            self.apply_auto_select();
+            return;
+        }
+        if let Some(row) = self.pending_selected_row.take() {
+            self.select_row_clamped(row);
+        }
+        if let Some(text) = self.pending_select_text.clone() {
+            let found = self.rows.iter().position(|row| {
+                let entry = &self.entries[row.entry];
+                entry.selectable && entry.text == text
+            });
+            match found {
+                Some(pos) => {
+                    self.pending_select_text = None;
+                    if self.selected != Some(pos) {
+                        self.selected = Some(pos);
+                        self.ensure_visible();
+                    }
+                }
+                None => {
+                    self.pending_select_text = None;
+                    eprintln!("foto: warning: --select '{text}' did not match any row");
+                }
+            }
+        }
+        self.apply_auto_select();
+    }
+
+    /// Run the deferred initial selection on the first non-empty entry set
+    /// (dmenu stream) and consume it; empty streams leave it pending.
+    fn apply_pending_initial(&mut self) {
+        if (self.pending_selected_row.is_some() || self.pending_select_text.is_some())
+            && !self.entries.is_empty()
+        {
+            self.apply_initial_selection(true);
+        }
     }
 
     /// Record the row under the pointer. Returns true when the value changed.
@@ -3248,5 +3426,498 @@ mod tests {
         assert_eq!(long.status_text(), Some("Copied path"));
         assert!(long.scroll_by(1));
         assert_eq!(long.status_text(), None);
+    }
+
+    fn parity_entries(names: &[(&str, ModeId, bool)]) -> Vec<Entry> {
+        names
+            .iter()
+            .enumerate()
+            .map(|(i, (name, origin, selectable))| {
+                let mut entry = Entry::simple(*name, *origin);
+                entry.selectable = *selectable;
+                entry.source_index = i;
+                entry
+            })
+            .collect()
+    }
+
+    fn parity_settings() -> Settings {
+        Settings::default()
+    }
+
+    fn selected_text(app: &App) -> Option<&str> {
+        app.selected_entry().map(|entry| entry.text.as_str())
+    }
+
+    #[test]
+    fn selected_row_clamps_and_skips_nonselectable() {
+        let entries = parity_entries(&[
+            ("a", ModeId::Drun, true),
+            ("b", ModeId::Drun, false),
+            ("c", ModeId::Drun, true),
+            ("d", ModeId::Drun, true),
+        ]);
+        for (row, expected) in [
+            (Some(0usize), Some("a")),
+            (Some(1), Some("c")),
+            (Some(2), Some("c")),
+            (Some(3), Some("d")),
+            (Some(99), Some("d")),
+        ] {
+            let settings = Settings {
+                selected_row: row,
+                ..parity_settings()
+            };
+            let app = App::new(ModeId::Drun, entries.clone(), settings);
+            assert_eq!(selected_text(&app), expected, "row {row:?}");
+        }
+        // All rows unselectable: nothing gets selected.
+        let entries = parity_entries(&[("a", ModeId::Drun, false), ("b", ModeId::Drun, false)]);
+        let settings = Settings {
+            selected_row: Some(1),
+            ..parity_settings()
+        };
+        let app = App::new(ModeId::Drun, entries, settings);
+        assert_eq!(app.selected, None);
+        // Empty rows: no panic.
+        let settings = Settings {
+            selected_row: Some(5),
+            ..parity_settings()
+        };
+        let app = App::new(ModeId::Drun, Vec::new(), settings);
+        assert_eq!(app.selected, None);
+        // Scroll follows the clamped selection with a small viewport.
+        let entries: Vec<Entry> = (0..20)
+            .map(|i| Entry::simple(format!("item-{i}"), ModeId::Drun))
+            .collect();
+        let settings = Settings {
+            selected_row: Some(15),
+            viewport_rows: 4,
+            ..parity_settings()
+        };
+        let app = App::new(ModeId::Drun, entries, settings);
+        assert_eq!(app.selected, Some(15));
+        assert_eq!(selected_text(&app), Some(visible_texts(&app)[15].as_str()));
+        assert!(app.scroll > 0);
+        assert!(app.selected.unwrap() >= app.scroll);
+    }
+
+    #[test]
+    fn select_flag_exact_text_only_in_filtered_rows() {
+        let entries = parity_entries(&[
+            ("alpha", ModeId::Drun, true),
+            ("alphabet", ModeId::Drun, true),
+            ("beta", ModeId::Drun, true),
+            ("gamma", ModeId::Drun, false),
+        ]);
+        // Exact text match within filtered rows.
+        let settings = Settings {
+            initial_filter: "al".to_string(),
+            select_text: Some("alphabet".to_string()),
+            ..parity_settings()
+        };
+        let app = App::new(ModeId::Drun, entries.clone(), settings);
+        assert_eq!(visible_texts(&app), vec!["alpha", "alphabet"]);
+        assert_eq!(selected_text(&app), Some("alphabet"));
+        // Absent from filtered rows: warning path leaves normal selection.
+        let settings = Settings {
+            initial_filter: "al".to_string(),
+            select_text: Some("beta".to_string()),
+            ..parity_settings()
+        };
+        let app = App::new(ModeId::Drun, entries.clone(), settings);
+        assert_eq!(selected_text(&app), Some("alpha"));
+        // Non-selectable exact match is treated as absent.
+        let settings = Settings {
+            select_text: Some("gamma".to_string()),
+            ..parity_settings()
+        };
+        let app = App::new(ModeId::Drun, entries.clone(), settings);
+        assert_eq!(selected_text(&app), Some("alpha"));
+        // No filter: exact match selects the row.
+        let settings = Settings {
+            select_text: Some("beta".to_string()),
+            ..parity_settings()
+        };
+        let app = App::new(ModeId::Drun, entries.clone(), settings);
+        assert_eq!(selected_text(&app), Some("beta"));
+        // Substring is not an exact match.
+        let settings = Settings {
+            select_text: Some("alph".to_string()),
+            ..parity_settings()
+        };
+        let app = App::new(ModeId::Drun, entries, settings);
+        assert_eq!(selected_text(&app), Some("alpha"));
+    }
+
+    #[test]
+    fn filter_sets_initial_query_and_filters_including_dmenu() {
+        let entries = parity_entries(&[
+            ("alpha", ModeId::Drun, true),
+            ("beta", ModeId::Drun, true),
+            ("best", ModeId::Drun, true),
+        ]);
+        let settings = Settings {
+            initial_filter: "be".to_string(),
+            ..parity_settings()
+        };
+        let mut app = App::new(ModeId::Drun, entries, settings);
+        assert_eq!(app.input, "be");
+        assert_eq!(visible_texts(&app), vec!["best", "beta"]);
+        assert_eq!(selected_text(&app), Some("best"));
+        assert!(app.clear_input());
+        assert_eq!(visible_texts(&app).len(), 3);
+
+        // Dmenu: filter active before rows stream in.
+        let settings = Settings {
+            initial_filter: "be".to_string(),
+            ..parity_settings()
+        };
+        let mut app = App::new(ModeId::Dmenu, Vec::new(), settings);
+        assert_eq!(app.input, "be");
+        assert!(app.rows.is_empty());
+        app.append_entries(dmenu_entries(&["beta", "alpha"]));
+        assert_eq!(visible_texts(&app), vec!["beta"]);
+        assert_eq!(selected_text(&app), Some("beta"));
+        app.append_entries(dmenu_entries(&["best"]));
+        assert_eq!(visible_texts(&app), vec!["beta", "best"]);
+    }
+
+    #[test]
+    fn auto_select_picks_sole_selectable_row() {
+        // Two visible rows, one selectable.
+        let entries = parity_entries(&[
+            ("alpha", ModeId::Drun, true),
+            ("alpine", ModeId::Drun, false),
+        ]);
+        let settings = Settings {
+            auto_select: true,
+            ..parity_settings()
+        };
+        let mut app = App::new(ModeId::Drun, entries.clone(), settings);
+        app.insert_text("al");
+        assert_eq!(visible_texts(&app).len(), 2);
+        assert_eq!(selected_text(&app), Some("alpha"));
+        // Does not accept: input and rows are unchanged.
+        assert_eq!(app.input, "al");
+        // Sole selectable selected even after the selection was cleared.
+        app.selected = None;
+        app.apply_auto_select();
+        assert_eq!(selected_text(&app), Some("alpha"));
+        // Two selectable rows: auto-select leaves an existing selection alone.
+        let entries = parity_entries(&[
+            ("alpha", ModeId::Drun, true),
+            ("alpine", ModeId::Drun, true),
+        ]);
+        let settings = Settings {
+            auto_select: true,
+            ..parity_settings()
+        };
+        let mut app = App::new(ModeId::Drun, entries, settings);
+        app.insert_text("al");
+        app.selected = Some(1);
+        app.apply_auto_select();
+        assert_eq!(selected_text(&app), Some("alpine"));
+        // Empty input: auto-select is inert.
+        app.clear_input();
+        app.selected = None;
+        app.apply_auto_select();
+        assert_eq!(app.selected, None);
+        // Without auto_select, a cleared selection stays cleared.
+        let entries = parity_entries(&[
+            ("alpha", ModeId::Drun, true),
+            ("alpine", ModeId::Drun, false),
+        ]);
+        let mut app = App::new(ModeId::Drun, entries, parity_settings());
+        app.insert_text("al");
+        app.selected = None;
+        app.apply_auto_select();
+        assert_eq!(app.selected, None);
+    }
+
+    #[test]
+    fn combi_scope_filters_origin_and_strips_prefix() {
+        let entries = parity_entries(&[
+            ("alpha", ModeId::Drun, true),
+            ("alpine", ModeId::Run, true),
+            (">foo", ModeId::Drun, true),
+            ("wall-a", ModeId::Images, true),
+            ("file-a", ModeId::Filebrowser, true),
+            ("win-a", ModeId::Window, true),
+            ("ssh-a", ModeId::Ssh, true),
+        ]);
+        let app_for = |input: &str| {
+            let mut app = App::new(ModeId::Combi, entries.clone(), parity_settings());
+            app.insert_text(input);
+            app
+        };
+        let app = app_for("dr al");
+        assert_eq!(app.scope, Some(ModeId::Drun));
+        assert_eq!(app.scope_chip_text().as_deref(), Some("[drun]"));
+        assert_eq!(visible_texts(&app), vec!["alpha"]);
+
+        // Case-insensitive prefix, extra spaces; prefix only lists all origin rows.
+        let app = app_for("  DR   ");
+        assert_eq!(app.scope, Some(ModeId::Drun));
+        assert_eq!(visible_texts(&app), vec![">foo", "alpha"]);
+
+        for (input, mode, expected) in [
+            ("run al", ModeId::Run, vec!["alpine"]),
+            ("img wall", ModeId::Images, vec!["wall-a"]),
+            ("images wall", ModeId::Images, vec!["wall-a"]),
+            ("wallpaper wall", ModeId::Images, vec!["wall-a"]),
+            ("fb file", ModeId::Filebrowser, vec!["file-a"]),
+            ("files file", ModeId::Filebrowser, vec!["file-a"]),
+            ("filebrowser file", ModeId::Filebrowser, vec!["file-a"]),
+            ("win win", ModeId::Window, vec!["win-a"]),
+            ("window win", ModeId::Window, vec!["win-a"]),
+            ("ssh ssh", ModeId::Ssh, vec!["ssh-a"]),
+        ] {
+            let app = app_for(input);
+            assert_eq!(app.scope, Some(mode), "{input}");
+            assert_eq!(visible_texts(&app), expected, "{input}");
+            assert_eq!(
+                app.scope_chip_text().as_deref(),
+                Some(format!("[{}]", mode.as_str()).as_str()),
+                "{input}"
+            );
+        }
+        // Prefix-only token with no trailing space matches the origin too.
+        let app = app_for("img");
+        assert_eq!(app.scope, Some(ModeId::Images));
+        assert_eq!(visible_texts(&app), vec!["wall-a"]);
+
+        // Literal forms: no scope, no origin filtering.
+        let app = app_for("dr>foo");
+        assert_eq!(app.scope, None);
+        assert_eq!(app.scope_chip_text(), None);
+        let app = app_for("dr\\>foo");
+        assert_eq!(app.scope, None);
+        let app = app_for("zz foo");
+        assert_eq!(app.scope, None);
+        // Escaped '>' in the remainder still scopes.
+        let app = app_for("dr \\>foo");
+        assert_eq!(app.scope, Some(ModeId::Drun));
+        assert_eq!(visible_texts(&app), vec![">foo"]);
+        // Outside combi the same text is a literal query.
+        let mut plain = App::new(
+            ModeId::Drun,
+            parity_entries(&[("dr foo", ModeId::Drun, true)]),
+            parity_settings(),
+        );
+        plain.insert_text("dr foo");
+        assert_eq!(plain.scope, None);
+        assert_eq!(visible_texts(&plain), vec!["dr foo"]);
+    }
+
+    #[test]
+    fn combi_scope_clears_on_mode_switch_and_clear_input() {
+        let entries = parity_entries(&[
+            ("alpha", ModeId::Drun, true),
+            ("file-a", ModeId::Filebrowser, true),
+        ]);
+        let mut app = App::new(ModeId::Combi, entries.clone(), parity_settings());
+        app.insert_text("dr al");
+        assert_eq!(app.scope, Some(ModeId::Drun));
+        assert_eq!(app.scope_chip_text().as_deref(), Some("[drun]"));
+        // Clearing the input removes the prefix and scope.
+        assert!(app.clear_input());
+        assert_eq!(app.scope, None);
+        assert_eq!(app.scope_chip_text(), None);
+        // Removing the prefix char by char clears the scope.
+        app.insert_text("dr al");
+        for _ in 0..4 {
+            app.backspace();
+        }
+        assert_eq!(app.scope, None);
+        // Switching to a non-combi mode clears it.
+        app.clear_input();
+        app.insert_text("dr");
+        assert_eq!(app.scope, Some(ModeId::Drun));
+        app.replace_mode(ModeId::Filebrowser, entries, String::new());
+        assert_eq!(app.scope, None);
+        assert_eq!(app.scope_chip_text(), None);
+        // Non-combi instances never report a chip, even with a prefix query.
+        app.insert_text("dr ");
+        assert_eq!(app.scope, None);
+        assert_eq!(app.scope_chip_text(), None);
+    }
+
+    #[test]
+    fn counter_counts_visible_rows_and_total_entries() {
+        let entries = parity_entries(&[
+            ("alpha", ModeId::Drun, true),
+            ("alpine", ModeId::Drun, false),
+            ("beta", ModeId::Drun, true),
+            ("gamma", ModeId::Drun, true),
+            ("delta", ModeId::Drun, true),
+        ]);
+        let settings = Settings {
+            show_counter: true,
+            ..parity_settings()
+        };
+        let mut app = App::new(ModeId::Drun, entries.clone(), settings.clone());
+        assert_eq!(app.counter_text().as_deref(), Some("5/5"));
+        app.insert_text("al");
+        // Non-selectable visible rows count in matched.
+        assert_eq!(visible_texts(&app), vec!["alpha", "alpine"]);
+        assert_eq!(app.counter_text().as_deref(), Some("2/5"));
+        app.clear_input();
+        app.insert_text("zzz");
+        assert_eq!(app.counter_text().as_deref(), Some("0/5"));
+        // Off by default.
+        let app = App::new(ModeId::Drun, entries.clone(), parity_settings());
+        assert_eq!(app.counter_text(), None);
+        // Filebrowser: hidden dotfiles count in total but not in matched rows.
+        let browser = parity_entries(&[
+            (".hidden", ModeId::Filebrowser, true),
+            ("visible1", ModeId::Filebrowser, true),
+            ("visible2", ModeId::Filebrowser, true),
+        ]);
+        let settings = Settings {
+            show_counter: true,
+            ..parity_settings()
+        };
+        let app = App::new(ModeId::Filebrowser, browser, settings);
+        assert_eq!(visible_texts(&app), vec!["visible1", "visible2"]);
+        assert_eq!(app.counter_text().as_deref(), Some("2/3"));
+        // Dmenu: starts 0/0 and follows streamed batches.
+        let settings = Settings {
+            show_counter: true,
+            ..parity_settings()
+        };
+        let mut app = App::new(ModeId::Dmenu, Vec::new(), settings);
+        assert_eq!(app.counter_text().as_deref(), Some("0/0"));
+        app.append_entries(dmenu_entries(&["a", "b"]));
+        assert_eq!(app.counter_text().as_deref(), Some("2/2"));
+        // Combi: total is the merged (post-cap) entry count.
+        let combi = parity_entries(&[("alpha", ModeId::Drun, true), ("run-a", ModeId::Run, true)]);
+        let settings = Settings {
+            show_counter: true,
+            ..parity_settings()
+        };
+        let mut app = App::new(ModeId::Combi, combi, settings);
+        app.insert_text("dr ");
+        assert_eq!(app.counter_text().as_deref(), Some("1/2"));
+    }
+
+    #[test]
+    fn hover_select_does_not_fight_auto_select() {
+        let entries = parity_entries(&[
+            ("alpha", ModeId::Drun, true),
+            ("alpine", ModeId::Drun, true),
+            ("beta", ModeId::Drun, true),
+        ]);
+        let settings = Settings {
+            auto_select: true,
+            mouse: MouseConfig {
+                hover_select: true,
+                ..MouseConfig::default()
+            },
+            ..parity_settings()
+        };
+        let mut app = App::new(ModeId::Drun, entries, settings);
+        assert!(app.mouse.hover_select);
+        // Pointer selection sticks until the next filter update.
+        app.set_hovered(Some(2));
+        assert!(app.select_row_at(2));
+        assert_eq!(selected_text(&app), Some("beta"));
+        // Typing leaves a single selectable match: auto-select keeps it selected.
+        app.insert_text("alp");
+        assert_eq!(visible_texts(&app), vec!["alpha", "alpine"]);
+        assert_eq!(selected_text(&app), Some("alpha"));
+        // A filter update that still leaves two selectable rows keeps the first.
+        app.selected = Some(1);
+        app.recompute();
+        assert_eq!(selected_text(&app), Some("alpha"));
+    }
+
+    #[test]
+    fn mesg_placeholder_fields_from_settings() {
+        let settings = Settings {
+            mesg: Some(String::new()),
+            placeholder: Some(String::new()),
+            ..parity_settings()
+        };
+        let app = App::new(ModeId::Drun, Vec::new(), settings);
+        assert_eq!(app.mesg, None);
+        assert_eq!(app.placeholder, None);
+        assert_eq!(app.placeholder_text(), None);
+
+        let settings = Settings {
+            mesg: Some("hello".to_string()),
+            placeholder: Some("type here".to_string()),
+            show_counter: true,
+            auto_select: true,
+            ..parity_settings()
+        };
+        let mut app = App::new(ModeId::Drun, Vec::new(), settings);
+        assert_eq!(app.mesg.as_deref(), Some("hello"));
+        assert_eq!(app.placeholder.as_deref(), Some("type here"));
+        assert_eq!(app.placeholder_text(), Some("type here"));
+        // Placeholder hides as soon as input is non-empty.
+        app.insert_text("a");
+        assert_eq!(app.placeholder_text(), None);
+        assert_eq!(app.mesg.as_deref(), Some("hello"));
+        assert!(app.show_counter);
+        assert!(app.auto_select);
+
+        // Defaults leave everything off/absent.
+        let app = App::new(ModeId::Drun, Vec::new(), Settings::default());
+        assert_eq!(app.mesg, None);
+        assert_eq!(app.placeholder, None);
+        assert_eq!(app.placeholder_text(), None);
+        assert!(!app.show_counter);
+        assert!(!app.auto_select);
+        assert_eq!(app.scope, None);
+    }
+
+    #[test]
+    fn placeholder_shows_when_input_empty_even_in_password_mode() {
+        let settings = Settings {
+            password: true,
+            placeholder: Some("type…".to_string()),
+            ..parity_settings()
+        };
+        let mut app = App::new(ModeId::Drun, Vec::new(), settings);
+        assert!(app.password);
+        assert_eq!(app.placeholder_text(), Some("type…"));
+        app.insert_text("a");
+        assert_eq!(app.placeholder_text(), None);
+        app.backspace();
+        assert_eq!(app.placeholder_text(), Some("type…"));
+    }
+
+    #[test]
+    fn selected_row_and_select_defer_in_dmenu_until_first_batch() {
+        let settings = Settings {
+            selected_row: Some(1),
+            ..parity_settings()
+        };
+        let mut app = App::new(ModeId::Dmenu, Vec::new(), settings);
+        assert_eq!(app.pending_selected_row, Some(1));
+        assert_eq!(app.selected, None);
+        app.append_entries(dmenu_entries(&["a", "b", "c"]));
+        assert_eq!(app.pending_selected_row, None);
+        assert_eq!(selected_text(&app), Some("b"));
+        // --select deferred the same way and consumed on the first batch.
+        let settings = Settings {
+            select_text: Some("c".to_string()),
+            ..parity_settings()
+        };
+        let mut app = App::new(ModeId::Dmenu, Vec::new(), settings);
+        app.append_entries(dmenu_entries(&["a", "b", "c"]));
+        assert_eq!(app.pending_select_text, None);
+        assert_eq!(selected_text(&app), Some("c"));
+        // Filter + select + selected-row: filter first, then row selection.
+        let settings = Settings {
+            initial_filter: "al".to_string(),
+            selected_row: Some(1),
+            ..parity_settings()
+        };
+        let mut app = App::new(ModeId::Dmenu, Vec::new(), settings);
+        app.append_entries(dmenu_entries(&["alpha", "alpine", "beta"]));
+        assert_eq!(visible_texts(&app), vec!["alpha", "alpine"]);
+        assert_eq!(selected_text(&app), Some("alpine"));
     }
 }

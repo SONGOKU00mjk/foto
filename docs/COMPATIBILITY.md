@@ -39,13 +39,23 @@ Both Rofi-style single-dash and Fuzzel-style double-dash flags are accepted. Unk
 | Case handling | `-i` | `--ignore-case` | Forces case-insensitive matching for the run. |
 | Only match | `-no-custom`, `-only-match` | `--only-match`, `--no-custom` | Enter requires an existing row; custom input disabled. |
 | Normalize match | `-normalize-match` | `--normalize-match` | Fold Unicode variants and diacritics for fuzzy, prefix, and exact matching (see [Normalization](#normalization)). Regex matching is unaffected. |
+| Selected row | `-selected-row N` | `--selected-row N` | 0-based index into the filtered rows; clamped to the list. A non-selectable row falls forward to the next selectable row, else the last selectable. Non-numeric or negative values are errors. In `--dmenu` it applies to the first non-empty batch. |
+| Hover select | `-hover-select` | `--hover-select` | Move the selection with the pointer, like `[mouse] hover_select = true`. CLI only turns it on; the config key is still honored. |
+| Auto select | `-auto-select` | `--auto-select` | When the query is non-empty and exactly one selectable row remains, select it automatically. Does not accept. |
+| Header message | `-mesg STR` | `--mesg STR` | Right-aligned message in the header's trailing area, before tabs and the counter. |
+| Preselect text | `-select TEXT` | `--select TEXT` | Preselect the first selectable filtered row whose text equals TEXT exactly. When absent, warns on stderr and keeps the normal selection. |
+| Initial filter | `-filter TEXT` | `--filter TEXT` | Start with TEXT as the input query, then filter normally. Also applies to `--dmenu`. |
+| Placeholder | `-placeholder STR` | `--placeholder STR` | Hint drawn in the empty input; visual only. |
+| Match counter | `-counter` | `--counter` | Show `matched/total` in the header: visible rows after filtering / loaded entries. |
 | Password | `-password` | `--password` | Masks typed input. |
 | Sort | `-sort MODE` | `--sort MODE` | **Different from Rofi:** takes a sort mode: `name`, `name-desc`, `newest`, `oldest`, `largest`, `smallest`, `random`. |
 | Config | `-config PATH` | `--config PATH` | Read a specific config file. |
 | Mode | `-show NAME` | `--show NAME` | Open a specific mode. |
 | Help / version | `-h`, `-v` | `--help`, `--version` | `--help` lists every mode and the direct-wallpaper rule. |
 
-`--flag=value` / `-flag=value` forms are accepted for value options. `--` ends option parsing; remaining arguments are positional. `--lines 0`, `--accept-nth 0`, and unknown sort/anchor/format values are errors.
+`--flag=value` / `-flag=value` forms are accepted for value options. `--` ends option parsing; remaining arguments are positional. `--lines 0`, `--accept-nth 0`, non-numeric or negative `--selected-row` values, and unknown sort/anchor/format values are errors.
+
+The new parity flags are independent and may be combined. `--filter` runs first; `--select` then matches only among the filtered rows (so a row hidden by the filter is treated as absent and warns). `--selected-row` picks by row index after filtering and sorting; `--select` picks by exact text; if both are given, `--selected-row` is applied first and `--select` overrides it when it matches. `--auto-select` runs after each filter update and never accepts.
 
 `--clipboard-owner` is an internal, undocumented flag used by `foto` to re-exec itself as the clipboard selection owner; it is not part of the public CLI and rejects being combined with other arguments.
 
@@ -63,9 +73,20 @@ foto wallpaper [PATH...]   # direct apply for one file; picker otherwise
 Intentional differences from Rofi/Fuzzel:
 
 - Rofi's boolean `-sort` (sort matches) is not supported; `foto --sort` requires a sort mode and applies to image/file ordering.
-- Rofi's `-show-icons`, `-markup-rows`, `-theme-str`, `-dump-theme`, and `-matching` flags are not accepted; icons come from row metadata/mode logic, and `.rasi` is a style subset.
+- Rofi's `-show-icons`, `-markup-rows`, and `-matching` flags are not accepted; icons come from row metadata/mode logic, and `.rasi` is a style subset.
 - Rofi `-normal-window` / X11 window modes do not exist; `foto` is Wayland layer-shell only.
 - Rofi `-location` 0–8 follows Rofi's numeric positions; centered axes ignore margins.
+
+Out of scope (not implemented and rejected as unknown options):
+
+| Flag | Why it is out of scope |
+| --- | --- |
+| `-theme-str` | `.rasi` is a style subset; there is no live theme override parser. |
+| `-dump-theme` | No theme writer; `--theme` only reads `.rasi`. |
+| `-dump-config` | No config writer; config is TOML/KDL only. |
+| `--dmenu0` | `--dmenu` already reads NUL-delimited row metadata and headers; plain lines remain the default. |
+| `--with-nth` | Output field selection is covered by `--accept-nth`. |
+| `--no-sort` | `--sort` takes a sort mode, and dmenu ties keep source order. |
 
 Clipboard behavior:
 
@@ -83,6 +104,26 @@ Clipboard behavior:
 - Case handling is unchanged: `-i`/`--ignore-case` forces case-insensitive matching, and smart-case still keys off uppercase characters in the raw query. Normalization is independent of case: with case sensitivity on, `CAFÉ` folds to `CAFE` and does not match `cafe`.
 - Regex mode is **not** normalized: the raw query is compiled and matched against the raw entry text.
 - The flag only affects matching; output and selection behavior are unchanged. The default is off.
+
+## Combi prefixes and caps
+
+In `combi` mode only, a query may start with a scope prefix that restricts results to one source mode. The query may have optional leading spaces, the prefix token (case-insensitive), and optional spaces before the remainder. The token must be followed by whitespace or the end of the query.
+
+| Prefix token | Mode |
+| --- | --- |
+| `dr`, `drun` | `drun` |
+| `run` | `run` |
+| `img`, `images`, `wallpaper` | `images` |
+| `win`, `window` | `window` |
+| `ssh` | `ssh` |
+| `files`, `fb`, `filebrowser` | `filebrowser` |
+
+- Matching applies to the remainder, with leading spaces after the prefix trimmed; the prefix itself is not matched against entry text.
+- An unknown word, or a token not followed by whitespace (for example `dr>foo`), is treated as literal query text. `dr >foo` is a scope prefix with query `>foo`.
+- A backslash immediately before `>` escapes it: `dr\>foo` is literal (no prefix), and after a prefix `\>` in the remainder becomes a literal `>` (so `dr \>foo` scopes to `drun` and searches for `>foo`). Other backslashes are literal.
+- While a prefix is active, the header shows a read-only scope chip such as `[drun]` after the prompt. Removing the prefix, clearing the input, or switching to another mode clears the chip. Combi entries keep their own origin badges when `badges = true`.
+- `[combi] caps` limits how many entries each source mode loads before merging and sorting: a non-negative integer keyed by mode name or alias, `0` (or an absent key) = unlimited. Truncation happens on each source's loaded order, before sorting, so a capped mode can drop an entry that would otherwise sort to the top. See [Configuration](configuration.md#combi).
+- `window` is accepted in `combi.modes`, but window toplevels are only collected in the standalone `window` mode today, so a combi `win >` scope matches zero rows.
 
 ## dmenu protocol
 
@@ -273,7 +314,8 @@ What is covered in CI:
 
 What the live compatibility suite covers (`scripts/compat-smoke.py`, run manually in a Wayland session with `wp_virtual_keyboard` support and mock wallpaper tools):
 
-- Rofi/Fuzzel dmenu flags and `--format i`/`--index`; multi-select with `Shift+Enter`.
+- Rofi/Fuzzel dmenu flags and `--format i`/`--index`; multi-select with `Shift+Enter`; `--filter`, `--counter`, `--selected-row`, `--select` (including the missing-text warning), `--mesg`, and `--placeholder`.
+- `combi` scope prefixes (`dr >`, `run >`) and `[combi] caps` truncation with action preservation.
 - Custom placeholders; direct `foto wallpaper FILE`; `--dmenu --image-preview`, `images -`, `images PATH...`, `wallpaper PATH...`, `wallpaper` with no path, `default_mode = "wallpaper"`, and `--show wallpaper`.
 - `run` launch and `Shift+Enter` terminal launch; `ssh` terminal launch; `combi` action preservation; `Tab`/`Shift+Tab` state; script selection callback and custom input (`ROFI_RETV=2`); `.rasi` first compile and cache hit.
 - Every wallpaper adapter (awww, swww, hyprpaper reload and compat preload/wallpaper/unload, swaybg, wally, wbg, mpvpaper), auto-detection priority (awww-daemon, swww socket, swaybg over wbg, wally over swaybg), actionable no-daemon error, adapter failure surfacing, and filebrowser `xdg-open`.
@@ -284,6 +326,7 @@ The suite prints its own pass/fail count; it is not pinned in this document. It 
 
 - `.rasi` is a style subset; Pango markup, widget layout, images, icon rows, and `modi` config semantics are not implemented.
 - `window` activation requires the wlr foreign-toplevel manager; the ext protocol is list-only.
+- `combi.modes` accepts `window`, but window toplevels are only collected in the standalone `window` mode; a combi query or `win >` scope therefore matches no window entries yet.
 - Script mode is callback-per-invocation, not a long-running modi process; selection updates are coalesced while a callback runs and custom input during a callback is dropped.
 - Custom actions run only in `images`/`filebrowser` (detached, browser stays open) and `dmenu` (exit code + optional selection); they are no-ops in other modes.
 - Direct `foto wallpaper FILE` has no focused output; set `[wallpaper] output` for `{output}`/`-o`.

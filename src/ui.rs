@@ -277,6 +277,15 @@ pub struct Renderer {
     pub(crate) inspect_fit: (f32, f32),
 }
 
+/// Measured header strings shared by layout and rendering.
+struct HeaderMeasure {
+    prompt_width: Option<f32>,
+    tab_widths: Vec<f32>,
+    mesg_width: Option<f32>,
+    counter_width: Option<f32>,
+    chip_width: Option<f32>,
+}
+
 impl Renderer {
     pub fn new(
         fonts: Arc<FontSet>,
@@ -405,14 +414,14 @@ impl Renderer {
     /// Renderer::render. Without a media view, browser modes fall back to
     /// the regular list renderer.
     pub fn frame_layout_with_media(&self, app: &App, has_media: bool) -> hit::FrameLayout {
-        let (prompt_width, tab_widths) = self.measured_header(app);
-        self.build_frame_layout(app, has_media, prompt_width, &tab_widths)
+        let measure = self.measured_header(app);
+        self.build_frame_layout(app, has_media, &measure)
     }
 
-    /// Measured header strings: drawn prompt width (when a prompt is set) and
-    /// the mode-tab label widths. Shared by layout and rendering so both use
-    /// the same measurements.
-    fn measured_header(&self, app: &App) -> (Option<f32>, Vec<f32>) {
+    /// Measured header strings: prompt, mode-tab labels, message, match
+    /// counter and combi scope chip. Shared by layout and rendering so both
+    /// use the same measurements.
+    fn measured_header(&self, app: &App) -> HeaderMeasure {
         let bw = self.buffer_w as f32;
         let prompt_width = if app.prompt.is_empty() {
             None
@@ -428,15 +437,31 @@ impl Renderer {
             .iter()
             .map(|label| Self::text_width_box(&self.text, label))
             .collect();
-        (prompt_width, tab_widths)
+        let mesg_width = app
+            .mesg
+            .as_deref()
+            .filter(|text| !text.is_empty())
+            .map(|text| Self::text_width_box(&self.text, text));
+        let counter_width = app
+            .counter_text()
+            .map(|text| Self::text_width_box(&self.text, &text));
+        let chip_width = app
+            .scope_chip_text()
+            .map(|text| Self::text_width_box(&self.text, &text));
+        HeaderMeasure {
+            prompt_width,
+            tab_widths,
+            mesg_width,
+            counter_width,
+            chip_width,
+        }
     }
 
     fn build_frame_layout(
         &self,
         app: &App,
         has_media: bool,
-        prompt_width: Option<f32>,
-        tab_widths: &[f32],
+        measure: &HeaderMeasure,
     ) -> hit::FrameLayout {
         let browser = app.mode.is_browser();
         let inspect = browser && has_media && app.inspect_active();
@@ -472,10 +497,13 @@ impl Renderer {
             viewport_rows: self.rows,
             row_count: app.rows.len(),
             scroll: app.scroll,
-            prompt_width,
-            tab_widths,
+            prompt_width: measure.prompt_width,
+            tab_widths: &measure.tab_widths,
             menu,
             rtl: self.rtl,
+            mesg_width: measure.mesg_width,
+            counter_width: measure.counter_width,
+            chip_width: measure.chip_width,
         })
     }
 
@@ -516,8 +544,9 @@ impl Renderer {
     }
 
     pub fn render(&mut self, app: &App, media: Option<&MediaView>) {
-        let (prompt_width, tab_widths) = self.measured_header(app);
-        let layout = self.build_frame_layout(app, media.is_some(), prompt_width, &tab_widths);
+        let measure = self.measured_header(app);
+        let prompt_width = measure.prompt_width;
+        let layout = self.build_frame_layout(app, media.is_some(), &measure);
         let colors = self.colors;
         let scale = self.scale;
         let bw = self.buffer_w as f32;
@@ -598,14 +627,7 @@ impl Renderer {
         // Prompt and input line.
         let text_x = pad;
         let header_baseline = baseline;
-        let input_x = if self.rtl {
-            layout.input.x
-        } else {
-            match prompt_width {
-                Some(width) => text_x + width + (font_size * 0.45).max(2.0),
-                None => text_x,
-            }
-        };
+        let input_x = layout.input.x;
         if let Some(prompt_width) = prompt_width {
             let prompt_box_x = if self.rtl {
                 (bw - pad - prompt_width).max(pad)
@@ -629,6 +651,20 @@ impl Renderer {
                 align,
             );
         }
+        if let (Some(rect), Some(chip)) = (layout.scope_chip, app.scope_chip_text()) {
+            Self::draw_text_box(
+                &mut self.text,
+                &mut pm,
+                rect.x,
+                header_baseline,
+                &chip,
+                colors.highlight,
+                colors.highlight,
+                &[],
+                rect.w.max(1.0),
+                align,
+            );
+        }
 
         let cursor_width = (1.5 * scale).max(1.0);
         // Optional mode-switcher strip; positions come from the frame layout.
@@ -641,7 +677,7 @@ impl Renderer {
         let status_width = status
             .map(|text| Self::text_width_box(&self.text, text))
             .unwrap_or(0.0)
-            .min((input_right - text_x).max(0.0));
+            .min((input_right - input_x).max(0.0));
         let status_reserve = if status.is_some() {
             status_width + status_gap
         } else {
@@ -697,7 +733,7 @@ impl Renderer {
         );
         let cursor_x = caret.clamp(input_x, (input_right - cursor_width).max(input_x));
         if let Some(status) = status {
-            let status_x = (input_right - status_width).max(text_x);
+            let status_x = (input_right - status_width).max(input_x);
             Self::draw_text_box(
                 &mut self.text,
                 &mut pm,
@@ -709,6 +745,51 @@ impl Renderer {
                 &[],
                 status_width,
                 TextAlign::End,
+            );
+        }
+        // Placeholder is visual only: drawn when the real input is empty.
+        if let Some(hint) = app.placeholder_text() {
+            Self::draw_text_box(
+                &mut self.text,
+                &mut pm,
+                input_x,
+                header_baseline,
+                hint,
+                colors.foreground.with_opacity(0.4),
+                colors.highlight,
+                &[],
+                (input_right - input_x - cursor_width).max(0.0),
+                align,
+            );
+        }
+        if let (Some(rect), Some(mesg)) = (layout.mesg, app.mesg.as_deref()) {
+            if !mesg.is_empty() {
+                Self::draw_text_box(
+                    &mut self.text,
+                    &mut pm,
+                    rect.x,
+                    header_baseline,
+                    mesg,
+                    colors.foreground,
+                    colors.highlight,
+                    &[],
+                    rect.w.max(1.0),
+                    align,
+                );
+            }
+        }
+        if let (Some(rect), Some(counter)) = (layout.counter, app.counter_text()) {
+            Self::draw_text_box(
+                &mut self.text,
+                &mut pm,
+                rect.x,
+                header_baseline,
+                &counter,
+                colors.foreground.with_opacity(0.6),
+                colors.highlight,
+                &[],
+                rect.w.max(1.0),
+                align,
             );
         }
         let cursor_height = (font_size * 1.15).min(header_height);
@@ -725,7 +806,7 @@ impl Renderer {
             for (index, ((label, width), tab)) in app
                 .mode_tabs
                 .iter()
-                .zip(tab_widths.iter())
+                .zip(measure.tab_widths.iter())
                 .zip(layout.tabs.iter())
                 .enumerate()
             {
@@ -1580,6 +1661,122 @@ mod tests {
         crowded.app.recompute();
         let crowded_layout = crowded.renderer.frame_layout(&crowded.app);
         assert!(crowded_layout.tabs.is_empty(), "crowded header hides tabs");
+    }
+
+    #[test]
+    fn renderer_placeholder_only_when_input_empty() {
+        let Some(font) = crate::text::load_font_set("monospace", &[]).ok() else {
+            return;
+        };
+        let layout = Layout::default();
+        let colors = Colors::default();
+        let geo = compute_geometry(&layout, 960.0, 1080.0);
+        let image_layout = ImageLayout {
+            columns: 4,
+            aspect: 1.0,
+            show_captions: true,
+        };
+        let Some(mut renderer) =
+            Renderer::new(font, &layout, &colors, &geo, 1.0, image_layout).ok()
+        else {
+            return;
+        };
+        let settings = crate::app::Settings {
+            placeholder: Some("type to search".to_string()),
+            mesg: Some("hello".to_string()),
+            show_counter: true,
+            ..crate::app::Settings::default()
+        };
+        let entries = vec![
+            crate::entry::Entry::simple("alpha", crate::entry::ModeId::Drun),
+            crate::entry::Entry::simple("beta", crate::entry::ModeId::Drun),
+        ];
+        let mut app = crate::app::App::new(crate::entry::ModeId::Drun, entries, settings);
+        // Empty input: placeholder is shown; header layout is the same as
+        // without the hint (the placeholder is visual only).
+        assert_eq!(app.placeholder_text(), Some("type to search"));
+        let with_placeholder = renderer.frame_layout(&app);
+        renderer.render(&app, None);
+        app.placeholder = None;
+        let without_placeholder = renderer.frame_layout(&app);
+        assert_eq!(with_placeholder, without_placeholder);
+        app.placeholder = Some("type to search".to_string());
+        // Typing hides the placeholder, and the layout carries mesg/counter.
+        app.insert_text("a");
+        assert_eq!(app.placeholder_text(), None);
+        let layout = renderer.frame_layout(&app);
+        assert!(layout.mesg.is_some());
+        assert!(layout.counter.is_some());
+        assert_eq!(app.counter_text().as_deref(), Some("2/2"));
+        renderer.render(&app, None);
+        // Scope chip appears only for a combi prefix and takes header space.
+        let combi_entries = vec![
+            crate::entry::Entry::simple("alpha", crate::entry::ModeId::Drun),
+            crate::entry::Entry::simple("run-a", crate::entry::ModeId::Run),
+        ];
+        let mut combi = crate::app::App::new(
+            crate::entry::ModeId::Combi,
+            combi_entries,
+            crate::app::Settings {
+                show_counter: true,
+                ..crate::app::Settings::default()
+            },
+        );
+        let plain_layout = renderer.frame_layout(&combi);
+        combi.insert_text("dr ");
+        let scoped_layout = renderer.frame_layout(&combi);
+        assert!(scoped_layout.scope_chip.is_some());
+        assert!(plain_layout.scope_chip.is_none());
+        assert!(scoped_layout.input.x > plain_layout.input.x);
+        assert_eq!(combi.scope_chip_text().as_deref(), Some("[drun]"));
+        assert_eq!(combi.counter_text().as_deref(), Some("1/2"));
+        renderer.render(&combi, None);
+    }
+
+    #[test]
+    fn render_accepts_mesg_counter_chip() {
+        let Some(fx) = fixture(
+            crate::entry::ModeId::Dmenu,
+            Preset::List,
+            false,
+            true,
+            "Applications",
+            &["drun", "run", "ssh"],
+            "app",
+            2,
+            6,
+            1.0,
+            4,
+            20,
+        ) else {
+            return;
+        };
+        let mut fx = fx;
+        fx.app.mesg = Some("3 matches".to_string());
+        fx.app.placeholder = Some("type".to_string());
+        fx.app.show_counter = true;
+        // Empty input shows placeholder; then type to hide it.
+        fx.app.input.clear();
+        fx.app.recompute();
+        fx.app.scroll = 0;
+        fx.app.selected = Some(0);
+        let layout = fx.renderer.frame_layout(&fx.app);
+        assert_eq!(fx.app.counter_text().as_deref(), Some("20/20"));
+        assert!(layout.mesg.is_some());
+        assert!(layout.counter.is_some());
+        assert!(layout.mesg.unwrap().right() <= layout.counter.unwrap().x);
+        assert!(layout.counter.unwrap().right() <= layout.tabs[0].x);
+        fx.render();
+        // The header layout matches what hit-testing sees.
+        for rect in [layout.mesg.unwrap(), layout.counter.unwrap()] {
+            let centre = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+            assert_eq!(hit::hit_test(&layout, centre.0, centre.1), hit::Hit::Header);
+        }
+        let input_centre = (layout.input.x + layout.input.w / 2.0, 20.0);
+        assert_eq!(
+            hit::hit_test(&layout, input_centre.0, input_centre.1),
+            hit::Hit::Input
+        );
     }
 
     #[test]

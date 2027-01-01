@@ -2,7 +2,7 @@
 
 use foto::app::{App, DmenuItem, Selection, Settings};
 use foto::cli::{self, Cli};
-use foto::config::{self, Config, Layout};
+use foto::config::{self, Config, Layout, MouseConfig};
 use foto::dmenu::{self, DmenuBatch};
 use foto::drun;
 use foto::entry::{Entry, ModeId, SortMode};
@@ -19,7 +19,7 @@ use foto::ui::ImageLayout;
 use foto::wallpaper;
 use foto::wayland::{self, MediaSetup, WindowOutcome};
 use foto::xdg;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -126,6 +126,10 @@ fn prepare_layout(config: &Config, mode: &str, cli: &Cli) -> Result<Layout, Stri
 }
 
 fn build_settings(config: &Config, cli: &Cli, layout: &Layout, prompt: String) -> Settings {
+    let mouse = MouseConfig {
+        hover_select: config.mouse.hover_select || cli.hover_select,
+        ..config.mouse
+    };
     Settings {
         matcher_mode: config.matching_mode,
         case_mode: if cli.ignore_case {
@@ -142,7 +146,14 @@ fn build_settings(config: &Config, cli: &Cli, layout: &Layout, prompt: String) -
         accept_nth: cli.accept_nth,
         viewport_rows: layout.lines.max(1),
         prompt,
-        mouse: config.mouse,
+        mouse,
+        initial_filter: cli.filter.clone().unwrap_or_default(),
+        selected_row: cli.selected_row,
+        select_text: cli.select.clone(),
+        auto_select: cli.auto_select,
+        mesg: cli.mesg.clone().filter(|s| !s.is_empty()),
+        placeholder: cli.placeholder.clone().filter(|s| !s.is_empty()),
+        show_counter: cli.counter,
     }
 }
 
@@ -150,6 +161,15 @@ struct ModeInstance {
     app: App,
     layout: Layout,
     current_dir: Option<PathBuf>,
+}
+
+/// Truncate one sub-mode's loaded entries to its configured cap (0 = unlimited).
+fn apply_combi_cap(entries: &mut Vec<Entry>, caps: &BTreeMap<String, usize>, mode: ModeId) {
+    if let Some(&cap) = caps.get(mode.as_str()) {
+        if cap > 0 {
+            entries.truncate(cap);
+        }
+    }
 }
 
 fn sort_mode(cli: &Cli, config: &Config) -> SortMode {
@@ -210,7 +230,10 @@ fn load_mode_entries(
             let mut entries = Vec::new();
             for sub_mode in &config.combi.modes {
                 match load_mode_entries(*sub_mode, cli, config, seed, frecency) {
-                    Ok((mut sub_entries, _)) => entries.append(&mut sub_entries),
+                    Ok((mut sub_entries, _)) => {
+                        apply_combi_cap(&mut sub_entries, &config.combi.caps, *sub_mode);
+                        entries.append(&mut sub_entries);
+                    }
                     Err(err) => {
                         eprintln!("foto: warning: combi mode '{}': {err}", sub_mode.as_str())
                     }
@@ -839,5 +862,132 @@ mod tests {
         let err = ensure_history_enabled(ModeId::History, &disabled).unwrap_err();
         assert_eq!(err, "history mode is disabled ([history] enabled = false)");
         assert!(ensure_history_enabled(ModeId::Drun, &disabled).is_ok());
+    }
+
+    fn entry(text: &str, origin: ModeId, bias: i32) -> Entry {
+        let mut entry = Entry::simple(text, origin);
+        entry.bias = bias;
+        entry
+    }
+
+    #[test]
+    fn build_settings_maps_parity_flags_and_hover_or() {
+        let config = Config::defaults();
+        let layout = config.layout_for("drun").unwrap();
+
+        // Defaults: no parity flags, mouse defaults preserved.
+        let cli = Cli::default();
+        let settings = build_settings(&config, &cli, &layout, "Prompt".to_string());
+        assert_eq!(settings.initial_filter, "");
+        assert_eq!(settings.selected_row, None);
+        assert_eq!(settings.select_text, None);
+        assert!(!settings.auto_select);
+        assert_eq!(settings.mesg, None);
+        assert_eq!(settings.placeholder, None);
+        assert!(!settings.show_counter);
+        assert!(!settings.mouse.hover_select);
+        assert_eq!(settings.mouse.double_click_ms, config.mouse.double_click_ms);
+
+        // Every parity flag maps through; empty mesg/placeholder become None.
+        let cli = Cli::parse_from(
+            [
+                "-filter",
+                "dr foo",
+                "-selected-row",
+                "2",
+                "-select",
+                "beta",
+                "-auto-select",
+                "-mesg",
+                "hello",
+                "-placeholder",
+                "type here",
+                "-counter",
+                "-hover-select",
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        )
+        .unwrap();
+        let settings = build_settings(&config, &cli, &layout, "Prompt".to_string());
+        assert_eq!(settings.initial_filter, "dr foo");
+        assert_eq!(settings.selected_row, Some(2));
+        assert_eq!(settings.select_text.as_deref(), Some("beta"));
+        assert!(settings.auto_select);
+        assert_eq!(settings.mesg.as_deref(), Some("hello"));
+        assert_eq!(settings.placeholder.as_deref(), Some("type here"));
+        assert!(settings.show_counter);
+        assert!(settings.mouse.hover_select);
+
+        let cli = Cli::parse_from(["--mesg=", "--placeholder="].map(|s| s.to_string())).unwrap();
+        let settings = build_settings(&config, &cli, &layout, "Prompt".to_string());
+        assert_eq!(settings.mesg, None);
+        assert_eq!(settings.placeholder, None);
+
+        // -hover-select ORs into config mouse; other mouse fields stay.
+        let mut hover_config = Config::defaults();
+        hover_config.mouse.hover_select = true;
+        hover_config.mouse.double_click_ms = 250;
+        let settings = build_settings(&hover_config, &Cli::default(), &layout, String::new());
+        assert!(settings.mouse.hover_select);
+        assert_eq!(settings.mouse.double_click_ms, 250);
+        let cli = Cli::parse_from(["-hover-select"].map(|s| s.to_string())).unwrap();
+        let settings = build_settings(&config, &cli, &layout, String::new());
+        assert!(settings.mouse.hover_select);
+        let settings = build_settings(&hover_config, &cli, &layout, String::new());
+        assert!(settings.mouse.hover_select);
+        assert_eq!(settings.mouse.double_click_ms, 250);
+    }
+
+    #[test]
+    fn apply_combi_cap_truncates_loaded_order() {
+        let mut caps = BTreeMap::new();
+        caps.insert("drun".to_string(), 2usize);
+        caps.insert("run".to_string(), 0usize);
+        let mut drun = vec![
+            entry("a", ModeId::Drun, 0),
+            entry("b", ModeId::Drun, 0),
+            entry("c", ModeId::Drun, 100),
+        ];
+        apply_combi_cap(&mut drun, &caps, ModeId::Drun);
+        assert_eq!(
+            drun.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+        // 0 = unlimited, absent key = unlimited.
+        let mut run = vec![entry("r1", ModeId::Run, 0), entry("r2", ModeId::Run, 0)];
+        apply_combi_cap(&mut run, &caps, ModeId::Run);
+        assert_eq!(run.len(), 2);
+        let mut images = vec![
+            entry("i1", ModeId::Images, 0),
+            entry("i2", ModeId::Images, 0),
+        ];
+        apply_combi_cap(&mut images, &caps, ModeId::Images);
+        assert_eq!(images.len(), 2);
+        // Cap larger than the list is a no-op.
+        let mut many = vec![
+            entry("x1", ModeId::Drun, 0),
+            entry("x2", ModeId::Drun, 0),
+            entry("x3", ModeId::Drun, 0),
+        ];
+        caps.insert("drun".to_string(), 99);
+        apply_combi_cap(&mut many, &caps, ModeId::Drun);
+        assert_eq!(many.len(), 3);
+    }
+
+    #[test]
+    fn load_mode_entries_combi_with_window_ok() {
+        let mut config = Config::defaults();
+        config.combi.modes = vec![ModeId::Window];
+        let (entries, dir) = load_mode_entries(
+            ModeId::Combi,
+            &Cli::default(),
+            &config,
+            1,
+            &Frecency::empty(),
+        )
+        .unwrap();
+        assert!(entries.is_empty());
+        assert_eq!(dir, None);
     }
 }

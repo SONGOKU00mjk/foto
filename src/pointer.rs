@@ -582,6 +582,9 @@ mod tests {
             tab_widths: &[],
             menu: None,
             rtl: false,
+            mesg_width: None,
+            counter_width: None,
+            chip_width: None,
         }
     }
 

@@ -455,6 +455,29 @@ fn parse_command(node: &Node) -> Result<CommandTemplate, String> {
     }
 }
 
+/// Parse `combi { caps { drun 50; run 0 } }` into raw TOML-like values so
+/// resolve_combi validates keys/values uniformly for TOML and KDL.
+fn parse_combi_caps(node: &Node) -> Result<BTreeMap<String, toml::Value>, String> {
+    let mut caps = BTreeMap::new();
+    let Some(child) = node.child("caps") else {
+        return Ok(caps);
+    };
+    for entry in &child.children {
+        let value = entry
+            .arg(0)
+            .ok_or_else(|| format!("combi.caps.{} requires a value", entry.name))?;
+        let coerced = match value {
+            Value::Number(n) if n.fract() == 0.0 && n.is_finite() => {
+                toml::Value::Integer(*n as i64)
+            }
+            Value::String(s) => toml::Value::String(s.clone()),
+            other => toml::Value::String(value_string(other)?),
+        };
+        caps.insert(entry.name.clone(), coerced);
+    }
+    Ok(caps)
+}
+
 /// Parse KDL text into the shared `ConfigFile` schema.
 pub fn parse_config(input: &str) -> Result<ConfigFile, String> {
     let mut parser = Parser::new(input);
@@ -563,6 +586,7 @@ pub fn parse_config(input: &str) -> Result<ConfigFile, String> {
                         }
                     },
                     badges: opt_bool(node, "badges")?,
+                    caps: parse_combi_caps(node)?,
                 };
             }
             "script" => {
@@ -673,6 +697,10 @@ mod tests {
         combi {
             modes "drun" "run"
             badges false
+            caps {
+                drun 50
+                run 0
+            }
         }
         script {
             command "scripts/modi-demo.sh"
@@ -724,6 +752,8 @@ mod tests {
         );
         assert_eq!(cfg.combi.modes.len(), 2);
         assert!(!cfg.combi.badges);
+        assert_eq!(cfg.combi.caps.get("drun"), Some(&50));
+        assert_eq!(cfg.combi.caps.get("run"), Some(&0));
         assert_eq!(cfg.script.prompt.as_deref(), Some("Demo"));
         assert_eq!(
             cfg.mouse,
@@ -793,6 +823,48 @@ mod tests {
             err.starts_with("general.default_mode: unknown mode 'bogus'"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn kdl_combi_window_and_caps() {
+        let kdl = parse_config(
+            r##"
+            combi {
+                modes "window" "drun"
+                badges true
+                caps {
+                    drun 50
+                    run 0
+                    files 3
+                    wallpaper 2
+                }
+            }
+            "##,
+        )
+        .unwrap();
+        let cfg = Config::from_file(kdl).unwrap();
+        assert_eq!(cfg.combi.modes, vec![ModeId::Window, ModeId::Drun]);
+        assert!(cfg.combi.badges);
+        assert_eq!(cfg.combi.caps.get("drun"), Some(&50));
+        assert_eq!(cfg.combi.caps.get("run"), Some(&0));
+        assert_eq!(cfg.combi.caps.get("filebrowser"), Some(&3));
+        assert_eq!(cfg.combi.caps.get("images"), Some(&2));
+    }
+
+    #[test]
+    fn kdl_combi_caps_rejects_bad_keys_and_values() {
+        for (body, needle) in [
+            ("combi { caps { nope 1 } }", "combi.caps.nope"),
+            ("combi { caps { drun -1 } }", "combi.caps.drun"),
+            ("combi { caps { drun \"x\" } }", "combi.caps.drun"),
+            ("combi { caps { drun 1.5 } }", "combi.caps.drun"),
+            ("combi { caps { drun } }", "combi.caps.drun"),
+            ("combi { caps { drun 1; dr 2 } }", "duplicate cap"),
+        ] {
+            let parsed = parse_config(body).and_then(Config::from_file);
+            let err = parsed.expect_err(body);
+            assert!(err.contains(needle), "{body}: {err}");
+        }
     }
 
     #[test]

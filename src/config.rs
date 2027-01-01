@@ -571,12 +571,17 @@ impl Default for WallpaperConfig {
 pub struct CombiFile {
     pub modes: Option<Vec<String>>,
     pub badges: Option<bool>,
+    /// `[combi.caps]`: raw TOML values kept untyped so resolve_combi can name
+    /// the offending key in error messages.
+    pub caps: BTreeMap<String, toml::Value>,
 }
 
 #[derive(Debug, Clone)]
 pub struct CombiConfig {
     pub modes: Vec<ModeId>,
     pub badges: bool,
+    /// Canonical key = `ModeId::as_str()`; value 0 = unlimited.
+    pub caps: BTreeMap<String, usize>,
 }
 
 impl Default for CombiConfig {
@@ -584,6 +589,7 @@ impl Default for CombiConfig {
         CombiConfig {
             modes: vec![ModeId::Drun, ModeId::Run, ModeId::Images],
             badges: true,
+            caps: BTreeMap::new(),
         }
     }
 }
@@ -1510,11 +1516,7 @@ impl Config {
             for mode in &parsed {
                 if matches!(
                     mode,
-                    ModeId::Combi
-                        | ModeId::Dmenu
-                        | ModeId::Script
-                        | ModeId::Window
-                        | ModeId::History
+                    ModeId::Combi | ModeId::Dmenu | ModeId::Script | ModeId::History
                 ) {
                     return Err(format!("combi.modes cannot include '{}'", mode.as_str()));
                 }
@@ -1523,6 +1525,36 @@ impl Config {
         }
         if let Some(badges) = file.badges {
             config.badges = badges;
+        }
+        for (key, value) in &file.caps {
+            let token = key.trim();
+            let Some(mode) = crate::matcher::combi_mode_token(token) else {
+                return Err(format!(
+                    "combi.caps.{token}: unknown mode '{token}' (expected drun, run, images, wallpaper, window, ssh, filebrowser, files, fb)"
+                ));
+            };
+            let limit = match value {
+                toml::Value::Integer(n) if *n >= 0 && (*n as u128) <= usize::MAX as u128 => {
+                    *n as usize
+                }
+                toml::Value::Integer(n) => {
+                    return Err(format!(
+                        "combi.caps.{token} must be a non-negative integer (got {n})"
+                    ));
+                }
+                other => {
+                    return Err(format!(
+                        "combi.caps.{token} must be a non-negative integer (got {other})"
+                    ));
+                }
+            };
+            if config.caps.contains_key(mode.as_str()) {
+                return Err(format!(
+                    "combi.caps.{token}: duplicate cap for mode '{}'",
+                    mode.as_str()
+                ));
+            }
+            config.caps.insert(mode.as_str().to_string(), limit);
         }
         Ok(config)
     }
@@ -2163,10 +2195,85 @@ mod tests {
         );
 
         assert!(Config::from_file_str("[general]\nmodes = [\"nope\"]").is_err());
-        assert!(Config::from_file_str("[combi]\nmodes = [\"window\"]").is_err());
+        assert!(Config::from_file_str("[combi]\nmodes = [\"window\"]").is_ok());
         assert!(Config::from_file_str("[combi]\nmodes = []").is_err());
         assert!(Config::from_file_str("[custom]\nbogus = \"true\"").is_err());
         assert!(Config::from_file_str("[script]\ncommand = \"   \"").is_err());
+    }
+
+    #[test]
+    fn combi_modes_allow_window() {
+        let cfg = Config::from_file_str("[combi]\nmodes = [\"window\", \"drun\"]").unwrap();
+        assert_eq!(cfg.combi.modes, vec![ModeId::Window, ModeId::Drun]);
+        for mode in ["combi", "dmenu", "script", "history"] {
+            let err = Config::from_file_str(&format!("[combi]\nmodes = [\"{mode}\"]")).unwrap_err();
+            assert_eq!(err, format!("combi.modes cannot include '{mode}'"));
+        }
+        let err = Config::from_file_str("[combi]\nmodes = []").unwrap_err();
+        assert_eq!(err, "combi.modes must contain at least one mode");
+    }
+
+    #[test]
+    fn combi_caps_parse_aliases_and_canonical_keys() {
+        let cfg = Config::from_file_str(
+            r##"
+            [combi]
+            modes = ["drun", "run", "filebrowser"]
+            [combi.caps]
+            drun = 50
+            run = 0
+            files = 3
+            wallpaper = 2
+            "##,
+        )
+        .unwrap();
+        assert_eq!(cfg.combi.caps.get("drun"), Some(&50));
+        assert_eq!(cfg.combi.caps.get("run"), Some(&0));
+        assert_eq!(cfg.combi.caps.get("filebrowser"), Some(&3));
+        assert_eq!(cfg.combi.caps.get("images"), Some(&2));
+        assert_eq!(cfg.combi.caps.len(), 4);
+        // Defaults: absent caps are unlimited and the map is empty.
+        let cfg = Config::from_file_str("[combi]\nmodes = [\"drun\"]").unwrap();
+        assert!(cfg.combi.caps.is_empty());
+        let cfg = Config::from_file_str("[combi.caps]").unwrap();
+        assert!(cfg.combi.caps.is_empty());
+        // Inline table form also deserializes.
+        let cfg = Config::from_file_str("[combi]\ncaps = { drun = 7 }").unwrap();
+        assert_eq!(cfg.combi.caps.get("drun"), Some(&7));
+    }
+
+    #[test]
+    fn combi_caps_errors_name_the_key() {
+        for (body, needle) in [
+            ("[combi.caps]\ncombi = 5", "combi.caps.combi"),
+            ("[combi.caps]\ndmenu = 1", "combi.caps.dmenu"),
+            ("[combi.caps]\nscript = 1", "combi.caps.script"),
+            ("[combi.caps]\nhistory = 1", "combi.caps.history"),
+            ("[combi.caps]\nnope = 1", "combi.caps.nope"),
+            ("[combi.caps]\ndrun = -1", "combi.caps.drun"),
+            ("[combi.caps]\ndrun = 1.5", "combi.caps.drun"),
+            ("[combi.caps]\ndrun = \"x\"", "combi.caps.drun"),
+            ("[combi.caps]\ndrun = true", "combi.caps.drun"),
+            ("[combi.caps]\ndrun = [1]", "combi.caps.drun"),
+        ] {
+            let err = Config::from_file_str(body).expect_err(body);
+            assert!(err.contains(needle), "{body}: {err}");
+            assert!(
+                err.contains("non-negative") || err.contains("unknown mode"),
+                "{body}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn combi_caps_duplicate_alias_errors() {
+        let err = Config::from_file_str("[combi.caps]\ndrun = 5\ndr = 10").unwrap_err();
+        assert!(err.contains("duplicate cap"), "{err}");
+        assert!(err.contains("combi.caps.dr"), "{err}");
+        assert!(err.contains("drun"), "{err}");
+        let err = Config::from_file_str("[combi.caps]\nimages = 1\nimg = 2").unwrap_err();
+        assert!(err.contains("duplicate cap"), "{err}");
+        assert!(err.contains("images"), "{err}");
     }
 
     #[test]

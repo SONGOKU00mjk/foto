@@ -196,6 +196,19 @@ def main():
                             ['key=Down', 'chord=shift+Return', 'key=Down', 'chord=shift+Return', 'key=Return'],
                             'one\ntwo\nthree\n')
     check('Rofi -multi-select with shift+Enter', rc == 0 and out == 'two\nthree\n', f'rc={rc} out={out!r} err={err!r}')
+    rc, out, err = run_foto(['--dmenu', '--counter', '--filter', 'alpha'], ['key=Return'],
+                            'alpha\nbeta\ngamma\n')
+    check('dmenu --counter --filter', rc == 0 and out == 'alpha\n', f'rc={rc} out={out!r} err={err!r}')
+    rc, out, err = run_foto(['--dmenu', '--selected-row', '1'], ['key=Return'],
+                            'alpha\nbeta\ngamma\n')
+    check('dmenu --selected-row 1', rc == 0 and out == 'beta\n', f'rc={rc} out={out!r} err={err!r}')
+    rc, out, err = run_foto(['--dmenu', '--select', 'gamma'], ['key=Return'],
+                            'alpha\nbeta\ngamma\n')
+    check('dmenu --select by exact text', rc == 0 and out == 'gamma\n', f'rc={rc} out={out!r} err={err!r}')
+    rc, out, err = run_foto(['--dmenu', '--select', 'nope'], ['key=Return'],
+                            'alpha\nbeta\ngamma\n')
+    check('dmenu --select missing warns and keeps selection',
+          rc == 0 and out == 'alpha\n' and '--select' in err, f'rc={rc} out={out!r} err={err!r}')
 
     # --- custom command placeholders and image pipelines -----------------
     config(wallpaper=plain_cfg)
@@ -257,6 +270,29 @@ def main():
     check('combi preserves drun entry action', rc == 0 and launched.startswith('alpha'), f'rc={rc} launched={launched!r} err={err!r}')
     rc, out, err = run_foto(['--show', 'combi'], ['text=true', 'key=Return'])
     check('combi preserves run entry action', rc == 0, f'rc={rc} err={err!r}')
+    # Scope prefixes and per-mode caps: drun has one entry (Alpha App); run is
+    # capped to its first loaded executable, which is the fake awww in FAKE.
+    config(general=f'terminal = "{terminal}"\n',
+           extra='[combi]\nmodes = ["drun", "run"]\nbadges = true\n[combi.caps]\nrun = 1\n')
+    write(os.path.join(BASE, 'launched.log'), '')
+    rc, out, err = run_foto(['--show', 'combi', '--filter', 'dr > alpha'], ['key=Return'])
+    launched = open(os.path.join(BASE, 'launched.log')).read().strip()
+    check('combi scope prefix dr > launches drun entry',
+          rc == 0 and launched.startswith('alpha'), f'rc={rc} launched={launched!r} err={err!r}')
+    clear_log()
+    rc, out, err = run_foto(['--show', 'combi', '--filter', 'run > awww'], ['key=Return'])
+    log = read_log()
+    check('combi caps run = 1 and run > scope launch capped entry',
+          rc == 0 and log == ['awww'], f'rc={rc} log={log} err={err!r}')
+    config(general=f'terminal = "{terminal}"\n',
+           extra='[combi]\nmodes = ["drun", "run"]\nbadges = true\n')
+    write(os.path.join(BASE, 'launched.log'), '')
+    rc, out, err = run_foto(['--show', 'drun', '--filter', 'alpha', '--mesg', 'hello',
+                             '--placeholder', 'type to filter', '--counter'],
+                            ['key=Return'])
+    launched = open(os.path.join(BASE, 'launched.log')).read().strip()
+    check('mesg placeholder counter and filter in drun',
+          rc == 0 and launched.startswith('alpha'), f'rc={rc} launched={launched!r} err={err!r}')
     config(general=f'terminal = "{terminal}"\nmodes = ["drun", "run"]\nmode_switcher = true\n')
     write(os.path.join(BASE, 'launched.log'), '')
     rc, out, err = run_foto(['--show', 'drun'], ['text=alpha', 'key=Tab', 'text=true', 'chord=shift+Tab', 'key=Return'])

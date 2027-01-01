@@ -283,6 +283,12 @@ pub struct FrameLayout {
     pub row_count: usize,
     /// Whether the frame was laid out right-to-left (mirrored chrome).
     pub rtl: bool,
+    /// Header message box when `--mesg` is set.
+    pub mesg: Option<Rect>,
+    /// Header match-counter box when `--counter` is on.
+    pub counter: Option<Rect>,
+    /// Combi scope chip box when a prefix scope is active.
+    pub scope_chip: Option<Rect>,
 }
 
 /// Explicit renderer metrics needed to build a [`FrameLayout`].
@@ -315,6 +321,12 @@ pub struct BuildParams<'a> {
     pub menu: Option<MenuLayout>,
     /// Mirror the chrome for right-to-left layout.
     pub rtl: bool,
+    /// Measured width of the header message (`--mesg`).
+    pub mesg_width: Option<f32>,
+    /// Measured width of the match counter (`--counter`).
+    pub counter_width: Option<f32>,
+    /// Measured width of the combi scope chip.
+    pub chip_width: Option<f32>,
 }
 
 /// Pure geometry inputs shared by the media helpers and [`FrameLayout::build`].
@@ -382,6 +394,15 @@ pub fn grid_visual_column(columns: usize, slot_column: usize, rtl: bool) -> usiz
         columns - 1 - slot_column
     } else {
         slot_column
+    }
+}
+
+/// Mirror a header box horizontally for RTL chrome; leaves the rect unchanged
+/// when the caller only invokes it for RTL builds.
+fn mirror_x(rect: Rect, buffer_w: f32) -> Rect {
+    Rect {
+        x: buffer_w - rect.x - rect.w,
+        ..rect
     }
 }
 
@@ -622,63 +643,80 @@ impl FrameLayout {
             params.tab_widths.iter().sum::<f32>() + tabs_gap * (params.tab_widths.len() - 1) as f32
         };
         layout.header = Rect::from_xywh(0.0, 0.0, bw, pad + header_height);
-        if params.rtl {
-            let prompt_gap = if params.prompt_width.is_some() {
-                (font_px * 0.45).max(2.0)
-            } else {
-                0.0
-            };
-            let prompt_width = params.prompt_width.unwrap_or(0.0);
-            let input_right = (bw - pad - prompt_width - prompt_gap).max(pad);
-            let tabs_right = pad + tabs_width;
-            let show_tabs = !params.tab_widths.is_empty()
-                && tabs_right < input_right - (bw - pad - text_x) * 0.35;
-            let input_left = if show_tabs {
-                (tabs_right + tabs_gap).min(input_right)
-            } else {
-                pad
-            };
-            layout.input = Rect::from_xywh(
-                input_left,
-                pad,
-                (input_right - input_left).max(0.0),
-                header_height,
-            );
-            if show_tabs {
-                let mut tab_x = pad + tabs_width;
-                for width in params.tab_widths {
-                    tab_x -= width;
-                    layout
-                        .tabs
-                        .push(Rect::from_xywh(tab_x, pad, *width, header_height));
-                    tab_x -= tabs_gap;
-                }
-            }
+        // Compute the header in reading order (leading: prompt, chip, input;
+        // trailing: counter, mesg, tabs), then mirror the boxes for RTL chrome.
+        let constants_font = font_px;
+        let prompt_gap = if params.prompt_width.is_some() {
+            (constants_font * 0.45).max(2.0)
         } else {
-            let input_x = match params.prompt_width {
-                Some(width) => text_x + width + (font_px * 0.45).max(2.0),
-                None => text_x,
-            };
-            let tabs_x = bw - pad - tabs_width;
-            let show_tabs =
-                !params.tab_widths.is_empty() && tabs_x > input_x + (bw - pad - text_x) * 0.35;
-            let input_right = if show_tabs {
-                (tabs_x - tabs_gap).max(input_x)
-            } else {
-                bw - pad
-            };
-            layout.input =
-                Rect::from_xywh(text_x, pad, (input_right - text_x).max(0.0), header_height);
-            if show_tabs {
-                let mut tab_x = tabs_x;
-                for width in params.tab_widths {
-                    layout
-                        .tabs
-                        .push(Rect::from_xywh(tab_x, pad, *width, header_height));
-                    tab_x += width + tabs_gap;
-                }
+            0.0
+        };
+        let base_input_x = match params.prompt_width {
+            Some(width) => text_x + width + prompt_gap,
+            None => text_x,
+        };
+        let tabs_x = bw - pad - tabs_width;
+        let show_tabs =
+            !params.tab_widths.is_empty() && tabs_x > base_input_x + (bw - pad - text_x) * 0.35;
+        // Scope chip sits between the prompt and the input.
+        let mut input_x = base_input_x;
+        let mut scope_chip = None;
+        if let Some(cw) = params.chip_width.filter(|w| *w > 0.0) {
+            let w = cw.min((bw - pad - base_input_x).max(0.0));
+            scope_chip = Some(Rect::from_xywh(base_input_x, pad, w, header_height));
+            input_x = (base_input_x + w + prompt_gap).min(bw - pad);
+        }
+        // Trailing elements are laid out from the trailing edge inward:
+        // counter first, then mesg to its left; tabs stay put.
+        let mut trailing_x = if show_tabs {
+            tabs_x - tabs_gap
+        } else {
+            bw - pad
+        };
+        let mut counter = None;
+        if let Some(cw) = params.counter_width.filter(|w| *w > 0.0) {
+            if trailing_x - cw >= input_x {
+                counter = Some(Rect::from_xywh(trailing_x - cw, pad, cw, header_height));
+                trailing_x -= cw + tabs_gap;
             }
         }
+        let mut mesg = None;
+        if let Some(mw) = params.mesg_width.filter(|w| *w > 0.0) {
+            let avail = (trailing_x - tabs_gap - input_x).max(0.0);
+            let w = mw.min(avail);
+            if w > 0.0 {
+                mesg = Some(Rect::from_xywh(trailing_x - w, pad, w, header_height));
+                trailing_x -= w + tabs_gap;
+            }
+        }
+        let input_right = trailing_x.max(input_x);
+        layout.input = Rect::from_xywh(
+            input_x,
+            pad,
+            (input_right - input_x).max(0.0),
+            header_height,
+        );
+        if show_tabs {
+            let mut tab_x = tabs_x;
+            for width in params.tab_widths {
+                layout
+                    .tabs
+                    .push(Rect::from_xywh(tab_x, pad, *width, header_height));
+                tab_x += width + tabs_gap;
+            }
+        }
+        if params.rtl {
+            layout.input = mirror_x(layout.input, bw);
+            for tab in &mut layout.tabs {
+                *tab = mirror_x(*tab, bw);
+            }
+            scope_chip = scope_chip.map(|rect| mirror_x(rect, bw));
+            counter = counter.map(|rect| mirror_x(rect, bw));
+            mesg = mesg.map(|rect| mirror_x(rect, bw));
+        }
+        layout.scope_chip = scope_chip;
+        layout.counter = counter;
+        layout.mesg = mesg;
 
         let media = MediaParams {
             buffer_w: bw,
@@ -1053,6 +1091,9 @@ mod tests {
             tab_widths: NO_TABS,
             menu: None,
             rtl: false,
+            mesg_width: None,
+            counter_width: None,
+            chip_width: None,
         }
     }
 
@@ -1081,6 +1122,9 @@ mod tests {
             tab_widths: NO_TABS,
             menu: None,
             rtl: false,
+            mesg_width: None,
+            counter_width: None,
+            chip_width: None,
         }
     }
 
@@ -1818,5 +1862,209 @@ mod tests {
         plain.rtl = true;
         let plain_layout = FrameLayout::build(plain);
         assert!(plain_layout.preview.is_none());
+    }
+
+    fn header_params() -> BuildParams<'static> {
+        BuildParams {
+            buffer_w: 800.0,
+            buffer_h: 300.0,
+            scale: 1.0,
+            padding: 10.0,
+            header_height: 30.0,
+            row_height: 30.0,
+            font_px: 10.0,
+            line_height: 12.0,
+            preset: Preset::List,
+            grid: GridSpec::default(),
+            inspect: false,
+            hud_visible: true,
+            viewport_rows: 6,
+            row_count: 20,
+            scroll: 0,
+            prompt_width: Some(60.0),
+            tab_widths: &[40.0, 50.0],
+            menu: None,
+            rtl: false,
+            mesg_width: None,
+            counter_width: None,
+            chip_width: None,
+        }
+    }
+
+    fn close_f32(a: f32, b: f32) -> bool {
+        (a - b).abs() <= 0.05
+    }
+
+    #[test]
+    fn header_mesg_counter_chip_geometry_ltr() {
+        let baseline = FrameLayout::build(header_params());
+        let mut params = header_params();
+        params.mesg_width = Some(80.0);
+        params.counter_width = Some(40.0);
+        params.chip_width = Some(50.0);
+        let layout = FrameLayout::build(params);
+        // Header box and list start are unchanged.
+        assert_rect(layout.header, Rect::from_xywh(0.0, 0.0, 800.0, 40.0));
+        assert!(close_f32(layout.list.y, 40.0));
+        // Leading: prompt (60) + gap (4.5) + chip (50) + gap (4.5) = 129.
+        assert_rect(
+            layout.scope_chip.unwrap(),
+            Rect::from_xywh(74.5, 10.0, 50.0, 30.0),
+        );
+        assert!(close_f32(layout.input.x, 129.0), "{:?}", layout.input);
+        // Tabs sit at the same x as without mesg/counter/chip.
+        assert_eq!(layout.tabs.len(), baseline.tabs.len());
+        assert!(close_f32(layout.tabs[0].x, baseline.tabs[0].x));
+        assert!(close_f32(layout.tabs[1].x, baseline.tabs[1].x));
+        // Trailing: tabs | counter | mesg | input.
+        let mesg = layout.mesg.unwrap();
+        let counter = layout.counter.unwrap();
+        assert_rect(counter, Rect::from_xywh(648.0, 10.0, 40.0, 30.0));
+        assert_rect(mesg, Rect::from_xywh(562.0, 10.0, 80.0, 30.0));
+        assert!(close_f32(mesg.right(), 642.0));
+        assert!(close_f32(counter.right(), 688.0));
+        assert!(mesg.right() <= counter.x - 4.0);
+        assert!(counter.right() <= layout.tabs[0].x - 4.0);
+        assert!(layout.input.right() <= mesg.x - 4.0);
+        assert!(close_f32(layout.input.right(), 556.0));
+        // Rows are unchanged by the extra header boxes.
+        assert_eq!(layout.row_rect(0), baseline.row_rect(0));
+        assert_eq!(layout.row_rect(5), baseline.row_rect(5));
+        // Hits on chip/mesg/counter are non-interactive header hits.
+        for (x, y) in [
+            (99.5, 25.0),
+            (mesg.x + mesg.w * 0.5, 25.0),
+            (counter.x + counter.w * 0.5, 25.0),
+        ] {
+            assert_eq!(hit_test(&layout, x, y), Hit::Header, "at {x},{y}");
+        }
+        // The input box between chip and mesg still hits as input.
+        assert_eq!(hit_test(&layout, 300.0, 25.0), Hit::Input);
+    }
+
+    #[test]
+    fn header_without_tabs_places_counter_then_mesg_at_trailing_edge() {
+        let mut params = header_params();
+        params.prompt_width = None;
+        params.tab_widths = NO_TABS;
+        params.mesg_width = Some(80.0);
+        params.counter_width = Some(40.0);
+        let layout = FrameLayout::build(params);
+        assert!(layout.tabs.is_empty());
+        let mesg = layout.mesg.unwrap();
+        let counter = layout.counter.unwrap();
+        assert!(close_f32(counter.right(), 790.0));
+        assert!(close_f32(mesg.right(), 744.0));
+        assert!(close_f32(mesg.right(), counter.x - 6.0));
+        assert!(close_f32(layout.input.right(), mesg.x - 6.0));
+
+        // Counter off: mesg hugs the trailing edge.
+        let mut params = header_params();
+        params.prompt_width = None;
+        params.tab_widths = NO_TABS;
+        params.mesg_width = Some(80.0);
+        let layout = FrameLayout::build(params);
+        assert!(layout.counter.is_none());
+        let mesg = layout.mesg.unwrap();
+        assert!(close_f32(mesg.right(), 790.0));
+        assert!(close_f32(layout.input.right(), mesg.x - 6.0));
+
+        // Mesg off: counter hugs the trailing edge.
+        let mut params = header_params();
+        params.prompt_width = None;
+        params.tab_widths = NO_TABS;
+        params.counter_width = Some(40.0);
+        let layout = FrameLayout::build(params);
+        assert!(layout.mesg.is_none());
+        let counter = layout.counter.unwrap();
+        assert!(close_f32(counter.right(), 790.0));
+        assert!(close_f32(layout.input.right(), counter.x - 6.0));
+    }
+
+    #[test]
+    fn header_narrow_mesg_truncates_or_omits_deterministically() {
+        let mut params = header_params();
+        params.buffer_w = 120.0;
+        params.prompt_width = Some(40.0);
+        params.tab_widths = &[20.0, 20.0];
+        params.chip_width = Some(30.0);
+        params.mesg_width = Some(80.0);
+        params.counter_width = Some(40.0);
+        let layout = FrameLayout::build(params);
+        assert!(layout.tabs.is_empty());
+        let chip = layout.scope_chip.unwrap();
+        assert!(close_f32(chip.x, 54.5));
+        assert!(close_f32(layout.input.x, 89.0));
+        // Counter would cross the input start, so it is omitted.
+        assert!(layout.counter.is_none());
+        // Mesg is truncated to the space left before the input.
+        let mesg = layout.mesg.unwrap();
+        assert!(close_f32(mesg.w, 15.0));
+        assert!(close_f32(mesg.x, 95.0));
+        assert!(layout.input.w >= 0.0);
+        assert!(layout.input.right() >= layout.input.x);
+        for rect in [layout.header, layout.input, chip, mesg] {
+            assert!(rect.w >= 0.0 && rect.h >= 0.0, "{rect:?}");
+        }
+        assert_eq!(hit_test(&layout, 90.0, 25.0), Hit::Header);
+
+        // Even narrower: mesg omitted, input collapses to zero width.
+        let mut params = header_params();
+        params.buffer_w = 70.0;
+        params.prompt_width = Some(40.0);
+        params.tab_widths = NO_TABS;
+        params.mesg_width = Some(80.0);
+        params.counter_width = Some(40.0);
+        let layout = FrameLayout::build(params);
+        assert!(layout.counter.is_none());
+        assert!(layout.mesg.is_none());
+        assert!(layout.input.w >= 0.0);
+        assert!(layout.input.right() >= layout.input.x);
+    }
+
+    #[test]
+    fn header_rtl_mirrors_mesg_counter_chip_and_tabs() {
+        let mut params = header_params();
+        params.mesg_width = Some(80.0);
+        params.counter_width = Some(40.0);
+        params.chip_width = Some(50.0);
+        let ltr = FrameLayout::build(params.clone());
+        params.rtl = true;
+        let rtl = FrameLayout::build(params);
+        let mirror = |rect: Rect| (800.0 - rect.x - rect.w, rect.y, rect.w, rect.h);
+        let check = |rtl_rect: Rect, ltr_rect: Rect, name: &str| {
+            let (x, y, w, h) = mirror(ltr_rect);
+            assert!(
+                close_f32(rtl_rect.x, x)
+                    && close_f32(rtl_rect.y, y)
+                    && close_f32(rtl_rect.w, w)
+                    && close_f32(rtl_rect.h, h),
+                "{name}: expected ({x},{y},{w},{h}), got {rtl_rect:?}"
+            );
+        };
+        check(rtl.input, ltr.input, "input");
+        check(rtl.mesg.unwrap(), ltr.mesg.unwrap(), "mesg");
+        check(rtl.counter.unwrap(), ltr.counter.unwrap(), "counter");
+        check(rtl.scope_chip.unwrap(), ltr.scope_chip.unwrap(), "chip");
+        assert_eq!(rtl.tabs.len(), ltr.tabs.len());
+        for (index, (r, l)) in rtl.tabs.iter().zip(ltr.tabs.iter()).enumerate() {
+            check(*r, *l, &format!("tab {index}"));
+        }
+        // Row geometry stays unmirrored in the header-mirroring test.
+        assert_eq!(rtl.row_rect(0), ltr.row_rect(0));
+        // Hits on the mirrored elements are non-interactive header hits.
+        let mesg = rtl.mesg.unwrap();
+        let counter = rtl.counter.unwrap();
+        let chip = rtl.scope_chip.unwrap();
+        for (x, y) in [
+            (mesg.x + mesg.w * 0.5, 25.0),
+            (counter.x + counter.w * 0.5, 25.0),
+            (chip.x + chip.w * 0.5, 25.0),
+        ] {
+            assert_eq!(hit_test(&rtl, x, y), Hit::Header, "at {x},{y}");
+        }
+        // The input sits between the trailing elements and the chip.
+        assert!(rtl.input.x < chip.x);
+        assert!(rtl.input.w > 0.0);
     }
 }

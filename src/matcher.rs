@@ -3,6 +3,8 @@
 use regex_lite::RegexBuilder;
 use serde::Deserialize;
 
+use crate::entry::ModeId;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 #[derive(Default)]
@@ -476,6 +478,84 @@ impl QueryMatcher {
     }
 }
 
+/// Map a combi prefix token or `[combi.caps]` key to its origin mode.
+/// Case-insensitive; returns None for unknown tokens (callers leave the text literal).
+pub fn combi_mode_token(token: &str) -> Option<ModeId> {
+    match token.to_ascii_lowercase().as_str() {
+        "dr" | "drun" => Some(ModeId::Drun),
+        "run" => Some(ModeId::Run),
+        "img" | "images" | "wallpaper" => Some(ModeId::Images),
+        "win" | "window" => Some(ModeId::Window),
+        "ssh" => Some(ModeId::Ssh),
+        "files" | "fb" | "filebrowser" => Some(ModeId::Filebrowser),
+        _ => None,
+    }
+}
+
+/// Result of parsing a combi query: `mode` is Some when a valid prefix was
+/// consumed, `query` is the remainder matched against entry text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CombiQuery {
+    pub mode: Option<ModeId>,
+    pub query: String,
+}
+
+/// Parse an optional combi scope prefix from the raw input query.
+///
+/// Grammar (frozen): optional leading ASCII spaces, a token of ASCII word
+/// characters (`alnum`, `_`, `-`), then either the end of the query or an ASCII
+/// space. Only known tokens are prefixes; anything else leaves the whole input
+/// literal (so `dr>foo` and `dr\>foo` are literal queries). In the remainder,
+/// `\>` unescapes to `>`; no other backslash is special. Leading spaces after
+/// the token are stripped.
+pub fn parse_combi_query(input: &str) -> CombiQuery {
+    let literal = CombiQuery {
+        mode: None,
+        query: input.to_string(),
+    };
+    let chars: Vec<(usize, char)> = input.char_indices().collect();
+    let mut pos = 0usize;
+    while pos < chars.len() && chars[pos].1 == ' ' {
+        pos += 1;
+    }
+    let token_start = pos;
+    while pos < chars.len()
+        && (chars[pos].1.is_ascii_alphanumeric() || chars[pos].1 == '_' || chars[pos].1 == '-')
+    {
+        pos += 1;
+    }
+    if pos == token_start {
+        return literal;
+    }
+    let token: String = chars[token_start..pos].iter().map(|(_, c)| *c).collect();
+    if pos < chars.len() && chars[pos].1 != ' ' {
+        return literal;
+    }
+    let Some(mode) = combi_mode_token(&token) else {
+        return literal;
+    };
+    let rest_start = if pos < chars.len() {
+        chars[pos].0
+    } else {
+        input.len()
+    };
+    let remainder = input[rest_start..].trim_start_matches(' ');
+    let mut query = String::with_capacity(remainder.len());
+    let mut iter = remainder.chars().peekable();
+    while let Some(ch) = iter.next() {
+        if ch == '\\' && iter.peek() == Some(&'>') {
+            query.push('>');
+            iter.next();
+        } else {
+            query.push(ch);
+        }
+    }
+    CombiQuery {
+        mode: Some(mode),
+        query,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -710,5 +790,82 @@ mod tests {
             m.find("a\u{200B}b\u{202E}c").unwrap().positions,
             vec![0, 2, 4]
         );
+    }
+
+    #[test]
+    fn combi_mode_token_table() {
+        for (token, mode) in [
+            ("dr", Some(ModeId::Drun)),
+            ("drun", Some(ModeId::Drun)),
+            ("DR", Some(ModeId::Drun)),
+            ("Drun", Some(ModeId::Drun)),
+            ("run", Some(ModeId::Run)),
+            ("RUN", Some(ModeId::Run)),
+            ("img", Some(ModeId::Images)),
+            ("images", Some(ModeId::Images)),
+            ("wallpaper", Some(ModeId::Images)),
+            ("win", Some(ModeId::Window)),
+            ("window", Some(ModeId::Window)),
+            ("ssh", Some(ModeId::Ssh)),
+            ("files", Some(ModeId::Filebrowser)),
+            ("fb", Some(ModeId::Filebrowser)),
+            ("filebrowser", Some(ModeId::Filebrowser)),
+            ("", None),
+            ("zz", None),
+            ("drun2", None),
+            ("combi", None),
+            ("dmenu", None),
+            ("script", None),
+            ("history", None),
+        ] {
+            assert_eq!(combi_mode_token(token), mode, "token {token:?}");
+        }
+    }
+
+    #[test]
+    fn combi_prefix_parse_table() {
+        let cases: &[(&str, Option<ModeId>, &str)] = &[
+            ("dr foo", Some(ModeId::Drun), "foo"),
+            ("  DR   foo", Some(ModeId::Drun), "foo"),
+            ("drun", Some(ModeId::Drun), ""),
+            ("drun ", Some(ModeId::Drun), ""),
+            ("run true", Some(ModeId::Run), "true"),
+            ("img x", Some(ModeId::Images), "x"),
+            ("images x", Some(ModeId::Images), "x"),
+            ("wallpaper x", Some(ModeId::Images), "x"),
+            ("win x", Some(ModeId::Window), "x"),
+            ("window x", Some(ModeId::Window), "x"),
+            ("ssh beta", Some(ModeId::Ssh), "beta"),
+            ("files x", Some(ModeId::Filebrowser), "x"),
+            ("fb x", Some(ModeId::Filebrowser), "x"),
+            ("filebrowser x", Some(ModeId::Filebrowser), "x"),
+            ("dr>foo", None, "dr>foo"),
+            ("dr\\>foo", None, "dr\\>foo"),
+            ("dr >foo", Some(ModeId::Drun), ">foo"),
+            ("dr \\>foo", Some(ModeId::Drun), ">foo"),
+            ("dr \\>", Some(ModeId::Drun), ">"),
+            ("dr \\\\>x", Some(ModeId::Drun), "\\>x"),
+            ("zz foo", None, "zz foo"),
+            ("foo", None, "foo"),
+            ("", None, ""),
+            ("   ", None, "   "),
+            ("dr-foo x", None, "dr-foo x"),
+            ("dr:foo", None, "dr:foo"),
+            ("dr:foo", None, "dr:foo"),
+            ("dr :foo", Some(ModeId::Drun), ":foo"),
+            ("\\>foo", None, "\\>foo"),
+            ("  dr  >x", Some(ModeId::Drun), ">x"),
+            ("dr\tx", None, "dr\tx"),
+        ];
+        for (input, mode, query) in cases {
+            assert_eq!(
+                parse_combi_query(input),
+                CombiQuery {
+                    mode: *mode,
+                    query: query.to_string(),
+                },
+                "input {input:?}"
+            );
+        }
     }
 }

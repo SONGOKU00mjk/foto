@@ -181,10 +181,16 @@ backend = "auto"
 [combi]
 # Modes combined in the "combi" mode (drun, run, ssh, images, filebrowser;
 # wallpaper is accepted as an alias for images). Cannot include combi, dmenu,
-# script, or window.
+# script, or history. window is accepted but contributes no entries yet.
 modes = ["drun", "run", "images"]
 # Prefix entries with their source mode badge.
 badges = true
+# Optional per-mode caps: truncate each source's loaded entries before merging
+# and sorting. 0 (or an omitted key) means unlimited. Keys accept the combi
+# prefix aliases too (dr, img, win, files, fb); duplicate aliases are errors.
+[combi.caps]
+drun = 50
+run = 0
 
 [script]
 # External Rofi-style script mode ("--show script"). A string runs through

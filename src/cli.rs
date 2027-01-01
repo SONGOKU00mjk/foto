@@ -41,6 +41,22 @@ pub struct Cli {
     pub image_preview: bool,
     /// Sort mode override for image/filebrowser modes.
     pub sort: Option<String>,
+    /// `-selected-row N`: 0-based row index into the filtered list.
+    pub selected_row: Option<usize>,
+    /// `-hover-select`: turn on pointer hover selection (CLI overrides config).
+    pub hover_select: bool,
+    /// `-auto-select`: select a sole match while the query is non-empty.
+    pub auto_select: bool,
+    /// `-mesg STR`: message shown in the header.
+    pub mesg: Option<String>,
+    /// `-select TEXT`: preselect the row whose text equals TEXT.
+    pub select: Option<String>,
+    /// `-filter TEXT`: initial input query.
+    pub filter: Option<String>,
+    /// `-placeholder STR`: hint shown in the empty input.
+    pub placeholder: Option<String>,
+    /// `-counter`: show the matched/total counter in the header.
+    pub counter: bool,
     pub command: Command,
     pub help: bool,
     pub version: bool,
@@ -93,6 +109,18 @@ OPTIONS:
                                  Treat stdin as image paths and show thumbnails
     --sort <mode>, -sort <mode>   Sort images/files (name, name-desc, newest,
                                  oldest, largest, smallest, random)
+    --selected-row <n>, -selected-row <n>
+                                 Preselect row n of the filtered list (0-based)
+    --hover-select, -hover-select Move the selection with the pointer
+    --auto-select, -auto-select   Select the only match when filtering leaves one
+    --mesg <str>, -mesg <str>     Message shown in the header
+    --select <text>, -select <text>
+                                 Preselect the row whose text equals <text>
+    --filter <text>, -filter <text>
+                                 Start with <text> as the input query
+    --placeholder <str>, -placeholder <str>
+                                 Hint shown in the empty input
+    --counter, -counter           Show the match counter (matched/total)
     -h, --help                    Show this help
     -v, --version                 Show version
 ";
@@ -158,6 +186,16 @@ impl Cli {
                     | "-sort"
                     | "--format"
                     | "-format"
+                    | "--selected-row"
+                    | "-selected-row"
+                    | "--mesg"
+                    | "-mesg"
+                    | "--select"
+                    | "-select"
+                    | "--filter"
+                    | "-filter"
+                    | "--placeholder"
+                    | "-placeholder"
             );
             if value_flag {
                 let value = match inline_value {
@@ -210,6 +248,16 @@ impl Cli {
                             ));
                         }
                     },
+                    "--selected-row" | "-selected-row" => {
+                        let n: usize = value
+                            .parse()
+                            .map_err(|_| format!("invalid value for '{flag}': {value}"))?;
+                        cli.selected_row = Some(n);
+                    }
+                    "--mesg" | "-mesg" => cli.mesg = Some(value),
+                    "--select" | "-select" => cli.select = Some(value),
+                    "--filter" | "-filter" => cli.filter = Some(value),
+                    "--placeholder" | "-placeholder" => cli.placeholder = Some(value),
                     _ => unreachable!(),
                 }
                 i += 1;
@@ -231,6 +279,9 @@ impl Cli {
                     cli.only_match = true;
                 }
                 "--normalize-match" | "-normalize-match" => cli.normalize_match = true,
+                "--hover-select" | "-hover-select" => cli.hover_select = true,
+                "--auto-select" | "-auto-select" => cli.auto_select = true,
+                "--counter" | "-counter" => cli.counter = true,
                 "--help" | "-h" => cli.help = true,
                 "--version" | "-v" => cli.version = true,
                 "--clipboard-owner" => cli.clipboard_owner = true,
@@ -265,6 +316,14 @@ impl Cli {
                 || cli.accept_nth.is_some()
                 || cli.image_preview
                 || cli.sort.is_some()
+                || cli.selected_row.is_some()
+                || cli.hover_select
+                || cli.auto_select
+                || cli.mesg.is_some()
+                || cli.select.is_some()
+                || cli.filter.is_some()
+                || cli.placeholder.is_some()
+                || cli.counter
                 || cli.help
                 || cli.version
                 || matches!(
@@ -419,6 +478,19 @@ mod tests {
                 "--multi-select",
                 "--index",
                 "--password",
+                "--selected-row",
+                "2",
+                "--hover-select",
+                "--auto-select",
+                "--mesg",
+                "Hello",
+                "--select",
+                "beta",
+                "--filter",
+                "al",
+                "--placeholder",
+                "type here",
+                "--counter",
             ]
             .iter()
             .map(|s| s.to_string()),
@@ -445,6 +517,19 @@ mod tests {
                 "i",
                 "-index",
                 "-password",
+                "-selected-row",
+                "2",
+                "-hover-select",
+                "-auto-select",
+                "-mesg",
+                "Hello",
+                "-select",
+                "beta",
+                "-filter",
+                "al",
+                "-placeholder",
+                "type here",
+                "-counter",
             ]
             .iter()
             .map(|s| s.to_string()),
@@ -453,6 +538,12 @@ mod tests {
         assert_eq!(fuzzel, rofi);
         assert!(rofi.dmenu && rofi.ignore_case && rofi.multi_select);
         assert!(rofi.index && rofi.password);
+        assert_eq!(rofi.selected_row, Some(2));
+        assert!(rofi.hover_select && rofi.auto_select && rofi.counter);
+        assert_eq!(rofi.mesg.as_deref(), Some("Hello"));
+        assert_eq!(rofi.select.as_deref(), Some("beta"));
+        assert_eq!(rofi.filter.as_deref(), Some("al"));
+        assert_eq!(rofi.placeholder.as_deref(), Some("type here"));
         assert_eq!(rofi.prompt.as_deref(), Some("Pick"));
         assert_eq!(rofi.lines, Some(5));
         assert_eq!(rofi.width.as_deref(), Some("50%"));
@@ -544,6 +635,184 @@ mod tests {
                 paths: vec![PathBuf::from("--weird-name")]
             }
         );
+    }
+
+    #[test]
+    fn parses_parity_flags_in_both_styles() {
+        // Defaults: every new flag is off/absent.
+        let defaults = Cli::parse_from(Vec::<String>::new()).unwrap();
+        assert_eq!(defaults.selected_row, None);
+        assert!(!defaults.hover_select);
+        assert!(!defaults.auto_select);
+        assert_eq!(defaults.mesg, None);
+        assert_eq!(defaults.select, None);
+        assert_eq!(defaults.filter, None);
+        assert_eq!(defaults.placeholder, None);
+        assert!(!defaults.counter);
+
+        // Single-dash and double-dash forms produce the same Cli.
+        let long = Cli::parse_from(
+            [
+                "--selected-row=2",
+                "--hover-select",
+                "--auto-select",
+                "--mesg=hi",
+                "--select=beta",
+                "--filter=al",
+                "--placeholder=type",
+                "--counter",
+            ]
+            .map(|s| s.to_string()),
+        )
+        .unwrap();
+        let short = Cli::parse_from(
+            [
+                "-selected-row=2",
+                "-hover-select",
+                "-auto-select",
+                "-mesg=hi",
+                "-select=beta",
+                "-filter=al",
+                "-placeholder=type",
+                "-counter",
+            ]
+            .map(|s| s.to_string()),
+        )
+        .unwrap();
+        assert_eq!(long, short);
+        let spaced = Cli::parse_from(
+            [
+                "-selected-row",
+                "2",
+                "-mesg",
+                "hi",
+                "-select",
+                "beta",
+                "-filter",
+                "al",
+                "-placeholder",
+                "type",
+                "-hover-select",
+                "-auto-select",
+                "-counter",
+            ]
+            .map(|s| s.to_string()),
+        )
+        .unwrap();
+        assert_eq!(long, spaced);
+        assert_eq!(long.selected_row, Some(2));
+        assert!(long.hover_select && long.auto_select && long.counter);
+        assert_eq!(long.mesg.as_deref(), Some("hi"));
+        assert_eq!(long.select.as_deref(), Some("beta"));
+        assert_eq!(long.filter.as_deref(), Some("al"));
+        assert_eq!(long.placeholder.as_deref(), Some("type"));
+
+        // Value flags take a following option-shaped value literally.
+        let negative = Cli::parse_from(["-mesg", "-x"].map(|s| s.to_string())).unwrap();
+        assert_eq!(negative.mesg.as_deref(), Some("-x"));
+        let empty = Cli::parse_from(["--filter=", "--mesg="].map(|s| s.to_string())).unwrap();
+        assert_eq!(empty.filter.as_deref(), Some(""));
+        assert_eq!(empty.mesg.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn rejects_missing_values_and_bad_numbers() {
+        for flag in [
+            "--selected-row",
+            "-selected-row",
+            "--mesg",
+            "-mesg",
+            "--select",
+            "-select",
+            "--filter",
+            "-filter",
+            "--placeholder",
+            "-placeholder",
+        ] {
+            let err = Cli::parse_from([flag].map(|s| s.to_string())).unwrap_err();
+            assert_eq!(err, format!("option '{flag}' requires a value"), "{flag}");
+        }
+        for (flag, value) in [
+            ("--selected-row", "abc"),
+            ("-selected-row", "-1"),
+            ("--selected-row", "1.5"),
+            ("-selected-row", ""),
+        ] {
+            let err = Cli::parse_from([flag, value].map(|s| s.to_string())).unwrap_err();
+            assert_eq!(err, format!("invalid value for '{flag}': {value}"));
+        }
+        for (flag, value) in [
+            ("--counter", "true"),
+            ("-counter", "1"),
+            ("--hover-select", "x"),
+            ("-hover-select", "true"),
+            ("--auto-select", "x"),
+            ("-auto-select", "x"),
+        ] {
+            let arg = format!("{flag}={value}");
+            let err = Cli::parse_from([arg].map(|s| s.to_string())).unwrap_err();
+            assert_eq!(err, format!("option '{flag}' does not take a value"));
+        }
+    }
+
+    #[test]
+    fn new_flags_are_documented_in_help() {
+        for flag in [
+            "selected-row",
+            "hover-select",
+            "auto-select",
+            "mesg",
+            "select",
+            "filter",
+            "placeholder",
+            "counter",
+        ] {
+            assert!(
+                HELP.contains(&format!("-{flag}")),
+                "HELP is missing -{flag}"
+            );
+            assert!(
+                HELP.contains(&format!("--{flag}")),
+                "HELP is missing --{flag}"
+            );
+        }
+    }
+
+    #[test]
+    fn docs_compatibility_lists_every_cli_flag() {
+        let compat = include_str!("../docs/COMPATIBILITY.md");
+        for flag in [
+            "selected-row",
+            "hover-select",
+            "auto-select",
+            "mesg",
+            "select",
+            "filter",
+            "placeholder",
+            "counter",
+        ] {
+            assert!(
+                compat.contains(&format!("-{flag}")),
+                "COMPATIBILITY.md is missing -{flag}"
+            );
+            assert!(
+                compat.contains(&format!("--{flag}")),
+                "COMPATIBILITY.md is missing --{flag}"
+            );
+        }
+        for out_of_scope in [
+            "-theme-str",
+            "-dump-theme",
+            "-dump-config",
+            "--dmenu0",
+            "--with-nth",
+            "--no-sort",
+        ] {
+            assert!(
+                compat.contains(out_of_scope),
+                "COMPATIBILITY.md is missing out-of-scope flag {out_of_scope}"
+            );
+        }
     }
 
     fn wallpaper_temp_root(name: &str) -> PathBuf {

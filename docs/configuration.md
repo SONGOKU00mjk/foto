@@ -87,6 +87,8 @@ For a single run, settings are layered in this order (later wins):
 4. Per-mode overrides in `[modes.<name>]`.
 5. Command-line layout flags: `--width`, `--anchor`, `--lines`, `--prompt`.
 
+The Rofi/Fuzzel parity flags are CLI-only: `--selected-row`, `--hover-select`, `--auto-select`, `--mesg`, `--select`, `--filter`, `--placeholder`, and `--counter` (see [Compatibility](COMPATIBILITY.md#flags) for semantics). `--hover-select` turns on `[mouse] hover_select` for the run (it is ORed with the config value and never turns it off).
+
 `--theme` beats `theme_rasi`; `--config` beats discovery; an explicit `--show`/subcommand mode beats `default_mode`. A config file is parsed and validated before the theme and CLI flags are applied.
 
 The browser modes `images` and `filebrowser` have browser-friendly defaults that apply when the corresponding field was not set explicitly in `[layout]`, by the theme (where mapped), or in `[modes.<name>]`:
@@ -198,7 +200,7 @@ Image discovery skips hidden entries, deduplicates files reached through symlink
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `hover_select` | bool | `false` | Move the selection to the row under the pointer as it moves over selectable rows (outside inspect). When `false`, hover only highlights the row and does not change the selection. |
+| `hover_select` | bool | `false` | Move the selection to the row under the pointer as it moves over selectable rows (outside inspect). When `false`, hover only highlights the row and does not change the selection. `--hover-select` / `-hover-select` turns this on for a run. |
 | `double_click_ms` | integer 100–2000 | `400` | Maximum delay between two clicks on the same selectable row for the second click to accept it, like `Enter`. Clicks on different rows or after the window start a new click sequence. Out-of-range values are clamped. |
 | `wheel_rows` | integer 1–50 | `3` | List rows scrolled per wheel notch in list views (`list`, `list-split`). The wheel scrolls the viewport rather than moving the selection by itself; if the selected row scrolls out of view, the selection moves to the nearest visible selectable row. Out-of-range values are clamped. |
 | `wheel_grid_rows` | integer 1–50 | `1` | Grid rows scrolled per wheel notch in grid views (`grid`, `grid-split`); one grid row is one grid column's worth of cells, i.e. `columns` entries. Out-of-range values are clamped. |
@@ -243,8 +245,47 @@ Placeholders for `command` and `[custom]` commands: `{path}` (canonical path; sh
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `modes` | list of mode names | `["drun", "run", "images"]` | Modes searched together. Cannot include `combi`, `dmenu`, `script`, `window`, or `history`; must not be empty. `wallpaper` is accepted as an alias for `images`. |
+| `modes` | list of mode names | `["drun", "run", "images"]` | Modes searched together. Cannot include `combi`, `dmenu`, `script`, or `history`; must not be empty. `window` is accepted but contributes no entries yet (toplevels are only collected in the standalone `window` mode). `wallpaper` is accepted as an alias for `images`. |
 | `badges` | bool | `true` | Prefix each result with its source mode badge. |
+| `caps` | table of mode name/alias → integer ≥ 0 | `{}` (unlimited) | Maximum entries loaded from each source mode. `0` or an absent key means unlimited. Each source's loaded order is truncated **before** merging and sorting, so a cap can drop an entry that would otherwise rank high. Keys accept the same names and aliases as the combi prefixes (`drun`, `run`, `images`/`wallpaper`/`img`, `window`/`win`, `ssh`, `filebrowser`/`files`/`fb`); unknown modes, negative/non-integer values, and two keys for the same mode are configuration errors naming the key. |
+
+```toml
+[combi]
+modes = ["drun", "run", "ssh", "images", "filebrowser"]
+badges = true
+
+[combi.caps]
+drun = 50
+run = 0        # unlimited
+```
+
+```kdl
+combi {
+    modes "drun" "run" "ssh" "images" "filebrowser"
+    badges true
+    caps {
+        drun 50
+        run 0
+    }
+}
+```
+
+### Combi scope prefixes
+
+Only in `combi` mode, the query may begin with optional spaces, a scope token, and optional spaces; the rest of the query is matched against entries from that source mode only. Tokens are case-insensitive and must end at whitespace or the end of the query:
+
+| Token | Source mode |
+| --- | --- |
+| `dr`, `drun` | `drun` |
+| `run` | `run` |
+| `img`, `images`, `wallpaper` | `images` |
+| `win`, `window` | `window` |
+| `ssh` | `ssh` |
+| `files`, `fb`, `filebrowser` | `filebrowser` |
+
+`dr >foo` scopes to `drun` and searches `>foo`; `dr>foo` is literal text (no prefix) because `>` is not whitespace. A backslash before `>` makes it literal: `dr\>foo` is a literal query, while after a scope prefix `\>` in the remainder unescapes to `>` (`dr \>foo` searches `>foo`). Unknown words are literal query text.
+
+While a prefix is active, a read-only chip such as `[drun]` is drawn in the header after the prompt. Removing the prefix, clearing the input, or switching to another mode clears it (returning to a cached combi tab with the prefix still in its preserved query re-shows it). Source badges and entry actions are unchanged.
 
 Each combi entry keeps its original action: a run entry launches in a terminal on `accept-terminal`, an image applies a wallpaper, a directory from a filebrowser combi entry switches to `filebrowser` at that directory. Tab switching caches each mode's state.
 
@@ -476,7 +517,9 @@ Then `foto` opens the image browser, while `foto wallpaper /path/to/file.png` st
 
 - Unknown action names in `[keybindings]` and invalid chords fail at load time with the key name.
 - Unknown modes in `default_mode`, `general.modes`, and `combi.modes` fail with the accepted list.
-- `combi.modes` cannot contain `combi`, `dmenu`, `script`, `window`, or `history`. Selecting `history` while `[history] enabled = false` fails with a clear error.
+- `combi.modes` cannot contain `combi`, `dmenu`, `script`, or `history`. Selecting `history` while `[history] enabled = false` fails with a clear error.
+- `[combi.caps]` keys must be mode names or aliases (`drun`, `run`, `images`/`wallpaper`/`img`, `window`/`win`, `ssh`, `filebrowser`/`files`/`fb`). Unknown keys, negative or non-integer values, and two keys that resolve to the same mode fail at load time naming the key (for example `combi.caps.dr: duplicate cap for mode 'drun'`); KDL caps take one bare integer per entry.
+- Out-of-scope Rofi flags (`-theme-str`, `-dump-theme`, `-dump-config`, `--dmenu0`, `--with-nth`, `--no-sort`) are rejected as unknown options; see the [compatibility reference](COMPATIBILITY.md#flags).
 - `[history] max_entries` is clamped to 10–1000 (0 restores 100); `enabled` and `recents` must be booleans.
 - `images.columns` must be 1–16, `max_depth` ≤ 64, `cache_ttl_days` ≥ 1, `bucket` 64–4096, `preview_bucket` 64–8192.
 - `wallpaper.color` must be 6 or 8 hex digits; `wallpaper.mode` must be `fill`, `fit`, `stretch`, `center`, or `tile`; `wait_ms` ≤ 5000; `transition_fps` 1–240; `transition_step` ≤ 255; `transition_duration` in (0, 60].

@@ -113,9 +113,16 @@ wallpaper {
 
 combi {
     // drun, run, ssh, images, filebrowser (wallpaper aliases images);
-    // combi, dmenu, script, window, and history are not allowed here.
+    // combi, dmenu, script, and history are not allowed here. window is
+    // accepted but contributes no entries yet.
     modes "drun" "run" "images"
     badges true
+    // Optional per-mode caps: truncate each source's loaded entries before
+    // merging and sorting; 0 means unlimited.
+    caps {
+        drun 50
+        run 0
+    }
 }
 
 // script {
