@@ -24,8 +24,11 @@ codec-avif = ["image/avif-native"]
 codec-jxl = ["dep:jxl-oxide"]
 config-kdl = []
 rasi = []
+# Arabic/RTL shaping (rustybuzz + unicode-bidi). core stays lean without it;
+# `full` includes it. `rtl` is also a direct feature for focused testing.
+rtl = ["dep:rustybuzz", "dep:unicode-bidi", "dep:unicode-script"]
 svg-text = ["resvg/text", "resvg/system-fonts"]
-full = ["codec-avif", "codec-jxl", "config-kdl", "rasi", "svg-text"]
+full = ["codec-avif", "codec-jxl", "config-kdl", "rasi", "rtl", "svg-text"]
 
 [dependencies]
 calloop = "=0.14.5"
@@ -40,12 +43,16 @@ jxl-oxide = { version = "=0.12.6", optional = true, default-features = false, fe
 libc = "=0.2.182"
 memmap2 = "=0.9.11"
 regex-lite = "=0.1.9"
+# RTL/Arabic shaping; gated behind the `rtl` feature (included in `full`).
+rustybuzz = { version = "=0.20.1", optional = true }
 # SVG text shaping and embedded raster images are optional upstream features;
 # core keeps vector SVG lean, `svg-text` (included in `full`) restores them.
 resvg = { version = "=0.45.1", default-features = false }
 serde = { version = "=1.0.228", features = ["derive"] }
 tiny-skia = "=0.11.4"
 toml = "=0.8.23"
+unicode-bidi = { version = "=0.3.18", optional = true }
+unicode-script = { version = "=0.5.9", optional = true }
 wayland-client = "=0.31.15"
 wayland-protocols = { version = "=0.32.13", features = ["client", "unstable", "staging"] }
 wayland-protocols-wlr = { version = "=0.3.12", features = ["client"] }

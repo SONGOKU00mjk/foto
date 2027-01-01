@@ -118,6 +118,7 @@ fn build_settings(config: &Config, cli: &Cli, layout: &Layout, prompt: String) -
         } else {
             config.case_mode
         },
+        normalize_match: cli.normalize_match,
         keymap: config.keymap.clone(),
         multi_select: cli.multi_select,
         only_match: cli.only_match,

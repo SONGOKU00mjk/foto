@@ -182,6 +182,73 @@ pub(crate) fn fill_pixel_rect(pm: &mut PixmapMut, x: f32, y: f32, w: f32, h: f32
     }
 }
 
+/// Key of the static panel background (everything painted before any content).
+/// The renderer rebuilds the cached background whenever any input changes, so
+/// direct field mutation by tests or callers can never leave a stale cache.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PanelBackgroundKey {
+    colors: Colors,
+    background_opacity_bits: u32,
+    border_width_bits: u32,
+    border_radius_bits: u32,
+    buffer_w: u32,
+    buffer_h: u32,
+}
+
+/// Cached full-frame background (transparent clear + panel fill + border).
+/// Rendering starts by blitting these bytes into the framebuffer, which
+/// reproduces the previous per-frame paint commands bit for bit.
+struct PanelBackground {
+    key: PanelBackgroundKey,
+    data: Vec<u8>,
+}
+
+/// Paint the empty panel background: transparent clear, rounded panel fill and
+/// inner border. Kept as one function so the cached background and the
+/// uncached fallback always produce identical pixels.
+fn paint_panel_background(
+    pm: &mut PixmapMut,
+    colors: &Colors,
+    bw: f32,
+    bh: f32,
+    radius: f32,
+    border_width: f32,
+    background_opacity: f32,
+) {
+    pm.fill(SkColor::TRANSPARENT);
+    fill_round_rect(
+        pm,
+        0.0,
+        0.0,
+        bw,
+        bh,
+        radius,
+        sk_color(colors.background.with_opacity(background_opacity)),
+    );
+    if border_width > 0.0 && radius >= 0.0 {
+        let inset = (border_width / 2.0).min(bw / 2.0).min(bh / 2.0);
+        if let Some(path) = rounded_rect_path(
+            inset,
+            inset,
+            bw - inset * 2.0,
+            bh - inset * 2.0,
+            (radius - inset).max(0.0),
+        ) {
+            let stroke = Stroke {
+                width: border_width,
+                ..Stroke::default()
+            };
+            pm.stroke_path(
+                &path,
+                &solid_paint(sk_color(colors.border)),
+                &stroke,
+                Transform::identity(),
+                None,
+            );
+        }
+    }
+}
+
 pub struct Renderer {
     pub text: TextRenderer,
     pub colors: Colors,
@@ -200,6 +267,7 @@ pub struct Renderer {
     pub buffer_w: u32,
     pub buffer_h: u32,
     pub pixmap: Pixmap,
+    panel_background: Option<PanelBackground>,
 }
 
 impl Renderer {
@@ -234,11 +302,11 @@ impl Renderer {
             buffer_w,
             buffer_h,
             pixmap,
+            panel_background: None,
         })
     }
 
     pub fn render(&mut self, app: &App, media: Option<&MediaView>) {
-        self.pixmap.fill(SkColor::TRANSPARENT);
         let colors = self.colors;
         let scale = self.scale;
         let bw = self.buffer_w as f32;
@@ -248,42 +316,66 @@ impl Renderer {
         let row_height = self.row_height;
         let radius = self.border_radius.min(bw.min(bh) / 2.0);
 
-        let mut pm = self.pixmap.as_mut();
-
-        // Panel background.
-        fill_round_rect(
-            &mut pm,
-            0.0,
-            0.0,
-            bw,
-            bh,
-            radius,
-            sk_color(colors.background.with_opacity(self.background_opacity)),
-        );
-
-        // Border, drawn entirely inside the surface.
-        if self.border_width > 0.0 && radius >= 0.0 {
-            let inset = (self.border_width / 2.0).min(bw / 2.0).min(bh / 2.0);
-            if let Some(path) = rounded_rect_path(
-                inset,
-                inset,
-                bw - inset * 2.0,
-                bh - inset * 2.0,
-                (radius - inset).max(0.0),
-            ) {
-                let stroke = Stroke {
-                    width: self.border_width,
-                    ..Stroke::default()
-                };
-                pm.stroke_path(
-                    &path,
-                    &solid_paint(sk_color(colors.border)),
-                    &stroke,
-                    Transform::identity(),
-                    None,
+        // The panel background (transparent clear, rounded panel fill and inner
+        // border) only depends on the renderer's immutable configuration, so
+        // paint it once and memcpy the cached bytes into the framebuffer on
+        // later frames. The key is recomputed every frame so direct field
+        // writes still invalidate the cache.
+        let key = PanelBackgroundKey {
+            colors,
+            background_opacity_bits: self.background_opacity.to_bits(),
+            border_width_bits: self.border_width.to_bits(),
+            border_radius_bits: self.border_radius.to_bits(),
+            buffer_w: self.buffer_w,
+            buffer_h: self.buffer_h,
+        };
+        let framebuffer_matches =
+            self.pixmap.width() == self.buffer_w && self.pixmap.height() == self.buffer_h;
+        let mut reused = false;
+        if framebuffer_matches {
+            if let Some(bg) = &self.panel_background {
+                if bg.key == key && bg.data.len() == self.pixmap.data().len() {
+                    self.pixmap.data_mut().copy_from_slice(&bg.data);
+                    reused = true;
+                }
+            }
+        }
+        if !reused {
+            self.panel_background = None;
+            if framebuffer_matches {
+                if let Some(mut bg_pixmap) = Pixmap::new(self.buffer_w, self.buffer_h) {
+                    paint_panel_background(
+                        &mut bg_pixmap.as_mut(),
+                        &colors,
+                        bw,
+                        bh,
+                        radius,
+                        self.border_width,
+                        self.background_opacity,
+                    );
+                    let data = bg_pixmap.take();
+                    self.pixmap.data_mut().copy_from_slice(&data);
+                    self.panel_background = Some(PanelBackground { key, data });
+                    reused = true;
+                }
+            }
+            if !reused {
+                // Either the framebuffer was replaced externally or the cache
+                // allocation failed; paint the background directly.
+                let mut pm = self.pixmap.as_mut();
+                paint_panel_background(
+                    &mut pm,
+                    &colors,
+                    bw,
+                    bh,
+                    radius,
+                    self.border_width,
+                    self.background_opacity,
                 );
             }
         }
+
+        let mut pm = self.pixmap.as_mut();
 
         let ascent = self.text.ascent();
         let descent = self.text.descent();
@@ -600,5 +692,95 @@ mod tests {
         assert!(!path.is_empty());
         let square = rounded_rect_path(0.0, 0.0, 10.0, 10.0, 0.0).unwrap();
         assert!(!square.is_empty());
+    }
+
+    fn cached_renderer(colors: &Colors, layout: &Layout) -> Option<Renderer> {
+        let font = crate::text::load_font("monospace").ok()?;
+        let geo = compute_geometry(layout, 960.0, 1080.0);
+        Renderer::new(font, layout, colors, &geo, 1.0, ImageLayout::default()).ok()
+    }
+
+    #[test]
+    fn cached_panel_background_matches_uncached_render() {
+        let app = crate::app::App::new(
+            crate::entry::ModeId::Dmenu,
+            vec![crate::entry::Entry::simple(
+                "alpha",
+                crate::entry::ModeId::Dmenu,
+            )],
+            crate::app::Settings::default(),
+        );
+        let layout = Layout::default();
+        let colors = Colors::default();
+        let Some(mut renderer) = cached_renderer(&colors, &layout) else {
+            return;
+        };
+
+        // First render paints and caches the background.
+        renderer.render(&app, None);
+        let first = renderer.pixmap.data().to_vec();
+
+        // A second render must reproduce the first byte for byte.
+        renderer.render(&app, None);
+        assert_eq!(renderer.pixmap.data(), first.as_slice());
+
+        // Rendering with the cache bypassed must match the cached frames.
+        renderer.panel_background = None;
+        renderer.render(&app, None);
+        assert_eq!(renderer.pixmap.data(), first.as_slice());
+        assert!(renderer.panel_background.is_some());
+
+        // Changing a panel field must invalidate and repaint identically to a
+        // fresh renderer with the new field value.
+        renderer.background_opacity = 0.4;
+        renderer.render(&app, None);
+        let translucent = renderer.pixmap.data().to_vec();
+        let layout = Layout {
+            background_opacity: 0.4,
+            ..Layout::default()
+        };
+        let Some(mut fresh) = cached_renderer(&colors, &layout) else {
+            return;
+        };
+        fresh.render(&app, None);
+        assert_eq!(fresh.pixmap.data(), translucent.as_slice());
+
+        // Transparent corners: opacity 0 must leave the rounded corners clear.
+        renderer.background_opacity = 0.0;
+        renderer.render(&app, None);
+        assert_eq!(&renderer.pixmap.data()[..4], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn cached_panel_background_handles_border_and_radius_variants() {
+        let app = crate::app::App::new(
+            crate::entry::ModeId::Dmenu,
+            Vec::new(),
+            crate::app::Settings::default(),
+        );
+        let colors = Colors {
+            background: crate::config::Color::rgba(0x40, 0x20, 0x10, 0xff),
+            border: crate::config::Color::rgba(0xaa, 0xbb, 0xcc, 0xff),
+            ..Colors::default()
+        };
+        for (border_width, border_radius) in [(0.0, 8.0), (2.0, 0.0), (3.0, 12.0)] {
+            let layout = Layout {
+                border_width,
+                border_radius,
+                ..Layout::default()
+            };
+            let Some(mut renderer) = cached_renderer(&colors, &layout) else {
+                return;
+            };
+            renderer.render(&app, None);
+            let cached = renderer.pixmap.data().to_vec();
+            renderer.panel_background = None;
+            renderer.render(&app, None);
+            assert_eq!(
+                renderer.pixmap.data(),
+                cached.as_slice(),
+                "border_width={border_width} border_radius={border_radius}"
+            );
+        }
     }
 }

@@ -34,6 +34,8 @@ pub struct Cli {
     pub index: bool,
     pub password: bool,
     pub only_match: bool,
+    /// Fold Unicode variants/diacritics while matching (fuzzy/prefix/exact).
+    pub normalize_match: bool,
     pub accept_nth: Option<usize>,
     /// Treat stdin as newline-delimited image paths (`--dmenu --image-preview`).
     pub image_preview: bool,
@@ -79,6 +81,10 @@ OPTIONS:
     --password, -password         Mask typed input
     --only-match, -only-match, --no-custom, -no-custom
                                  Only accept an actual matching entry
+    --normalize-match, -normalize-match
+                                 Fold Unicode variants and diacritics when
+                                 matching (fuzzy, prefix, exact); regex is
+                                 unaffected
     --accept-nth <n>, -accept-nth <n>
                                  Print the n-th whitespace-separated field
     --image-preview, -image-preview
@@ -222,6 +228,7 @@ impl Cli {
                 "--only-match" | "-only-match" | "-no-custom" | "--no-custom" => {
                     cli.only_match = true;
                 }
+                "--normalize-match" | "-normalize-match" => cli.normalize_match = true,
                 "--help" | "-h" => cli.help = true,
                 "--version" | "-v" => cli.version = true,
                 _ => return Err(format!("unknown option '{flag}'")),
@@ -474,6 +481,21 @@ mod tests {
             Cli::parse_from(["--dmenu", "--show", "drun"].iter().map(|s| s.to_string())).is_err()
         );
         assert!(Cli::parse_from(["wat"].iter().map(|s| s.to_string())).is_err());
+    }
+
+    #[test]
+    fn parses_normalize_match_in_both_flag_styles() {
+        let off = Cli::parse_from(Vec::<String>::new()).unwrap();
+        assert!(!off.normalize_match);
+        let rofi = Cli::parse_from(["-normalize-match"].iter().map(|s| s.to_string())).unwrap();
+        assert!(rofi.normalize_match);
+        let fuzzel = Cli::parse_from(["--normalize-match"].iter().map(|s| s.to_string())).unwrap();
+        assert!(fuzzel.normalize_match);
+        // Boolean flag: a value is rejected.
+        assert!(Cli::parse_from(["--normalize-match=true"].iter().map(|s| s.to_string())).is_err());
+        // Documented in HELP.
+        assert!(HELP.contains("-normalize-match"));
+        assert!(HELP.contains("--normalize-match"));
     }
 
     #[test]

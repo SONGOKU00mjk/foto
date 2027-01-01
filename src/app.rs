@@ -12,6 +12,8 @@ use std::path::PathBuf;
 pub struct Settings {
     pub matcher_mode: MatchMode,
     pub case_mode: CaseMode,
+    /// Fold Unicode variants/diacritics while matching (`-normalize-match`).
+    pub normalize_match: bool,
     pub keymap: KeyMap,
     pub multi_select: bool,
     pub only_match: bool,
@@ -27,6 +29,7 @@ impl Default for Settings {
         Settings {
             matcher_mode: MatchMode::Fuzzy,
             case_mode: CaseMode::Smart,
+            normalize_match: false,
             keymap: KeyMap::defaults(),
             multi_select: false,
             only_match: false,
@@ -90,6 +93,8 @@ pub struct App {
     pub prompt: String,
     pub matcher_mode: MatchMode,
     pub case_mode: CaseMode,
+    /// Fold Unicode variants/diacritics while matching (`-normalize-match`).
+    pub normalize_match: bool,
     pub keymap: KeyMap,
     pub multi_select: bool,
     pub marked: HashSet<usize>,
@@ -121,6 +126,9 @@ pub struct App {
     /// External script command for `script` (modi) mode.
     pub script_command: Option<CommandTemplate>,
     filtered_query: String,
+    /// Cached `Entry::text.to_lowercase()` values used by the row sort
+    /// tiebreakers, so comparing rows does not allocate on every comparison.
+    lowercase_keys: Vec<String>,
 }
 
 fn name_cmp(entries: &[Entry], a: usize, b: usize) -> Ordering {
@@ -189,6 +197,7 @@ fn compare_by_sort(entries: &[Entry], sort: SortMode, a: usize, b: usize) -> Ord
 
 fn compare_rows(
     entries: &[Entry],
+    lowercase_keys: &[String],
     mode: ModeId,
     query_empty: bool,
     sort: Option<SortMode>,
@@ -205,12 +214,7 @@ fn compare_rows(
         return entries[b.entry]
             .bias
             .cmp(&entries[a.entry].bias)
-            .then_with(|| {
-                entries[a.entry]
-                    .text
-                    .to_lowercase()
-                    .cmp(&entries[b.entry].text.to_lowercase())
-            })
+            .then_with(|| lowercase_keys[a.entry].cmp(&lowercase_keys[b.entry]))
             .then_with(|| a.entry.cmp(&b.entry));
     }
     let score_a = a.score + entries[a.entry].bias;
@@ -219,10 +223,8 @@ fn compare_rows(
         if mode == ModeId::Dmenu {
             a.entry.cmp(&b.entry)
         } else {
-            entries[a.entry]
-                .text
-                .to_lowercase()
-                .cmp(&entries[b.entry].text.to_lowercase())
+            lowercase_keys[a.entry]
+                .cmp(&lowercase_keys[b.entry])
                 .then_with(|| a.entry.cmp(&b.entry))
         }
     })
@@ -242,6 +244,7 @@ impl App {
             prompt: settings.prompt,
             matcher_mode: settings.matcher_mode,
             case_mode: settings.case_mode,
+            normalize_match: settings.normalize_match,
             keymap: settings.keymap,
             multi_select: settings.multi_select,
             marked: HashSet::new(),
@@ -262,7 +265,9 @@ impl App {
             show_mode_badges: false,
             script_command: None,
             filtered_query: String::new(),
+            lowercase_keys: Vec::new(),
         };
+        app.lowercase_keys = app.entries.iter().map(|e| e.text.to_lowercase()).collect();
         app.recompute();
         app
     }
@@ -288,7 +293,12 @@ impl App {
     }
 
     fn rebuild_rows(&mut self) {
-        let matcher = QueryMatcher::new(self.matcher_mode, &self.input, self.case_mode);
+        let matcher = QueryMatcher::new_normalized(
+            self.matcher_mode,
+            &self.input,
+            self.case_mode,
+            self.normalize_match,
+        );
         let query_empty = self.input.is_empty();
         let hide_hidden = self.mode == ModeId::Filebrowser && !self.show_hidden;
         let mut rows: Vec<Row> = Vec::new();
@@ -316,7 +326,17 @@ impl App {
                 }
             }
         }
-        rows.sort_by(|a, b| compare_rows(&self.entries, self.mode, query_empty, self.sort, a, b));
+        rows.sort_by(|a, b| {
+            compare_rows(
+                &self.entries,
+                &self.lowercase_keys,
+                self.mode,
+                query_empty,
+                self.sort,
+                a,
+                b,
+            )
+        });
         self.rows = rows;
         self.filtered_query = self.input.clone();
     }
@@ -387,6 +407,11 @@ impl App {
         }
         let old_len = self.entries.len();
         self.entries.extend(new_entries);
+        self.lowercase_keys.extend(
+            self.entries[old_len..]
+                .iter()
+                .map(|e| e.text.to_lowercase()),
+        );
         if self.filtered_query != self.input || self.mode != ModeId::Dmenu {
             self.recompute();
             return;
@@ -405,7 +430,12 @@ impl App {
                 self.selected = self.first_selectable_row(start, true);
             }
         } else {
-            let matcher = QueryMatcher::new(self.matcher_mode, &self.input, self.case_mode);
+            let matcher = QueryMatcher::new_normalized(
+                self.matcher_mode,
+                &self.input,
+                self.case_mode,
+                self.normalize_match,
+            );
             let mut new_rows: Vec<Row> = Vec::new();
             for (entry_idx, entry) in self.entries.iter().enumerate().skip(old_len) {
                 if let Some((score, positions)) = Self::match_entry(&matcher, entry) {
@@ -416,7 +446,17 @@ impl App {
                     });
                 }
             }
-            new_rows.sort_by(|a, b| compare_rows(&self.entries, self.mode, false, self.sort, a, b));
+            new_rows.sort_by(|a, b| {
+                compare_rows(
+                    &self.entries,
+                    &self.lowercase_keys,
+                    self.mode,
+                    false,
+                    self.sort,
+                    a,
+                    b,
+                )
+            });
 
             // Preserve the selected entry while merging new sorted rows in.
             let selected_entry = self
@@ -430,8 +470,15 @@ impl App {
             loop {
                 match (old_iter.peek(), new_iter.peek()) {
                     (Some(a), Some(b)) => {
-                        if compare_rows(&self.entries, self.mode, false, self.sort, a, b)
-                            == Ordering::Less
+                        if compare_rows(
+                            &self.entries,
+                            &self.lowercase_keys,
+                            self.mode,
+                            false,
+                            self.sort,
+                            a,
+                            b,
+                        ) == Ordering::Less
                         {
                             merged.push(old_iter.next().unwrap());
                         } else {
@@ -459,6 +506,7 @@ impl App {
         self.mode = mode;
         self.prompt = prompt;
         self.entries = entries;
+        self.lowercase_keys = self.entries.iter().map(|e| e.text.to_lowercase()).collect();
         self.marked.clear();
         self.recompute();
     }
@@ -1248,6 +1296,45 @@ mod tests {
     }
 
     #[test]
+    fn normalize_match_setting_folds_accents_and_diacritics() {
+        // Off by default: "cafe" does not match "café".
+        let mut plain = dmenu_app(&["café"]);
+        plain.insert_text("cafe");
+        assert!(plain.rows.is_empty());
+
+        let settings = Settings {
+            normalize_match: true,
+            ..Settings::default()
+        };
+        let mut app = App::new(
+            ModeId::Dmenu,
+            dmenu_entries(&["café", "مُحَمَّد", "Cafe"]),
+            settings,
+        );
+        app.insert_text("cafe");
+        assert_eq!(visible_texts(&app), vec!["café", "Cafe"]);
+        // Highlight positions index the original accented text.
+        let accented = app
+            .rows
+            .iter()
+            .find(|row| app.entries[row.entry].text == "café")
+            .unwrap();
+        assert_eq!(accented.positions, vec![0, 1, 2, 3]);
+        // Arabic query without diacritics matches the vocalized entry.
+        let mut app = App::new(
+            ModeId::Dmenu,
+            dmenu_entries(&["مُحَمَّد"]),
+            Settings {
+                normalize_match: true,
+                ..Settings::default()
+            },
+        );
+        app.insert_text("محمد");
+        assert_eq!(visible_texts(&app), vec!["مُحَمَّد"]);
+        assert_eq!(app.rows[0].positions, vec![0, 2, 4, 7]);
+    }
+
+    #[test]
     fn set_viewport_rows_clamps_scroll() {
         let mut app = dmenu_app(&["a", "b", "c", "d"]);
         app.set_viewport_rows(2);
@@ -1338,6 +1425,79 @@ mod tests {
         let mut dmenu = dmenu_app(&["a", "b"]);
         dmenu.cycle_sort();
         assert_eq!(dmenu.sort, None);
+    }
+
+    #[test]
+    fn lowercase_sort_order_matches_direct_comparison() {
+        // Ties on bias fall back to case-insensitive (lowercased) text order;
+        // the cached keys must produce exactly the same order as lowercasing
+        // the entry text on each comparison.
+        let texts = [
+            "Zebra",
+            "alpha",
+            "Äpfel",
+            "äpfel",
+            "Éclair",
+            "éclair",
+            "Beta",
+            "beta",
+            "İstanbul",
+            "istanbul",
+            "Straße",
+            "STRASSE",
+            "Firefox",
+            "firefox",
+        ];
+        let mut entries: Vec<Entry> = texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| Entry {
+                text: (*text).to_string(),
+                extra: None,
+                info: None,
+                icon: None,
+                selectable: true,
+                source_index: i,
+                action: Action::None,
+                bias: 0,
+                frecency_key: None,
+                origin: ModeId::Dmenu,
+                media: None,
+            })
+            .collect();
+        let app = App::new(ModeId::Dmenu, entries.clone(), Settings::default());
+        entries.sort_by(|a, b| {
+            a.text
+                .to_lowercase()
+                .cmp(&b.text.to_lowercase())
+                .then_with(|| a.source_index.cmp(&b.source_index))
+        });
+        let expected: Vec<&str> = entries.iter().map(|e| e.text.as_str()).collect();
+        // Dmenu's empty-query order keeps input order; force the non-dmenu
+        // lowercase tiebreaker by filtering a query that matches everything.
+        let mut sorted = app;
+        sorted.mode = ModeId::Run;
+        sorted.recompute();
+        assert_eq!(row_texts(&sorted), expected);
+        // keys stay in sync after append_entries and replace_mode.
+        let extra = Entry {
+            text: "aardvark".to_string(),
+            extra: None,
+            info: None,
+            icon: None,
+            selectable: true,
+            source_index: 99,
+            action: Action::None,
+            bias: 0,
+            frecency_key: None,
+            origin: ModeId::Run,
+            media: None,
+        };
+        sorted.append_entries(vec![extra.clone()]);
+        assert_eq!(sorted.lowercase_keys.len(), sorted.entries.len());
+        assert_eq!(row_texts(&sorted)[0], "aardvark");
+        sorted.replace_mode(ModeId::Run, vec![extra], String::new());
+        assert_eq!(sorted.lowercase_keys, vec!["aardvark".to_string()]);
     }
 
     #[test]

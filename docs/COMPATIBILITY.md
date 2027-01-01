@@ -37,6 +37,7 @@ Both Rofi-style single-dash and Fuzzel-style double-dash flags are accepted. Unk
 | Multi-select | `-multi-select` | `--multi-select` | `Shift+Enter` marks; `Enter` prints marked rows in source order. |
 | Case handling | `-i` | `--ignore-case` | Forces case-insensitive matching for the run. |
 | Only match | `-no-custom`, `-only-match` | `--only-match`, `--no-custom` | Enter requires an existing row; custom input disabled. |
+| Normalize match | `-normalize-match` | `--normalize-match` | Fold Unicode variants and diacritics for fuzzy, prefix, and exact matching (see [Normalization](#normalization)). Regex matching is unaffected. |
 | Password | `-password` | `--password` | Masks typed input. |
 | Sort | `-sort MODE` | `--sort MODE` | **Different from Rofi:** takes a sort mode: `name`, `name-desc`, `newest`, `oldest`, `largest`, `smallest`, `random`. |
 | Config | `-config PATH` | `--config PATH` | Read a specific config file. |
@@ -62,6 +63,17 @@ Intentional differences from Rofi/Fuzzel:
 - Rofi's `-show-icons`, `-markup-rows`, `-theme-str`, `-dump-theme`, and `-matching` flags are not accepted; icons come from row metadata/mode logic, and `.rasi` is a style subset.
 - Rofi `-normal-window` / X11 window modes do not exist; `foto` is Wayland layer-shell only.
 - Rofi `-location` 0–8 follows Rofi's numeric positions; centered axes ignore margins.
+
+## Normalization
+
+`-normalize-match` / `--normalize-match` folds Unicode variants and diacritics on both the query and the entry text before fuzzy, prefix, and exact matching. Highlight positions still refer to the original entry text, so highlighting stays aligned.
+
+- Arabic: alef with hamza/madda/wasla (above or below) and alef wasla fold to plain alef (`أ إ آ ٱ` → `ا`); alef maqsura folds to ya (`ى` → `ي`); ta marbuta folds to ha (`ة` → `ه`); tatweel, tashkeel/harakat, superscript alef, Quranic marks, and generic combining marks (U+0300–U+036F) are ignored, so `محمد` matches `مُحَمَّد`.
+- Latin: precomposed Latin-1 Supplement and Latin Extended-A letters fold to their base ASCII letter with case preserved (`àáâãäå` → `a`, `é` → `e`, `ü` → `u`, `ñ` → `n`, `ç` → `c`, and uppercase forms); `ß` → `ss`, `æ` → `ae`, `œ` → `oe` (and uppercase ligatures), so `cafe` matches `café` and `uber` matches `über`.
+- Zero-width and bidi format characters (U+200B–U+200F, U+202A–U+202E, U+2060–U+2069) are ignored.
+- Case handling is unchanged: `-i`/`--ignore-case` forces case-insensitive matching, and smart-case still keys off uppercase characters in the raw query. Normalization is independent of case: with case sensitivity on, `CAFÉ` folds to `CAFE` and does not match `cafe`.
+- Regex mode is **not** normalized: the raw query is compiled and matched against the raw entry text.
+- The flag only affects matching; output and selection behavior are unchanged. The default is off.
 
 ## dmenu protocol
 
