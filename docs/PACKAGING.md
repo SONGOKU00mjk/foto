@@ -12,6 +12,7 @@
 | `svg-text` | SVG text and embedded raster images |
 | `codec-avif` | AVIF decoding through system `libdav1d` |
 | `codec-jxl` | JPEG XL decoding (pure Rust) |
+| `rtl` | Arabic/RTL shaping and bidi (rustybuzz + unicode-bidi) |
 | `full` | all of the above |
 
 Packaging builds use `--features full`. The CI size guard applies to both release binaries: the core release binary must stay at or below 6,000,000 bytes and the full-feature release binary at or below 10,000,000 bytes. Binary sizes are not fixed in this document because they change with code; run `scripts/bench.sh` or inspect the built artifact for current numbers.

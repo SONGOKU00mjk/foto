@@ -14,6 +14,20 @@ use tiny_skia::{
 
 const KAPPA: f32 = 0.552_284_8;
 
+/// Shorten an app_id for the window-mode badge. Strings longer than
+/// max_chars are cut to max_chars - 3 chars followed by an ellipsis, so the
+/// visible length never exceeds max_chars.
+fn truncate_badge(value: &str, max_chars: usize) -> String {
+    let count = value.chars().count();
+    if count <= max_chars {
+        return value.to_string();
+    }
+    let keep = max_chars.saturating_sub(3);
+    let mut out: String = value.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
 /// Layout parameters for image grids coming from the `[images]` config.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ImageLayout {
@@ -951,6 +965,50 @@ impl Renderer {
                         } else {
                             content_x += icon_size + advance;
                         }
+                    }
+                }
+            }
+            if app.show_app_id_badges {
+                if let Some(app_id) = entry.info.as_deref().filter(|value| !value.is_empty()) {
+                    // Window mode: show the app_id badge before an origin badge
+                    // (origin badges are off in window mode, but keep the order
+                    // stable if the user enables both).
+                    let badge = format!("[{}]", truncate_badge(app_id, 24));
+                    let badge_color = if selected {
+                        colors.selection_foreground.with_opacity(0.85)
+                    } else {
+                        colors.highlight
+                    };
+                    if self.rtl {
+                        let badge_width = Self::text_width_box(&self.text, &badge);
+                        let badge_x = content_edge - badge_width;
+                        Self::draw_text_box(
+                            &mut self.text,
+                            &mut pm,
+                            badge_x,
+                            baseline,
+                            &badge,
+                            badge_color,
+                            colors.highlight,
+                            &[],
+                            badge_width.max(1.0),
+                            align,
+                        );
+                        content_edge -= badge_width + advance;
+                    } else {
+                        let badge_width = Self::draw_text_box(
+                            &mut self.text,
+                            &mut pm,
+                            content_x,
+                            baseline,
+                            &badge,
+                            badge_color,
+                            colors.highlight,
+                            &[],
+                            (bw - pad - content_x).max(0.0),
+                            align,
+                        );
+                        content_x += badge_width + advance;
                     }
                 }
             }
@@ -2171,5 +2229,197 @@ mod tests {
             diff_max_y < y0 + (y1 - y0) / 2,
             "star must sit in the top half of the cell (max y {diff_max_y}, cell {y0}..{y1})"
         );
+    }
+
+    #[test]
+    fn truncate_badge_keeps_short_ids_and_elides_long_ones() {
+        assert_eq!(truncate_badge("foot", 24), "foot");
+        let exact = "a".repeat(24);
+        assert_eq!(truncate_badge(&exact, 24), exact);
+        let long = format!("org.example.{}", "x".repeat(40));
+        let truncated = truncate_badge(&long, 24);
+        assert_eq!(truncated.chars().count(), 22);
+        assert!(truncated.ends_with('…'), "got {truncated}");
+        assert!(truncated.starts_with(&long[..21]), "got {truncated}");
+        assert!(truncated.chars().count() <= 24);
+        // Tiny caps never panic and still never exceed the cap.
+        assert_eq!(truncate_badge("ab", 1), "…");
+        assert_eq!(truncate_badge("a", 1), "a");
+    }
+
+    struct ListRenderOptions<'a> {
+        multi_select: bool,
+        show_app_id_badges: bool,
+        marked_row: Option<usize>,
+        row1_info: Option<&'a str>,
+    }
+
+    fn render_list_options(
+        options: ListRenderOptions<'_>,
+    ) -> Option<(Vec<u8>, u32, hit::Rect, hit::Rect)> {
+        let font = crate::text::load_font_set("monospace", &[]).ok()?;
+        let layout = Layout::default();
+        let geo = compute_geometry(&layout, 960.0, 1080.0);
+        let mut renderer = Renderer::new(
+            font,
+            &layout,
+            &Colors::default(),
+            &geo,
+            1.0,
+            ImageLayout::default(),
+        )
+        .ok()?;
+        let mut second = list_media_entry("starred.png");
+        second.info = options.row1_info.map(str::to_string);
+        let entries = vec![list_media_entry("plain.png"), second];
+        let settings = crate::app::Settings {
+            multi_select: options.multi_select,
+            ..crate::app::Settings::default()
+        };
+        let mut app = crate::app::App::new(crate::entry::ModeId::Images, entries, settings);
+        app.set_show_app_id_badges(options.show_app_id_badges);
+        if let Some(row) = options.marked_row {
+            let entry = app.rows.get(row)?.entry;
+            app.set_marked(entry, true);
+        }
+        app.selected = Some(0);
+        app.scroll = 0;
+        app.recompute();
+        let grid = HashMap::new();
+        let dims = HashMap::new();
+        let icons = HashMap::new();
+        let view = MediaView {
+            grid: &grid,
+            preview: None,
+            dimensions: &dims,
+            icons: &icons,
+        };
+        renderer.render(&app, Some(&view));
+        let fl = renderer.frame_layout_with_media(&app, true);
+        let row0 = fl.row_rect(0)?;
+        let row1 = fl.row_rect(1)?;
+        let width = renderer.pixmap.width();
+        Some((renderer.pixmap.data().to_vec(), width, row0, row1))
+    }
+
+    #[test]
+    fn list_mark_marker_only_on_marked_row() {
+        let base = ListRenderOptions {
+            multi_select: true,
+            show_app_id_badges: false,
+            marked_row: None,
+            row1_info: None,
+        };
+        let Some((plain, width, row0, row1)) = render_list_options(base) else {
+            return;
+        };
+        let marked = ListRenderOptions {
+            multi_select: true,
+            show_app_id_badges: false,
+            marked_row: Some(1),
+            row1_info: None,
+        };
+        let Some((with_mark, _, _, _)) = render_list_options(marked) else {
+            return;
+        };
+        // Only the marked row changes, and the ✓ sits at the row's left edge.
+        assert_eq!(
+            rect_bytes(&plain, width, row0),
+            rect_bytes(&with_mark, width, row0),
+            "unmarked row must stay pixel-identical"
+        );
+        let before = rect_bytes(&plain, width, row1);
+        let after = rect_bytes(&with_mark, width, row1);
+        assert_ne!(before, after, "marked row must show the ✓ marker");
+        let mut diff_min_x = usize::MAX;
+        let mut diff_max_x = 0usize;
+        let w = row1.w.max(1.0) as usize;
+        for y in 0..(before.len() / 4 / w.max(1)) {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                if before[i..i + 4] != after[i..i + 4] {
+                    diff_min_x = diff_min_x.min(x);
+                    diff_max_x = diff_max_x.max(x);
+                }
+            }
+        }
+        assert!(
+            diff_min_x < w / 2,
+            "✓ marker must sit near the row start (min x {diff_min_x}, row width {w})"
+        );
+        // Without multi-select the marker column is not reserved: the same
+        // render differs from the multi-select baseline.
+        let single = ListRenderOptions {
+            multi_select: false,
+            show_app_id_badges: false,
+            marked_row: None,
+            row1_info: None,
+        };
+        let Some((single_bytes, _, _, _)) = render_list_options(single) else {
+            return;
+        };
+        assert_ne!(plain, single_bytes);
+    }
+
+    #[test]
+    fn list_app_id_badge_drawn_in_row_and_absent_when_disabled() {
+        let long_id = "org.example.longapplicationname";
+        let base = ListRenderOptions {
+            multi_select: false,
+            show_app_id_badges: true,
+            marked_row: None,
+            row1_info: None,
+        };
+        let Some((plain, width, row0, row1)) = render_list_options(base) else {
+            return;
+        };
+        let badged = ListRenderOptions {
+            multi_select: false,
+            show_app_id_badges: true,
+            marked_row: None,
+            row1_info: Some(long_id),
+        };
+        let Some((with_badge, _, _, _)) = render_list_options(badged) else {
+            return;
+        };
+        assert_eq!(
+            rect_bytes(&plain, width, row0),
+            rect_bytes(&with_badge, width, row0),
+            "row without app_id must stay pixel-identical"
+        );
+        let before = rect_bytes(&plain, width, row1);
+        let after = rect_bytes(&with_badge, width, row1);
+        assert_ne!(
+            before, after,
+            "row with app_id must show the [app_id] badge"
+        );
+        let mut diff_min_x = usize::MAX;
+        let mut diff_max_x = 0usize;
+        let w = row1.w.max(1.0) as usize;
+        for y in 0..(before.len() / 4 / w.max(1)) {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                if before[i..i + 4] != after[i..i + 4] {
+                    diff_min_x = diff_min_x.min(x);
+                    diff_max_x = diff_max_x.max(x);
+                }
+            }
+        }
+        assert!(
+            diff_min_x < w / 2,
+            "app_id badge must sit near the row start (min x {diff_min_x}, row width {w})"
+        );
+        // Turning the badge off keeps the row identical to the baseline even
+        // when the entry carries an app_id.
+        let disabled = ListRenderOptions {
+            multi_select: false,
+            show_app_id_badges: false,
+            marked_row: None,
+            row1_info: Some(long_id),
+        };
+        let Some((off_bytes, _, _, _)) = render_list_options(disabled) else {
+            return;
+        };
+        assert_eq!(plain, off_bytes, "disabled app_id badges must not paint");
     }
 }

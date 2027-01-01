@@ -122,8 +122,8 @@ command = "awww img {path} --transition-type grow --transition-duration 0.5"
 # or as an argv list (no shell quoting; each item is one argument):
 # command = ["swaybg", "-i", "{raw_path}", "-m", "fill", "-o", "{output}"]
 
-# or route through a script, as the Niri RICE bundle does:
-# command = "$HOME/.local/bin/rice wallpaper apply {path}"
+# or route through a helper script:
+# command = "$HOME/.local/bin/apply-wallpaper {path}"
 ```
 
 | Placeholder | Value | Shell template | Argv template |
@@ -134,13 +134,18 @@ command = "awww img {path} --transition-type grow --transition-duration 0.5"
 | `{dir}` | Parent directory | Shell-quoted | Raw |
 | `{output}` | `[wallpaper] output`, else the focused Wayland output | Shell-quoted | Raw |
 | `{width}`, `{height}` | Natural image dimensions, read from the image header | Numbers | Numbers |
+| `{paths}` | Every marked path in row order (multi-select); with no marks, the selected path | Shell-quoted list | One argument per path when the whole argument is `{paths}` |
+| `{paths_nul}` | Every marked path in row order (multi-select); with no marks, the selected path | Error: use `{paths}` or an argv list | One argument per path when the whole argument is `{paths_nul}` |
 
 - If a template uses `{output}` and no output is known, the action fails with an error instead of substituting an empty value. Set `[wallpaper] output`, or apply from the browser on an output where the pointer/focus has entered the window.
 - If a template uses `{width}` or `{height}` and the dimensions cannot be read, the action fails with the decoder error.
 - Shell templates are not escaped beyond the placeholder substitution; if you need the raw path inside quotes, use `{raw_path}` carefully or prefer argv templates.
 - Custom commands are started detached in their own session; `foto` does not wait for them and reports only a spawn/expansion error. Exit status cannot be observed for shell templates, so choose a daemon front-end such as `awww img` if you want failures reported.
 
-`[custom]` action slots use the same placeholders and expansion rules; they run for the selected entry without setting a wallpaper.
+`[custom]` action slots use the same placeholders and expansion rules; they run for the selected entry without setting a wallpaper. With `--multi-select` and marked rows, `images`/`filebrowser` custom actions receive the marked paths in row order through `{paths}`/`{paths_nul}` (directories are skipped unless they are the only marked item); `{path}`, `{filename}`, `{dir}`, `{width}`, and `{height}` keep describing the first marked path.
+
+- `{paths_nul}` in a shell template is an error (`placeholder {paths_nul} cannot be represented in a shell command; use {paths} or an argv list`).
+- In argv templates, `{paths}` and `{paths_nul}` must be a whole argument; embedding either in a longer argument is an error (`placeholder {paths}/{paths_nul} must be a whole argv argument`).
 
 ## Focused output and output targeting
 

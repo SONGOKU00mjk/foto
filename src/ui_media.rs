@@ -517,6 +517,39 @@ fn draw_list_pane(
         let adv = 4.0 * scale;
         let mut content_x = rect.x() + adv;
         let mut content_edge = rect.x() + rect.width() - adv;
+        // Multi-select marker: mirrors the main list renderer (ui.rs), so
+        // marked rows keep the same ✓ prefix in image/video list panes.
+        if app.multi_select {
+            let marker_width = text.text_width_directional("✓ ", crate::text::TextDirection::Auto);
+            if app.is_marked(row.entry) {
+                let marker_x = if rtl {
+                    content_edge - marker_width
+                } else {
+                    content_x
+                };
+                text.draw_text_styled(
+                    pm,
+                    marker_x,
+                    baseline,
+                    "✓",
+                    if selected {
+                        colors.selection_foreground
+                    } else {
+                        colors.highlight
+                    },
+                    colors.highlight,
+                    &[],
+                    marker_width,
+                    crate::text::TextDirection::Auto,
+                    align,
+                );
+            }
+            if rtl {
+                content_edge -= marker_width;
+            } else {
+                content_x += marker_width;
+            }
+        }
         if let Some(icon_name) = &entry.icon {
             if let Some(icon) = view.icons.get(icon_name) {
                 let icon_size = (row_height * 0.72).max(1.0);
@@ -721,6 +754,25 @@ fn draw_grid(
                 18.0 * scale,
                 4.0 * scale,
                 sk_color(colors.highlight.with_opacity(0.9)),
+            );
+            // Glyph overlay: the mark badge is visible on any thumbnail, so
+            // draw the tick on top of the fill (selection foreground when the
+            // row is selected, matching the list marker).
+            let glyph = "✓";
+            let glyph_w = text.text_width_directional(glyph, crate::text::TextDirection::Auto);
+            let glyph_x = badge_x + ((badge_w - glyph_w) / 2.0).max(0.0);
+            let glyph_baseline = y + 4.0 * scale + 18.0 * scale - 4.0 * scale;
+            text.draw_text_styled(
+                pm,
+                glyph_x,
+                glyph_baseline,
+                glyph,
+                colors.selection_foreground,
+                colors.highlight,
+                &[],
+                badge_w,
+                crate::text::TextDirection::Auto,
+                align,
             );
         }
         if entry
@@ -1296,5 +1348,215 @@ mod tests {
         );
         // Sanity: the image actually painted non-background pixels.
         assert!(fit_pm.data().iter().any(|&b| b != 0));
+    }
+
+    fn render_media_select(
+        preset: crate::config::Preset,
+        multi_select: bool,
+        marked_row: Option<usize>,
+    ) -> Option<(Vec<u8>, u32, crate::hit::Rect, crate::hit::Rect)> {
+        use crate::app::{App, Settings};
+        use crate::config::{Colors, Layout};
+        use crate::entry::{Action, Entry, MediaInfo, ModeId};
+        use crate::ui::{compute_geometry, ImageLayout, MediaView, Renderer};
+        let font = crate::text::load_font_set("monospace", &[]).ok()?;
+        let layout = Layout {
+            preset,
+            ..Layout::default()
+        };
+        let geo = compute_geometry(&layout, 960.0, 1080.0);
+        let mut renderer = Renderer::new(
+            font,
+            &layout,
+            &Colors::default(),
+            &geo,
+            1.0,
+            ImageLayout {
+                columns: 3,
+                aspect: 1.0,
+                show_captions: true,
+            },
+        )
+        .ok()?;
+        let media_entry = |text: &str| Entry {
+            text: text.to_string(),
+            extra: None,
+            info: None,
+            icon: None,
+            selectable: true,
+            source_index: 0,
+            action: Action::None,
+            bias: 0,
+            frecency_key: None,
+            origin: ModeId::Images,
+            media: Some(MediaInfo {
+                path: std::path::PathBuf::from(text),
+                is_dir: false,
+                file_size: 10,
+                modified_secs: Some(0),
+                format: Some("PNG".to_string()),
+                width: Some(10),
+                height: Some(10),
+                random_rank: 0,
+            }),
+        };
+        let entries = vec![media_entry("plain.png"), media_entry("marked.png")];
+        let settings = Settings {
+            multi_select,
+            ..Settings::default()
+        };
+        let mut app = App::new(ModeId::Images, entries, settings);
+        if let Some(row) = marked_row {
+            let entry = app.rows.get(row)?.entry;
+            app.set_marked(entry, true);
+        }
+        app.selected = Some(0);
+        app.scroll = 0;
+        app.recompute();
+        let grid = std::collections::HashMap::new();
+        let dims = std::collections::HashMap::new();
+        let icons = std::collections::HashMap::new();
+        let view = MediaView {
+            grid: &grid,
+            preview: None,
+            dimensions: &dims,
+            icons: &icons,
+        };
+        renderer.render(&app, Some(&view));
+        let fl = renderer.frame_layout_with_media(&app, true);
+        let rect0 = fl.row_rect(0)?;
+        let rect1 = fl.row_rect(1)?;
+        let width = renderer.pixmap.width();
+        Some((renderer.pixmap.data().to_vec(), width, rect0, rect1))
+    }
+
+    fn rect_bytes(data: &[u8], width: u32, rect: crate::hit::Rect) -> Vec<u8> {
+        let x0 = rect.x.max(0.0) as usize;
+        let y0 = rect.y.max(0.0) as usize;
+        let x1 = ((rect.x + rect.w).ceil() as usize).min(width as usize);
+        let y1 = ((rect.y + rect.h).ceil() as usize).min((data.len() / 4) / width as usize);
+        let mut out = Vec::new();
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let idx = (y * width as usize + x) * 4;
+                out.extend_from_slice(&data[idx..idx + 4]);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn grid_mark_badge_only_on_marked_cell() {
+        let Some((plain, width, cell0, cell1)) =
+            render_media_select(crate::config::Preset::Grid, true, None)
+        else {
+            return;
+        };
+        let Some((marked, _, _, _)) =
+            render_media_select(crate::config::Preset::Grid, true, Some(1))
+        else {
+            return;
+        };
+        assert_eq!(
+            rect_bytes(&plain, width, cell0),
+            rect_bytes(&marked, width, cell0),
+            "unmarked cell must stay pixel-identical"
+        );
+        assert_ne!(
+            rect_bytes(&plain, width, cell1),
+            rect_bytes(&marked, width, cell1),
+            "marked cell must show the ✓ badge"
+        );
+        // All changed pixels stay inside the marked cell's top-left quadrant
+        // (the ✓ badge sits opposite the favorite star).
+        let w = width as usize;
+        let h = plain.len() / 4 / w;
+        let mut diff_min_x = usize::MAX;
+        let mut diff_max_x = 0usize;
+        let mut diff_min_y = usize::MAX;
+        let mut diff_max_y = 0usize;
+        let mut count = 0usize;
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                if plain[i..i + 4] != marked[i..i + 4] {
+                    count += 1;
+                    diff_min_x = diff_min_x.min(x);
+                    diff_max_x = diff_max_x.max(x);
+                    diff_min_y = diff_min_y.min(y);
+                    diff_max_y = diff_max_y.max(y);
+                }
+            }
+        }
+        assert!(count > 0, "marked cell must show the ✓ badge");
+        let x0 = cell1.x.max(0.0) as usize;
+        let y0 = cell1.y.max(0.0) as usize;
+        let x1 = ((cell1.x + cell1.w).ceil() as usize).min(w);
+        let y1 = ((cell1.y + cell1.h).ceil() as usize).min(h);
+        assert!(
+            diff_min_x >= x0 && diff_max_x < x1 && diff_min_y >= y0 && diff_max_y < y1,
+            "mark diff x {diff_min_x}..={diff_max_x} y {diff_min_y}..={diff_max_y} must stay inside cell {x0}..{x1} {y0}..{y1}"
+        );
+        assert!(
+            diff_max_x < x0 + (x1 - x0) / 2,
+            "mark badge must sit in the left half of the cell (max x {diff_max_x}, cell {x0}..{x1})"
+        );
+        assert!(
+            diff_max_y < y0 + (y1 - y0) / 2,
+            "mark badge must sit in the top half of the cell (max y {diff_max_y}, cell {y0}..{y1})"
+        );
+    }
+
+    #[test]
+    fn list_split_mark_marker_only_on_marked_row() {
+        let Some((plain, width, row0, row1)) =
+            render_media_select(crate::config::Preset::ListSplit, true, None)
+        else {
+            return;
+        };
+        let Some((marked, _, _, _)) =
+            render_media_select(crate::config::Preset::ListSplit, true, Some(1))
+        else {
+            return;
+        };
+        assert_eq!(
+            rect_bytes(&plain, width, row0),
+            rect_bytes(&marked, width, row0),
+            "unmarked list row must stay pixel-identical"
+        );
+        assert_ne!(
+            rect_bytes(&plain, width, row1),
+            rect_bytes(&marked, width, row1),
+            "marked list row must show the ✓ marker"
+        );
+        // Every changed pixel is inside the second row (and thus inside the
+        // list pane, not the preview).
+        let w = width as usize;
+        let h = plain.len() / 4 / w;
+        let (mut min_x, mut max_x) = (usize::MAX, 0usize);
+        let (mut min_y, mut max_y) = (usize::MAX, 0usize);
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                if plain[i..i + 4] != marked[i..i + 4] {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        let x0 = row1.x.max(0.0) as usize;
+        let y0 = row1.y.max(0.0) as usize;
+        let x1 = ((row1.x + row1.w).ceil() as usize).min(w);
+        let y1 = ((row1.y + row1.h).ceil() as usize).min(h);
+        assert!(
+            min_x >= x0 && max_x < x1 && min_y >= y0 && max_y < y1,
+            "mark diff x {min_x}..={max_x} y {min_y}..={max_y} must stay inside row {x0}..{x1} {y0}..{y1}"
+        );
+        assert!(
+            min_x < x0 + (x1 - x0) / 2,
+            "✓ marker must sit near the row start (min x {min_x}, row {x0}..{x1})"
+        );
     }
 }

@@ -1,6 +1,6 @@
 # Configuration
 
-`foto` is configured with a TOML file. Optionally, builds with the `config-kdl` feature accept KDL instead. The annotated examples [config.example.toml](../config.example.toml) and [config.example.kdl](../config.example.kdl) contain every supported key and their defaults.
+`foto` is configured with a TOML file. Optionally, builds with the `config-kdl` feature accept KDL instead. The annotated examples [config.example.toml](../config.example.toml) and [config.example.kdl](../config.example.kdl) cover the supported sections and most keys with their defaults; see the tables below for the full list.
 
 ## Configuration discovery
 
@@ -75,7 +75,7 @@ modes {
 }
 ```
 
-`//` and `/* ... */` comments are supported. See [config.example.kdl](../config.example.kdl) for a complete file. KDL cannot express anything TOML cannot; both feed the same configuration model.
+`//` and `/* ... */` comments are supported. See [config.example.kdl](../config.example.kdl) for a complete file. KDL and TOML feed the same configuration model; KDL supports an empty `general.modes` list to disable the mode cycle, and rejects an empty `combi.modes` list like TOML. Invalid `layout.preset`, `matching.mode`, and `matching.case` values are rejected with a clear error.
 
 ## Precedence
 
@@ -126,7 +126,7 @@ Mode switching is also disabled when `foto` is opened through `--dmenu`, `--imag
 | `margins` | table `{top,right,bottom,left}` | all `0` | Logical pixels from the output edges. Only edges that the anchor pins use their margin; axes without an anchor are centered by the compositor. |
 | `font` | string | `"JetBrainsMono Nerd Font"` | Font family. The default is an embedded JetBrains Mono Nerd Font subset (Latin text, punctuation, symbols, box drawing); other families load from system fonts with a generic monospace/sans-serif fallback. |
 | `font_fallback` | list of strings | `[]` | Extra fallback faces tried in order (family name, generic family, or font file path) for glyphs the primary font does not cover. Entries are trimmed; an empty entry is a configuration error. |
-| `font_size` | number (> 0) | `16` | Logical pixels. Rows are `font_size * 1.55` tall unless `row_height` is set. |
+| `font_size` | number (> 0, at most 200) | `16` | Logical pixels. Rows are `font_size * 1.55` tall unless `row_height` is set. |
 | `direction` | `auto`, `ltr`, `rtl` | `auto` | Chrome layout direction. `auto` picks `rtl` when the locale language is right-to-left (read from `LC_ALL`, `LC_CTYPE`, `LC_MESSAGES`, then `LANG`; languages `ar`, `he`, `iw`, `fa`, `ur`, `ps`, `sd`, `ug`, `yi`, `dv`, `ckb`, `nqo`, `syr`). RTL requires a binary built with the `rtl` feature; in a core build, starting with RTL fails with an error naming the setting and feature. Images are never mirrored. |
 | `text_align` | `auto`, `left`, `right`, `center` | `auto` | Alignment of each text string inside its box. `auto` = start edge (left in LTR, right in RTL); `left`/`right` are geometric edges and are allowed with either direction. |
 | `row_height` | number (> 0) | unset | Row height in logical pixels; also used as the header height. |
@@ -206,7 +206,7 @@ Image discovery skips hidden entries, deduplicates files reached through symlink
 | `wheel_rows` | integer 1–50 | `3` | List rows scrolled per wheel notch in list views (`list`, `list-split`). The wheel scrolls the viewport rather than moving the selection by itself; if the selected row scrolls out of view, the selection moves to the nearest visible selectable row. Out-of-range values are clamped. |
 | `wheel_grid_rows` | integer 1–50 | `1` | Grid rows scrolled per wheel notch in grid views (`grid`, `grid-split`); one grid row is one grid column's worth of cells, i.e. `columns` entries. Out-of-range values are clamped. |
 
-The pointer uses the same geometry as rendering: a click selects the row or grid cell under the pointer, a click on the preview pane or its metadata enters inspect in browser modes, and gaps, the scrollbar track, and clipped rows do not select. The scrollbar is draggable. In inspect, clicking the canvas double-click-resets the fit, dragging pans a zoomed image, the wheel zooms around the pointer over the canvas, and clicking the HUD toggles it. Right-click dispatches the `context-menu` action (see [Actions and defaults](#actions-and-defaults)): in inspect it opens the context menu anchored at the pointer; elsewhere it is a no-op.
+The pointer uses the same geometry as rendering: a click selects the row or grid cell under the pointer, a click on the preview pane or its metadata enters inspect in browser modes, and gaps, the scrollbar track, and clipped rows do not select. The scrollbar is draggable. In multi-select mode, `Ctrl+click` toggles the row's mark and `Shift+click` marks the range from the anchor row; without `--multi-select` both modifier clicks just select. In `window` mode a double-click activates the window under the pointer. In inspect, clicking the canvas double-click-resets the fit, dragging pans a zoomed image, the wheel zooms around the pointer over the canvas, and clicking the HUD toggles it. Right-click dispatches the `context-menu` action (see [Actions and defaults](#actions-and-defaults)): in inspect it opens the context menu anchored at the pointer; elsewhere it is a no-op.
 
 ```toml
 [mouse]
@@ -240,7 +240,7 @@ context-menu = ["Menu"]
 | `wbg_args` | argv list | `[]` | Extra options inserted before the image path; placeholders are expanded. |
 | `mpvpaper_args` | argv list | `[]` | Extra options inserted before the output and path; placeholders are expanded. |
 
-Placeholders for `command` and `[custom]` commands: `{path}` (canonical path; shell-quoted in shell templates), `{raw_path}` (unquoted path), `{filename}`, `{dir}`, `{output}` (focused output or `[wallpaper] output`), `{width}`, `{height}` (natural image dimensions). In argv lists no shell quoting is applied and placeholders expand inside each argument. Missing `{output}` or unreadable dimensions produce a clear error instead of an empty replacement. See [Wallpapers](wallpapers.md) for backend details and examples.
+Placeholders for `command` and `[custom]` commands: `{path}` (canonical path; shell-quoted in shell templates), `{raw_path}` (unquoted path), `{filename}`, `{dir}`, `{output}` (focused output or `[wallpaper] output`), `{width}`, `{height}` (natural image dimensions). In argv lists no shell quoting is applied and placeholders expand inside each argument. Missing `{output}` or unreadable dimensions produce a clear error instead of an empty replacement. With `--multi-select` marks, `{paths}` (shell-quoted list in shell templates, or one argv argument per path when it is a whole argv argument) and `{paths_nul}` (argv whole-argument only; an error in shell templates) expand to every marked path in row order. See [Wallpapers](wallpapers.md) for backend details and examples.
 
 ## `[combi]`
 
@@ -303,8 +303,8 @@ Each combi entry keeps its original action: a run entry launches in a terminal o
 
 Keys `custom-1` through `custom-19` map action slots to command templates (string for shell, argv list for direct execution). Bind keys in `[keybindings]` with `custom-1 = ["ctrl+o"]`. Placeholders and quoting are the same as `[wallpaper] command`.
 
-- In `images` and `filebrowser`, the command runs detached for the selected entry and the browser stays open.
-- In `dmenu`, the configured key exits with status `10 + slot` (for example `custom-1` → 10, `custom-19` → 28) and prints the current selection, if any.
+- In `images` and `filebrowser`, the command runs detached for the selected entry and the browser stays open. With `--multi-select` and marks it receives the marked paths in row order (`{paths}`/`{paths_nul}`).
+- In `dmenu`, the configured key exits with status `10 + slot` (for example `custom-1` → 10, `custom-19` → 28) and prints the current selection, if any (marked rows, one per line in row order).
 - In other modes the key does nothing.
 
 See [Custom actions](scripting.md#custom-actions).
@@ -362,7 +362,7 @@ prompt = "Applications"
 
 Prompt priority depends on the mode:
 
-- For regular modes: `--prompt` > `[modes.<name>] prompt` > `[layout] prompt` > built-in mode prompt (`Applications`, `Run`, empty for `dmenu`, `Images`, `Files`, `Windows`, `SSH`, `Search`).
+- For regular modes: `--prompt` > `[modes.<name>] prompt` > `[layout] prompt` > built-in mode prompt (`Applications`, `Run`, empty for `dmenu`, `Images`, `Files`, `Windows`, `SSH`, `Search`, `History`).
 - For `script` mode: the script's `prompt` header (at runtime) > `[script] prompt` > `--prompt` > `[modes.script] prompt` > `[layout] prompt` > `Script`.
 
 For `filebrowser`, the default label includes the current directory (`Files  ~/Pictures`).
@@ -419,10 +419,13 @@ Chords are case-insensitive. Modifiers: `ctrl` (also `control`, `ctl`), `shift`,
 | Favorite add | `favorite-add` (`favorites-add`) | `ctrl+f` | Add the selected path to the persistent favorites overlay. Acts in `images`/`filebrowser` and while inspecting an image (selection and inspect stay open). |
 | Favorite remove | `favorite-remove` (`favorites-remove`) | `ctrl+shift+f` | Remove the selected path from favorites (config favorites become tombstones; overlay additions are dropped). |
 | Custom 1–19 | `custom-1` … `custom-19` | unbound | Run the matching `[custom]` slot. A slot without a command does nothing. |
+| Toggle mark | `toggle-mark` (`mark`, `mark-toggle`) | `ctrl+Space` | Multi-select only: toggle the current row's mark and move down to the next row. A no-op without `--multi-select`. |
+| Window close | `window-close` (`close-window`) | `Delete`, `ctrl+w` | In `window` mode (outside inspect), close the selected window (or every marked window in row order). Requires `zwlr_foreign_toplevel_manager_v1`; on an ext-only compositor an explanatory error is printed and the launcher stays open. Session/logout/reboot entries are refused. |
+| Window minimize | `window-minimize` (`minimize`) | `ctrl+m` | In `window` mode (outside inspect), minimize the selected window (or every marked window in row order). Same wlr requirement and error behavior as `window-close`. |
 
 In inspect, the regular navigation actions (`up`, `down`, `left`, `right`, `page-up`, `page-down`, `home`, `end`, `accept`) also apply; `h`/`k`/`j`/`l`/`t` are simply the default inspect bindings. The image zooms from 1x (fit) to 8x in 1.25x steps; at 1x the image is always centred. The context menu opened by `Menu` or right-click offers Copy path, Open, Apply wallpaper, Add/Remove from favorites, `custom-1`-`custom-19`, and Close; only Close leaves inspect. Typing is disabled in inspect, so remapping inspect actions is optional. With the default keymap, `Backspace` with an empty query in `filebrowser` goes to the parent directory; there is no dedicated Backspace action, but binding `Backspace` to another action overrides that behavior.
 
-Favorites only jump in the two browser modes. In `drun`, `run`, `ssh`, `window`, `combi`, `dmenu`, and `script`, favorite keys do nothing.
+Favorites only jump in the two browser modes. In `drun`, `run`, `ssh`, `window`, `combi`, `dmenu`, `script`, and `history`, favorite keys do nothing.
 
 ### Favorites overlay and slideshow
 

@@ -3,6 +3,7 @@
 use crate::app::{App, DmenuItem, InPlaceAction, Outcome, Selection};
 use crate::config::{Anchor, Colors, CommandTemplate, ImagesConfig, Layout, Margins};
 use crate::dmenu::DmenuBatch;
+use crate::drun;
 use crate::entry::{Action, Entry, ModeId};
 use crate::hit::{self, FrameLayout, Hit};
 use crate::keybind::{self, Action as KeyAction, Chord, Key as ChordKey, Mods};
@@ -17,6 +18,7 @@ use crate::ui::{compute_geometry, geometry_for_size, ImageLayout, Renderer};
 use calloop::channel::Channel;
 use calloop::EventLoop;
 use calloop_wayland_source::WaylandSource;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -106,6 +108,115 @@ struct ExtToplevel {
     identifier: Option<String>,
 }
 
+/// Window mode action requested from the compositor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowRequest {
+    Activate,
+    Close,
+    Minimize,
+}
+
+impl WindowRequest {
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Activate => "activation",
+            Self::Close => "close",
+            Self::Minimize => "minimize",
+        }
+    }
+}
+
+/// In-process most-recently-used order of window keys, most recent first.
+/// `wlr` keys are `"wlr:{n}"`, `ext` keys are `"ext:{n}"`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct WindowMru(Vec<String>);
+
+impl WindowMru {
+    fn touch(&mut self, key: &str) {
+        self.0.retain(|item| item != key);
+        self.0.insert(0, key.to_string());
+    }
+
+    fn remove(&mut self, key: &str) {
+        self.0.retain(|item| item != key);
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    fn rank(&self, key: &str) -> usize {
+        self.0
+            .iter()
+            .position(|item| item == key)
+            .unwrap_or(self.0.len())
+    }
+}
+
+/// Pure snapshot of one toplevel used to build window-mode rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WindowInfo {
+    pub key: String,
+    pub title: Option<String>,
+    pub app_id: Option<String>,
+    pub active: bool,
+    pub minimized: bool,
+    pub fullscreen: bool,
+}
+
+/// Fallback chain for window icons: exact app_id, app_id without `.desktop`,
+/// last dot-separated segment, then the generic executable icon. Keys in
+/// `icons` are lowercase (see `drun::icon_map_from_records`).
+pub(crate) fn lookup_window_icon(icons: &HashMap<String, String>, app_id: &str) -> String {
+    const FALLBACK: &str = "application-x-executable";
+    let app_id = app_id.trim();
+    if app_id.is_empty() {
+        return FALLBACK.to_string();
+    }
+    let lookup = |key: &str| {
+        let key = key.to_lowercase();
+        (!key.is_empty())
+            .then(|| icons.get(&key))
+            .flatten()
+            .cloned()
+    };
+    if let Some(icon) = lookup(app_id) {
+        return icon;
+    }
+    if let Some(stem) = app_id.strip_suffix(".desktop") {
+        if let Some(icon) = lookup(stem) {
+            return icon;
+        }
+    }
+    if let Some(segment) = app_id.rsplit('.').next() {
+        if let Some(icon) = lookup(segment) {
+            return icon;
+        }
+    }
+    FALLBACK.to_string()
+}
+
+/// Map a window request failure to its user-facing message without needing
+/// Wayland proxies, so the strings are unit-testable.
+fn window_request_error(
+    kind: WindowRequest,
+    in_wlr: bool,
+    in_ext: bool,
+    seat_available: bool,
+) -> Option<String> {
+    if in_wlr {
+        return (kind == WindowRequest::Activate && !seat_available)
+            .then(|| "no wl_seat available to activate the window".to_string());
+    }
+    if in_ext {
+        return Some(format!(
+            "window {} requires zwlr_foreign_toplevel_manager_v1; this compositor exposes only ext-foreign-toplevel-list-v1",
+            kind.verb()
+        ));
+    }
+    Some("the selected window is no longer available".to_string())
+}
+
 #[derive(Debug, Clone)]
 enum ScriptRequestKind {
     Initial,
@@ -178,6 +289,8 @@ pub struct Runtime {
     media: Option<MediaSession>,
     image_layout: ImageLayout,
     window_mode: bool,
+    window_mru: WindowMru,
+    window_icons: HashMap<String, String>,
     wlr_toplevel_manager: Option<zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1>,
     wlr_toplevels: Vec<WlrToplevel>,
     ext_toplevel_list: Option<ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1>,
@@ -224,6 +337,11 @@ impl Runtime {
             .ok()
             .and_then(|value| value.parse::<i32>().ok());
         let window_mode = app.mode == ModeId::Window;
+        let window_icons = if window_mode {
+            drun::default_icon_map()
+        } else {
+            HashMap::new()
+        };
         let script_command = app.script_command.clone();
         let pointer_config = PointerConfig::from(app.mouse);
         Ok(Runtime {
@@ -280,6 +398,8 @@ impl Runtime {
             media: None,
             image_layout,
             window_mode,
+            window_mru: WindowMru::default(),
+            window_icons,
             wlr_toplevel_manager: None,
             wlr_toplevels: Vec::new(),
             ext_toplevel_list: None,
@@ -814,6 +934,21 @@ impl Runtime {
                         self.handle_script_accept();
                         return true;
                     }
+                    // Window management is scoped to window mode and ignored in
+                    // inspect: inspect owns its own keys (P2-C). Failure keeps
+                    // the launcher open and logs the reason.
+                    KeyAction::WindowClose
+                        if self.app.mode == ModeId::Window && !self.app.inspect_active() =>
+                    {
+                        self.close_windows();
+                        return true;
+                    }
+                    KeyAction::WindowMinimize
+                        if self.app.mode == ModeId::Window && !self.app.inspect_active() =>
+                    {
+                        self.minimize_windows();
+                        return true;
+                    }
                     _ => {
                         self.dispatch_key_action(action);
                         return true;
@@ -1003,7 +1138,10 @@ impl Runtime {
         );
         let hud_click =
             self.app.inspect_active() && !self.app.menu_open() && hit == Hit::InspectHud;
-        let out = self.pointer_state.on_left_press(&layout, Instant::now());
+        let mods = self.current_mods();
+        let out = self
+            .pointer_state
+            .on_left_press(&layout, Instant::now(), mods);
         self.apply_pointer(&out);
         if hud_click {
             self.app.toggle_hud();
@@ -1059,6 +1197,29 @@ impl Runtime {
                 }
                 PointerAction::Select(row) => {
                     if self.app.select_row_at(*row) {
+                        self.dirty = true;
+                    }
+                }
+                PointerAction::ToggleMark(row) => {
+                    if self.app.multi_select {
+                        // Ctrl+click marks without moving the selection; the
+                        // row becomes selected too (Q1: without --multi-select
+                        // a modifier click only selects).
+                        let dirty = self.app.select_row_at(*row) | self.app.toggle_mark_row(*row);
+                        if dirty {
+                            self.dirty = true;
+                        }
+                    } else if self.app.select_row_at(*row) {
+                        self.dirty = true;
+                    }
+                }
+                PointerAction::MarkRange(row) => {
+                    if self.app.multi_select {
+                        let dirty = self.app.select_row_at(*row) | self.app.mark_range_to(*row);
+                        if dirty {
+                            self.dirty = true;
+                        }
+                    } else if self.app.select_row_at(*row) {
                         self.dirty = true;
                     }
                 }
@@ -1216,18 +1377,50 @@ impl Runtime {
         let Some(template) = self.app.custom_action(slot).cloned() else {
             return;
         };
-        let Some(path) = self
-            .app
-            .selected_entry()
-            .and_then(|entry| entry.media.as_ref())
-            .map(|media| media.path.clone())
-        else {
+        // With --multi-select, custom slots receive every marked image path in
+        // row order ({paths}/{paths_nul}); otherwise the selected row only.
+        let mut paths: Vec<PathBuf> = Vec::new();
+        if self.app.multi_select && !self.app.marked.is_empty() {
+            for index in self.app.marked_entries_in_row_order() {
+                if let Some(media) = self
+                    .app
+                    .entries
+                    .get(index)
+                    .and_then(|entry| entry.media.as_ref())
+                {
+                    paths.push(media.path.clone());
+                }
+            }
+        }
+        if paths.is_empty() {
+            let Some(path) = self
+                .app
+                .selected_entry()
+                .and_then(|entry| entry.media.as_ref())
+                .map(|media| media.path.clone())
+            else {
+                return;
+            };
+            paths.push(path);
+        }
+        if paths.is_empty() {
             return;
-        };
+        }
         let output = self.focused_output_name();
-        if let Err(err) = crate::wallpaper::run_custom_action(&template, &path, output.as_deref()) {
+        if let Err(err) =
+            crate::wallpaper::run_custom_action_paths(&template, &paths, output.as_deref())
+        {
             eprintln!("foto: custom action {slot}: {err}");
         }
+    }
+
+    /// Current keyboard modifier state, used by pointer integration so
+    /// Ctrl+click / Shift+click match the keyboard keymap.
+    fn current_mods(&self) -> Mods {
+        self.xkb_state
+            .as_ref()
+            .map(keybind::mods_from_state)
+            .unwrap_or_default()
     }
 
     /// Execute an outcome returned by the app. In-place menu actions keep the
@@ -1389,20 +1582,13 @@ impl Runtime {
     }
 
     fn finish(&mut self, selection: Selection, exit_code: i32) {
-        let selection = match selection {
-            Selection::Wallpaper { path, output: None } => Selection::Wallpaper {
-                path,
-                output: self.focused_output_name(),
-            },
-            Selection::Window(key) => {
-                if let Err(err) = self.activate_window(&key) {
-                    eprintln!("foto: {err}");
-                    self.cancel();
-                    return;
-                }
-                Selection::Window(key)
+        let selection = match self.finalize_selection(selection) {
+            Ok(selection) => selection,
+            Err(err) => {
+                eprintln!("foto: {err}");
+                self.cancel();
+                return;
             }
-            other => other,
         };
         self.outcome = Some(WindowOutcome::Accept {
             selection,
@@ -1411,6 +1597,31 @@ impl Runtime {
         self.running = false;
         self.repeat_key = None;
         self.repeat_next = None;
+    }
+
+    /// Resolve selections that need runtime state before leaving the window:
+    /// fill the focused output for wallpaper actions, activate windows, and
+    /// recurse into batches so every window activation is attempted. All other
+    /// kinds pass through unchanged.
+    fn finalize_selection(&mut self, selection: Selection) -> Result<Selection, String> {
+        match selection {
+            Selection::Wallpaper { path, output: None } => Ok(Selection::Wallpaper {
+                path,
+                output: self.focused_output_name(),
+            }),
+            Selection::Window(key) => {
+                self.activate_window(&key)?;
+                Ok(Selection::Window(key))
+            }
+            Selection::Batch(items) => {
+                let mut finalized = Vec::with_capacity(items.len());
+                for item in items {
+                    finalized.push(self.finalize_selection(item)?);
+                }
+                Ok(Selection::Batch(finalized))
+            }
+            other => Ok(other),
+        }
     }
 
     fn cancel(&mut self) {
@@ -1429,112 +1640,91 @@ impl Runtime {
     }
 
     fn window_notice_entry(&self, text: &str) -> Entry {
-        Entry {
-            text: text.to_string(),
-            extra: None,
-            info: None,
-            icon: None,
-            selectable: false,
-            source_index: 0,
-            action: Action::None,
-            bias: 0,
-            frecency_key: None,
-            origin: self.app.mode,
-            media: None,
-        }
+        notice_entry(text, self.app.mode)
     }
 
     fn rebuild_window_entries(&mut self) {
         if !self.window_mode {
             return;
         }
+        // Preserve marks and the selected row across rebuilds by window key:
+        // replace_mode below clears marks and resets selection, and unrelated
+        // Done events must not drop either.
+        let marked_keys: Vec<String> = self
+            .app
+            .marked_entries_in_row_order()
+            .into_iter()
+            .filter_map(
+                |index| match self.app.entries.get(index).map(|entry| &entry.action) {
+                    Some(Action::Window(key)) => Some(key.clone()),
+                    _ => None,
+                },
+            )
+            .collect();
+        let selected_key = match self.app.selected_entry().map(|entry| &entry.action) {
+            Some(Action::Window(key)) => Some(key.clone()),
+            _ => None,
+        };
         let prompt = self.app.prompt.clone();
-        let mut entries: Vec<Entry> = Vec::new();
-        if self.wlr_toplevel_manager.is_some() {
-            for (index, toplevel) in self.wlr_toplevels.iter().enumerate() {
-                let app_id = toplevel.app_id.clone().unwrap_or_default();
-                let title = toplevel
-                    .title
-                    .clone()
-                    .filter(|title| !title.is_empty())
-                    .or_else(|| (!app_id.is_empty()).then(|| app_id.clone()))
-                    .unwrap_or_else(|| "(untitled)".to_string());
-                let active = toplevel.states.contains(&2);
-                let minimized = toplevel.states.contains(&1);
-                let fullscreen = toplevel.states.contains(&3);
-                let mut markers = Vec::new();
-                if active {
-                    markers.push("●");
-                }
-                if minimized {
-                    markers.push("[min]");
-                }
-                if fullscreen {
-                    markers.push("[full]");
-                }
-                let text = if markers.is_empty() {
-                    title
-                } else {
-                    format!("{} {}", markers.join(" "), title)
-                };
-                entries.push(Entry {
-                    text,
-                    extra: (!app_id.is_empty()).then(|| app_id.clone()),
-                    info: (!app_id.is_empty()).then_some(app_id),
-                    icon: Some("application-x-executable".to_string()),
-                    selectable: true,
-                    source_index: index,
-                    action: Action::Window(toplevel.key.clone()),
-                    bias: i32::from(active),
-                    frecency_key: None,
-                    origin: ModeId::Window,
-                    media: None,
-                });
-            }
-            if entries.is_empty() {
-                entries.push(self.window_notice_entry("No open windows"));
-            }
-        } else if self.ext_toplevel_list.is_some() {
-            for (index, toplevel) in self.ext_toplevels.iter().enumerate() {
-                let app_id = toplevel.app_id.clone().unwrap_or_default();
-                let title = toplevel
-                    .title
-                    .clone()
-                    .filter(|title| !title.is_empty())
-                    .or_else(|| (!app_id.is_empty()).then(|| app_id.clone()))
-                    .unwrap_or_else(|| "(untitled)".to_string());
-                entries.push(Entry {
-                    text: title,
-                    extra: (!app_id.is_empty()).then(|| app_id.clone()),
-                    info: (!app_id.is_empty()).then_some(app_id),
-                    icon: Some("application-x-executable".to_string()),
-                    selectable: true,
-                    source_index: index,
-                    action: Action::Window(toplevel.key.clone()),
-                    bias: 0,
-                    frecency_key: None,
-                    origin: ModeId::Window,
-                    media: None,
-                });
-            }
-            if entries.is_empty() {
-                entries.push(self.window_notice_entry(
-                    "No open windows (compositor exposes ext-foreign-toplevel-list only)",
-                ));
-            } else {
-                entries.push(self.window_notice_entry(
-                    "Activation needs zwlr_foreign_toplevel_manager_v1; this compositor exposes only ext-foreign-toplevel-list-v1",
-                ));
-            }
-        } else {
-            entries.push(self.window_notice_entry(
-                "Window switching is unavailable: the compositor exposes neither zwlr_foreign_toplevel_manager_v1 nor ext-foreign-toplevel-list-v1",
-            ));
-        }
-        for (index, entry) in entries.iter_mut().enumerate() {
-            entry.source_index = index;
-        }
+        let wlr_infos: Vec<WindowInfo> = self
+            .wlr_toplevels
+            .iter()
+            .map(|toplevel| WindowInfo {
+                key: toplevel.key.clone(),
+                title: toplevel.title.clone(),
+                app_id: toplevel.app_id.clone(),
+                active: toplevel.states.contains(&2),
+                minimized: toplevel.states.contains(&1),
+                fullscreen: toplevel.states.contains(&3),
+            })
+            .collect();
+        let ext_infos: Vec<WindowInfo> = self
+            .ext_toplevels
+            .iter()
+            .map(|toplevel| WindowInfo {
+                key: toplevel.key.clone(),
+                title: toplevel.title.clone(),
+                app_id: toplevel.app_id.clone(),
+                active: false,
+                minimized: false,
+                fullscreen: false,
+            })
+            .collect();
+        let entries = build_window_entries(
+            self.wlr_toplevel_manager
+                .is_some()
+                .then_some(wlr_infos.as_slice()),
+            self.ext_toplevel_list
+                .is_some()
+                .then_some(ext_infos.as_slice()),
+            &self.window_icons,
+            &self.window_mru,
+            ModeId::Window,
+        );
         self.app.replace_mode(ModeId::Window, entries, prompt);
+        // Restore marks by window key; closed marked windows are dropped.
+        let restored: Vec<usize> = self
+            .app
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(entry_index, entry)| match &entry.action {
+                Action::Window(key) if marked_keys.contains(key) => Some(entry_index),
+                _ => None,
+            })
+            .collect();
+        for entry_index in restored {
+            self.app.set_marked(entry_index, true);
+        }
+        // Restore the selected row by window key when it still exists; else
+        // keep replace_mode's first-selectable choice.
+        if let Some(selected_key) = selected_key {
+            if let Some(row) = self.app.rows.iter().position(|row| {
+                matches!(&self.app.entries[row.entry].action, Action::Window(key) if *key == selected_key)
+            }) {
+                self.app.select_row_at(row);
+            }
+        }
         self.dirty = true;
     }
 
@@ -1752,22 +1942,88 @@ impl Runtime {
         self.dispatch_key_action(KeyAction::Accept);
     }
 
+    /// Activate one window and record it in the MRU order on success.
     fn activate_window(&mut self, key: &str) -> Result<(), String> {
+        self.window_request(WindowRequest::Activate, key)?;
+        self.window_mru.touch(key);
+        Ok(())
+    }
+
+    /// Send an activate/close/minimize request for one window key. The
+    /// wlr foreign-toplevel protocol carries all three requests; the ext
+    /// list-only protocol carries none, so ext-only keys fail gracefully
+    /// with a message naming the missing request.
+    fn window_request(&mut self, kind: WindowRequest, key: &str) -> Result<(), String> {
         if let Some(toplevel) = self.wlr_toplevels.iter().find(|item| item.key == key) {
-            let Some(seat) = self._seat.clone() else {
-                return Err("no wl_seat available to activate the window".to_string());
-            };
-            toplevel.handle.activate(&seat);
+            let seat_available = self._seat.is_some();
+            if let Some(err) = window_request_error(kind, true, false, seat_available) {
+                return Err(err);
+            }
+            match kind {
+                WindowRequest::Activate => {
+                    if let Some(seat) = self._seat.clone() {
+                        toplevel.handle.activate(&seat);
+                    }
+                }
+                WindowRequest::Close => toplevel.handle.close(),
+                WindowRequest::Minimize => toplevel.handle.set_minimized(),
+            }
             let _ = self.conn.flush();
             return Ok(());
         }
         if self.ext_toplevels.iter().any(|item| item.key == key) {
-            return Err(
-                "window activation requires zwlr_foreign_toplevel_manager_v1; this compositor exposes only ext-foreign-toplevel-list-v1"
-                    .to_string(),
-            );
+            return Err(window_request_error(kind, false, true, false).unwrap_or_default());
         }
         Err("the selected window is no longer available".to_string())
+    }
+
+    /// `(key, text)` targets for a close/minimize action: all marked window
+    /// rows in row order under --multi-select, otherwise the selected row.
+    fn selected_window_targets(&self) -> Vec<(String, String)> {
+        let mut targets: Vec<(String, String)> = Vec::new();
+        if self.app.multi_select && !self.app.marked.is_empty() {
+            for index in self.app.marked_entries_in_row_order() {
+                if let Some(entry) = self.app.entries.get(index) {
+                    if let Action::Window(key) = &entry.action {
+                        targets.push((key.clone(), entry.text.clone()));
+                    }
+                }
+            }
+        }
+        if targets.is_empty() {
+            if let Some(entry) = self.app.selected_entry() {
+                if let Action::Window(key) = &entry.action {
+                    targets.push((key.clone(), entry.text.clone()));
+                }
+            }
+        }
+        targets
+    }
+
+    fn close_windows(&mut self) {
+        for (key, text) in self.selected_window_targets() {
+            // Q9: refuse to close window entries that name a session/logout
+            // or power action; closing the launcher must never log the user out.
+            if is_session_power_entry(&text) {
+                eprintln!("foto: refusing to close session/logout entry");
+                continue;
+            }
+            if let Err(err) = self.window_request(WindowRequest::Close, &key) {
+                eprintln!("foto: {err}");
+                continue;
+            }
+            self.dirty = true;
+        }
+    }
+
+    fn minimize_windows(&mut self) {
+        for (key, _text) in self.selected_window_targets() {
+            if let Err(err) = self.window_request(WindowRequest::Minimize, &key) {
+                eprintln!("foto: {err}");
+                continue;
+            }
+            self.dirty = true;
+        }
     }
 
     fn navigate(&mut self, path: PathBuf) {
@@ -2048,6 +2304,146 @@ fn window_title_fallback(title: &Option<String>, app_id: &Option<String>) -> Str
         .filter(|title| !title.is_empty())
         .or_else(|| app_id.clone().filter(|app_id| !app_id.is_empty()))
         .unwrap_or_else(|| "(untitled)".to_string())
+}
+
+/// Whether a window entry's text names a session/power action (logout,
+/// reboot, shutdown, …). Q9: closing such an entry through the window-mode
+/// close binding is refused so Ctrl+W/Delete can never act as "log out".
+fn is_session_power_entry(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    [
+        "logout",
+        "log out",
+        "log-off",
+        "logoff",
+        "reboot",
+        "shutdown",
+        "poweroff",
+        "power off",
+        "restart",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+/// Build a non-selectable notice row used by window mode (and script errors).
+fn notice_entry(text: &str, origin: ModeId) -> Entry {
+    Entry {
+        text: text.to_string(),
+        extra: None,
+        info: None,
+        icon: None,
+        selectable: false,
+        source_index: 0,
+        action: Action::None,
+        bias: 0,
+        frecency_key: None,
+        origin,
+        media: None,
+    }
+}
+
+/// Build window-mode entries from pure snapshots. `wlr` is `Some` when
+/// `zwlr_foreign_toplevel_manager_v1` is available (it carries active/minimized
+/// state and the activate/close/minimize requests); `ext` is `Some` when only
+/// `ext_foreign_toplevel_list_v1` is available (list-only, no state or
+/// requests). Ordering: active wlr toplevels first (bias `20_000 + recency`),
+/// then MRU order (`recency = (m - r).max(0)`); notices have bias 0 and sort
+/// last. `source_index` is assigned sequentially over the final vector,
+/// including notices.
+pub(crate) fn build_window_entries(
+    wlr: Option<&[WindowInfo]>,
+    ext: Option<&[WindowInfo]>,
+    icons: &HashMap<String, String>,
+    mru: &WindowMru,
+    origin: ModeId,
+) -> Vec<Entry> {
+    let mut entries: Vec<Entry> = Vec::new();
+    let m = mru.0.len() as i32;
+    let bias_for = |key: &str, active: bool| {
+        let r = mru.rank(key) as i32;
+        let recency = (m - r).max(0);
+        if active {
+            20_000 + recency
+        } else {
+            recency
+        }
+    };
+    if let Some(toplevels) = wlr {
+        for toplevel in toplevels {
+            let app_id = toplevel.app_id.clone().unwrap_or_default();
+            let title = window_title_fallback(&toplevel.title, &toplevel.app_id);
+            let mut markers = Vec::new();
+            if toplevel.active {
+                markers.push("●");
+            }
+            if toplevel.minimized {
+                markers.push("[min]");
+            }
+            if toplevel.fullscreen {
+                markers.push("[full]");
+            }
+            let text = if markers.is_empty() {
+                title
+            } else {
+                format!("{} {}", markers.join(" "), title)
+            };
+            entries.push(Entry {
+                text,
+                extra: (!app_id.is_empty()).then(|| app_id.clone()),
+                info: (!app_id.is_empty()).then_some(app_id.clone()),
+                icon: Some(lookup_window_icon(icons, &app_id)),
+                selectable: true,
+                source_index: 0,
+                action: Action::Window(toplevel.key.clone()),
+                bias: bias_for(&toplevel.key, toplevel.active),
+                frecency_key: None,
+                origin: ModeId::Window,
+                media: None,
+            });
+        }
+        if entries.is_empty() {
+            entries.push(notice_entry("No open windows", origin));
+        }
+    } else if let Some(toplevels) = ext {
+        for toplevel in toplevels {
+            let app_id = toplevel.app_id.clone().unwrap_or_default();
+            let title = window_title_fallback(&toplevel.title, &toplevel.app_id);
+            entries.push(Entry {
+                text: title,
+                extra: (!app_id.is_empty()).then(|| app_id.clone()),
+                info: (!app_id.is_empty()).then_some(app_id.clone()),
+                icon: Some(lookup_window_icon(icons, &app_id)),
+                selectable: true,
+                source_index: 0,
+                action: Action::Window(toplevel.key.clone()),
+                bias: bias_for(&toplevel.key, false),
+                frecency_key: None,
+                origin: ModeId::Window,
+                media: None,
+            });
+        }
+        if entries.is_empty() {
+            entries.push(notice_entry(
+                "No open windows (compositor exposes ext-foreign-toplevel-list only)",
+                origin,
+            ));
+        } else {
+            entries.push(notice_entry(
+                "Activation needs zwlr_foreign_toplevel_manager_v1; this compositor exposes only ext-foreign-toplevel-list-v1",
+                origin,
+            ));
+        }
+    } else {
+        entries.push(notice_entry(
+            "Window switching is unavailable: the compositor exposes neither zwlr_foreign_toplevel_manager_v1 nor ext_foreign_toplevel_list_v1",
+            origin,
+        ));
+    }
+    for (index, entry) in entries.iter_mut().enumerate() {
+        entry.source_index = index;
+    }
+    entries
 }
 
 /// Whether a custom-input script callback (`ROFI_RETV=2`) with no rows should
@@ -2350,6 +2746,7 @@ impl Dispatch<zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1, ()
             zwlr_foreign_toplevel_manager_v1::Event::Toplevel { toplevel } => {
                 state.window_counter += 1;
                 let key = format!("wlr:{}", state.window_counter);
+                state.window_mru.touch(&key);
                 state.wlr_toplevels.push(WlrToplevel {
                     key,
                     handle: toplevel,
@@ -2362,6 +2759,7 @@ impl Dispatch<zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1, ()
             zwlr_foreign_toplevel_manager_v1::Event::Finished => {
                 state.wlr_toplevel_manager = None;
                 state.wlr_toplevels.clear();
+                state.window_mru.clear();
                 state.rebuild_window_entries();
             }
             _ => {}
@@ -2417,13 +2815,28 @@ impl Dispatch<zwlr_foreign_toplevel_handle_v1::ZwlrForeignToplevelHandleV1, ()> 
                     .iter_mut()
                     .find(|toplevel| toplevel.handle.id() == id)
                 {
+                    let was_active = toplevel.states.contains(&2);
+                    let active = flags.contains(&2);
                     toplevel.states = flags;
+                    if !was_active && active {
+                        let key = toplevel.key.clone();
+                        state.window_mru.touch(&key);
+                    }
                 }
             }
             zwlr_foreign_toplevel_handle_v1::Event::Done => {
                 state.rebuild_window_entries();
             }
             zwlr_foreign_toplevel_handle_v1::Event::Closed => {
+                for key in state
+                    .wlr_toplevels
+                    .iter()
+                    .filter(|toplevel| toplevel.handle.id() == id)
+                    .map(|toplevel| toplevel.key.clone())
+                    .collect::<Vec<_>>()
+                {
+                    state.window_mru.remove(&key);
+                }
                 state
                     .wlr_toplevels
                     .retain(|toplevel| toplevel.handle.id() != id);
@@ -2447,6 +2860,7 @@ impl Dispatch<ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1, ()> for Ru
             ext_foreign_toplevel_list_v1::Event::Toplevel { toplevel } => {
                 state.window_counter += 1;
                 let key = format!("ext:{}", state.window_counter);
+                state.window_mru.touch(&key);
                 state.ext_toplevels.push(ExtToplevel {
                     key,
                     handle: toplevel,
@@ -2459,6 +2873,7 @@ impl Dispatch<ext_foreign_toplevel_list_v1::ExtForeignToplevelListV1, ()> for Ru
             ext_foreign_toplevel_list_v1::Event::Finished => {
                 state.ext_toplevel_list = None;
                 state.ext_toplevels.clear();
+                state.window_mru.clear();
                 state.rebuild_window_entries();
             }
             _ => {}
@@ -2515,6 +2930,15 @@ impl Dispatch<ext_foreign_toplevel_handle_v1::ExtForeignToplevelHandleV1, ()> fo
                 state.rebuild_window_entries();
             }
             ext_foreign_toplevel_handle_v1::Event::Closed => {
+                for key in state
+                    .ext_toplevels
+                    .iter()
+                    .filter(|toplevel| toplevel.handle.id() == id)
+                    .map(|toplevel| toplevel.key.clone())
+                    .collect::<Vec<_>>()
+                {
+                    state.window_mru.remove(&key);
+                }
                 state
                     .ext_toplevels
                     .retain(|toplevel| toplevel.handle.id() != id);
@@ -2955,5 +3379,387 @@ mod tests {
         );
         assert_eq!(app.prompt, "Next");
         assert_eq!(app.rows.len(), 1);
+    }
+
+    // --- P4-D: window MRU, icons, request errors, entry building ---------
+
+    fn window_info(
+        key: &str,
+        title: Option<&str>,
+        app_id: Option<&str>,
+        active: bool,
+        minimized: bool,
+        fullscreen: bool,
+    ) -> WindowInfo {
+        WindowInfo {
+            key: key.to_string(),
+            title: title.map(str::to_string),
+            app_id: app_id.map(str::to_string),
+            active,
+            minimized,
+            fullscreen,
+        }
+    }
+
+    #[test]
+    fn window_mru_touch_remove_clear_and_rank() {
+        let mut mru = WindowMru::default();
+        assert_eq!(mru.rank("wlr:1"), 0);
+        mru.touch("wlr:1");
+        mru.touch("wlr:2");
+        mru.touch("wlr:3");
+        assert_eq!(mru.0, vec!["wlr:3", "wlr:2", "wlr:1"]);
+        assert_eq!(mru.rank("wlr:3"), 0);
+        assert_eq!(mru.rank("wlr:2"), 1);
+        assert_eq!(mru.rank("wlr:1"), 2);
+        // Touching an existing key moves it to the front without duplicating.
+        mru.touch("wlr:1");
+        assert_eq!(mru.0, vec!["wlr:1", "wlr:3", "wlr:2"]);
+        assert_eq!(mru.rank("wlr:2"), 2);
+        // Unknown keys rank after every known key.
+        assert_eq!(mru.rank("wlr:9"), mru.0.len());
+        mru.remove("wlr:3");
+        assert_eq!(mru.0, vec!["wlr:1", "wlr:2"]);
+        mru.remove("missing");
+        assert_eq!(mru.0, vec!["wlr:1", "wlr:2"]);
+        mru.clear();
+        assert!(mru.0.is_empty());
+    }
+
+    #[test]
+    fn lookup_window_icon_falls_back_through_app_id_segments() {
+        let mut icons = HashMap::new();
+        icons.insert(
+            "org.gnome.nautilus".to_string(),
+            "nautilus-icon".to_string(),
+        );
+        icons.insert("kitty".to_string(), "kitty-icon".to_string());
+        icons.insert("firefox-esr".to_string(), "esr-icon".to_string());
+        icons.insert("org.example.app".to_string(), "app-icon".to_string());
+        icons.insert("example".to_string(), "segment-icon".to_string());
+
+        assert_eq!(
+            lookup_window_icon(&icons, "org.gnome.nautilus"),
+            "nautilus-icon"
+        );
+        // The .desktop suffix is stripped before lookup.
+        assert_eq!(
+            lookup_window_icon(&icons, "org.gnome.nautilus.desktop"),
+            "nautilus-icon"
+        );
+        // Case-insensitive keys.
+        assert_eq!(lookup_window_icon(&icons, "Kitty"), "kitty-icon");
+        // Exact dotted app_id wins over the last-segment fallback.
+        assert_eq!(lookup_window_icon(&icons, "org.example.app"), "app-icon");
+        // Last dot-separated segment is tried before the fallback.
+        assert_eq!(lookup_window_icon(&icons, "x.y.example"), "segment-icon");
+        // Empty, unknown and unmatched ids fall back to the executable icon.
+        assert_eq!(lookup_window_icon(&icons, ""), "application-x-executable");
+        assert_eq!(
+            lookup_window_icon(&icons, "   "),
+            "application-x-executable"
+        );
+        assert_eq!(
+            lookup_window_icon(&icons, "unknown.app"),
+            "application-x-executable"
+        );
+        // The suffix is only stripped when it is literally .desktop.
+        assert_eq!(
+            lookup_window_icon(&icons, "firefox-esr.desktop"),
+            "esr-icon"
+        );
+        assert_eq!(
+            lookup_window_icon(&icons, "firefox"),
+            "application-x-executable"
+        );
+    }
+
+    #[test]
+    fn window_request_errors_cover_wlr_ext_and_missing_windows() {
+        // wlr: activate needs a seat, close/minimize do not.
+        assert_eq!(
+            window_request_error(WindowRequest::Activate, true, false, false).as_deref(),
+            Some("no wl_seat available to activate the window")
+        );
+        assert_eq!(
+            window_request_error(WindowRequest::Activate, true, false, true),
+            None
+        );
+        assert_eq!(
+            window_request_error(WindowRequest::Close, true, false, false),
+            None
+        );
+        assert_eq!(
+            window_request_error(WindowRequest::Minimize, true, false, false),
+            None
+        );
+        // ext-only: every request explains the missing wlr protocol.
+        for (kind, verb) in [
+            (WindowRequest::Activate, "activation"),
+            (WindowRequest::Close, "close"),
+            (WindowRequest::Minimize, "minimize"),
+        ] {
+            assert_eq!(
+                window_request_error(kind, false, true, false).as_deref(),
+                Some(
+                    format!(
+                        "window {verb} requires zwlr_foreign_toplevel_manager_v1; this compositor exposes only ext-foreign-toplevel-list-v1"
+                    )
+                    .as_str()
+                )
+            );
+        }
+        // Neither protocol or a vanished window.
+        assert_eq!(
+            window_request_error(WindowRequest::Close, false, false, false).as_deref(),
+            Some("the selected window is no longer available")
+        );
+        assert_eq!(WindowRequest::Activate.verb(), "activation");
+        assert_eq!(WindowRequest::Close.verb(), "close");
+        assert_eq!(WindowRequest::Minimize.verb(), "minimize");
+    }
+
+    #[test]
+    fn window_title_fallback_prefers_title_then_app_id_then_untitled() {
+        assert_eq!(
+            window_title_fallback(&Some("Editor".to_string()), &Some("app".to_string())),
+            "Editor"
+        );
+        assert_eq!(
+            window_title_fallback(&Some(String::new()), &Some("app".to_string())),
+            "app"
+        );
+        assert_eq!(
+            window_title_fallback(&None, &Some("app".to_string())),
+            "app"
+        );
+        assert_eq!(window_title_fallback(&None, &None), "(untitled)");
+        assert_eq!(
+            window_title_fallback(&Some(String::new()), &Some(String::new())),
+            "(untitled)"
+        );
+    }
+
+    #[test]
+    fn session_power_entries_are_refused_for_close() {
+        for text in [
+            "Logout",
+            "Log Out",
+            "log-off",
+            "logoff",
+            "Reboot",
+            "Shutdown",
+            "Power Off",
+            "poweroff",
+            "Restart",
+        ] {
+            assert!(is_session_power_entry(text), "expected refusal for {text}");
+        }
+        for text in ["firefox", "terminal", "Files", "close terminal"] {
+            assert!(
+                !is_session_power_entry(text),
+                "unexpected refusal for {text}"
+            );
+        }
+        // Operates on the whole entry text, which may include markers.
+        assert!(is_session_power_entry("● [min] Logout"));
+        assert!(!is_session_power_entry("● [min] Firefox"));
+    }
+
+    #[test]
+    fn build_window_entries_orders_active_then_mru_and_sets_badges() {
+        let mut icons = HashMap::new();
+        icons.insert("org.gnome.nautilus".to_string(), "nautilus".to_string());
+        let mut mru = WindowMru::default();
+        mru.touch("wlr:1");
+        mru.touch("wlr:2");
+        mru.touch("wlr:3");
+        let wlr = vec![
+            window_info(
+                "wlr:1",
+                Some("Terminal"),
+                Some("kitty"),
+                false,
+                false,
+                false,
+            ),
+            window_info(
+                "wlr:2",
+                Some("Files"),
+                Some("org.gnome.nautilus"),
+                true,
+                true,
+                false,
+            ),
+            window_info("wlr:3", None, Some("org.example.app"), false, false, true),
+        ];
+        let entries = build_window_entries(Some(&wlr), None, &icons, &mru, ModeId::Window);
+        assert_eq!(entries.len(), 3);
+        // `build_window_entries` keeps the compositor order and encodes
+        // ranking in `bias`; App sorting turns that into active->MRU order.
+        let by_key = |key: &str| {
+            entries
+                .iter()
+                .find(|entry| entry.action == Action::Window(key.to_string()))
+                .expect("window entry")
+        };
+        let active = by_key("wlr:2");
+        assert_eq!(active.text, "● [min] Files");
+        assert_eq!(active.info.as_deref(), Some("org.gnome.nautilus"));
+        assert_eq!(active.extra.as_deref(), Some("org.gnome.nautilus"));
+        assert_eq!(active.icon.as_deref(), Some("nautilus"));
+        assert_eq!(active.origin, ModeId::Window);
+        // MRU: wlr:3 was touched last (recency 3), wlr:1 first (recency 1).
+        let recent = by_key("wlr:3");
+        assert_eq!(recent.text, "[full] org.example.app");
+        assert_eq!(recent.info.as_deref(), Some("org.example.app"));
+        assert_eq!(recent.icon.as_deref(), Some("application-x-executable"));
+        let oldest = by_key("wlr:1");
+        assert_eq!(oldest.text, "Terminal");
+        assert_eq!(oldest.bias, 1);
+        assert!(active.bias > recent.bias);
+        assert!(recent.bias > oldest.bias);
+        // The App sorts by bias: active first, then MRU order.
+        let app = App::new(ModeId::Window, entries, crate::app::Settings::default());
+        let order: Vec<String> = app
+            .rows
+            .iter()
+            .map(|row| app.entries[row.entry].text.clone())
+            .collect();
+        assert_eq!(
+            order,
+            vec!["● [min] Files", "[full] org.example.app", "Terminal"]
+        );
+        // No app_id -> no info/extra, fallback icon, title fallback chain.
+        let wlr = vec![window_info("wlr:7", None, None, false, false, false)];
+        let entries = build_window_entries(
+            Some(&wlr),
+            None,
+            &HashMap::new(),
+            &WindowMru::default(),
+            ModeId::Window,
+        );
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].text, "(untitled)");
+        assert_eq!(entries[0].info, None);
+        assert_eq!(entries[0].extra, None);
+        assert_eq!(entries[0].icon.as_deref(), Some("application-x-executable"));
+        assert!(entries[0].selectable);
+        assert_eq!(entries[0].source_index, 0);
+    }
+
+    #[test]
+    fn build_window_entries_wlr_empty_shows_notice() {
+        let entries = build_window_entries(
+            Some(&[]),
+            None,
+            &HashMap::new(),
+            &WindowMru::default(),
+            ModeId::Window,
+        );
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].text, "No open windows");
+        assert!(!entries[0].selectable);
+        assert_eq!(entries[0].action, Action::None);
+        assert_eq!(entries[0].bias, 0);
+        assert_eq!(entries[0].source_index, 0);
+        assert_eq!(entries[0].origin, ModeId::Window);
+    }
+
+    #[test]
+    fn build_window_entries_ext_only_is_mru_ordered_and_appends_notice() {
+        let mut icons = HashMap::new();
+        icons.insert("firefox".to_string(), "ff".to_string());
+        let mut mru = WindowMru::default();
+        mru.touch("ext:1");
+        mru.touch("ext:2");
+        let ext = vec![
+            window_info("ext:1", Some("Docs"), Some("firefox"), false, false, false),
+            window_info("ext:2", Some("Chat"), Some("slack"), false, false, false),
+        ];
+        let entries = build_window_entries(None, Some(&ext), &icons, &mru, ModeId::Window);
+        assert_eq!(entries.len(), 3, "two windows plus the activation notice");
+        // ext:2 is the most recently used, ext:1 the oldest.
+        let recent = &entries[1];
+        assert_eq!(recent.action, Action::Window("ext:2".to_string()));
+        assert_eq!(recent.text, "Chat");
+        assert_eq!(recent.info.as_deref(), Some("slack"));
+        assert_eq!(recent.bias, 2);
+        let oldest = &entries[0];
+        assert_eq!(oldest.action, Action::Window("ext:1".to_string()));
+        assert_eq!(oldest.text, "Docs");
+        assert_eq!(oldest.icon.as_deref(), Some("ff"));
+        assert_eq!(oldest.bias, 1);
+        // App sorting puts the most recent ext window first and the notice last.
+        let app = App::new(
+            ModeId::Window,
+            entries.clone(),
+            crate::app::Settings::default(),
+        );
+        let order: Vec<String> = app
+            .rows
+            .iter()
+            .map(|row| app.entries[row.entry].text.clone())
+            .collect();
+        assert_eq!(order[0], "Chat");
+        assert!(order[1] == "Docs");
+        assert!(order[2].starts_with("Activation needs"));
+        // ext list has no active/minimized/fullscreen markers.
+        let ext = vec![window_info(
+            "ext:3",
+            Some("Max"),
+            Some("app"),
+            true,
+            true,
+            true,
+        )];
+        let entries = build_window_entries(
+            None,
+            Some(&ext),
+            &HashMap::new(),
+            &WindowMru::default(),
+            ModeId::Window,
+        );
+        assert_eq!(entries[0].text, "Max");
+        // Notice row is non-selectable and comes last.
+        let notice = entries.last().expect("notice");
+        assert_eq!(
+            notice.text,
+            "Activation needs zwlr_foreign_toplevel_manager_v1; this compositor exposes only ext-foreign-toplevel-list-v1"
+        );
+        assert!(!notice.selectable);
+        assert_eq!(notice.action, Action::None);
+        assert_eq!(notice.source_index, entries.len() - 1);
+    }
+
+    #[test]
+    fn build_window_entries_ext_empty_and_no_protocol_notices() {
+        let entries = build_window_entries(
+            None,
+            Some(&[]),
+            &HashMap::new(),
+            &WindowMru::default(),
+            ModeId::Window,
+        );
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].text,
+            "No open windows (compositor exposes ext-foreign-toplevel-list only)"
+        );
+        assert!(!entries[0].selectable);
+        let entries = build_window_entries(
+            None,
+            None,
+            &HashMap::new(),
+            &WindowMru::default(),
+            ModeId::Window,
+        );
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            entries[0].text,
+            "Window switching is unavailable: the compositor exposes neither zwlr_foreign_toplevel_manager_v1 nor ext_foreign_toplevel_list_v1"
+        );
+        assert!(!entries[0].selectable);
+        assert_eq!(entries[0].source_index, 0);
     }
 }

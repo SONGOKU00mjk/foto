@@ -151,9 +151,21 @@ fn execute_with_limit(
     if let Some(data) = data {
         command.env("ROFI_DATA", data).env("FOTO_DATA", data);
     }
-    let mut child = command
-        .spawn()
-        .map_err(|err| format!("cannot start script: {err}"))?;
+    // Executing a script that another thread/process still has open for write
+    // briefly fails with ETXTBSY; retry a few times instead of failing the mode.
+    let mut child = {
+        let mut attempts = 0u32;
+        loop {
+            match command.spawn() {
+                Ok(child) => break child,
+                Err(err) if err.raw_os_error() == Some(libc::ETXTBSY) && attempts < 10 => {
+                    attempts += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(err) => return Err(format!("cannot start script: {err}")),
+            }
+        }
+    };
     let captured = util::capture_child_bounded(&mut child, limit)
         .map_err(|err| format!("script failed: {err}"))?;
     if captured.overflow {

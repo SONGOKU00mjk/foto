@@ -61,7 +61,7 @@ Headers and rows may also have `\r\n` line endings.
 | `--format s`, `-format s` | Display text (the default). If both index and format are given, the last one wins. |
 | `--accept-nth N` | The N-th whitespace-separated field of the display text (1-based); an empty line is printed when the field is missing. This takes precedence over `--index`. |
 
-`--multi-select` enables marking. `Shift+Enter` (the `accept-terminal` action) toggles a mark on the current row and moves down; `Enter` prints all marked rows, one per line, in source order. If no rows are marked, `Enter` behaves like a normal single selection. Marked rows ignore nonselectable entries.
+`--multi-select` enables marking. `Shift+Enter` (the `accept-terminal` action) and `Ctrl+Space` (the `toggle-mark` action) toggle a mark on the current row and move down; `Ctrl+click` toggles a row's mark, and `Shift+click` marks the range from the anchor row (pointer input). `Enter` prints all marked rows, one per line, in current row order; `--index` and `--accept-nth` apply to each printed row. If no rows are marked, `Enter` behaves like a normal single selection. Marked rows ignore nonselectable entries. Without `--multi-select`, `Ctrl+Space` does nothing, `Shift+Enter` behaves like `Enter`, and modifier clicks only select the row.
 
 When no selectable row is selected — the query matches nothing, or it matches only `nonselectable` rows — and the query is non-empty, pressing `Enter` accepts the typed text as custom input (exit status 0, printed to stdout). `--only-match` / `-no-custom` (or a `no-custom` header) disables this; in that case `Enter` does nothing. A non-empty query with a selectable matching row accepts the selected row, not the query. `--index` falls back to the typed text for custom input; `--accept-nth` still applies.
 
@@ -87,7 +87,7 @@ Other flags:
 printf '%s\n' ~/Pictures/A.png ~/Pictures/B.png | foto --dmenu --image-preview
 ```
 
-The equivalent subcommand forms are `foto images -` and `foto wallpaper -`. Each path is checked and unsupported or missing files are skipped. In the browser, `Enter` on an image applies it with the configured wallpaper action. Paths passed as arguments work the same way (`foto images DIR`), and `foto wallpaper FILE` with a single file applies it immediately without opening a window.
+The equivalent subcommand forms are `foto images -` and `foto wallpaper -`. The stdin list is capped at 64 MiB; a larger stream is rejected with an error on stderr and exit status 1. Each path is checked and unsupported or missing files are skipped. In the browser, `Enter` on an image applies it with the configured wallpaper action. Paths passed as arguments work the same way (`foto images DIR`), and `foto wallpaper FILE` with a single file applies it immediately without opening a window.
 
 ## Script mode (`modi`)
 
@@ -203,7 +203,7 @@ The accepted row is printed like a dmenu selection:
 - Default: display text.
 - `--index` / `--format i`: the row's 0-based source index (custom input prints its text, since it has no row).
 - `--accept-nth N`: the N-th whitespace-separated field of the display text.
-- `--multi-select`: `Shift+Enter` marks rows; `Enter` prints marked rows in source order. Without marked rows, the selected row is printed.
+- `--multi-select`: `Shift+Enter` and `Ctrl+Space` mark rows; `Ctrl+click` toggles a mark and `Shift+click` marks a range; `Enter` prints marked rows in current row order, one per line. Without marked rows, the selected row is printed.
 
 `foto --show script` (a session mode) exits 0 on accept and on `Escape`; it prints only on accept. If the initial invocation fails, the window opens with a notice row (`Script error: ...`); if a later invocation fails, the error is printed on stderr and the list stays usable. A missing `[script] command` is an error at startup.
 
@@ -240,7 +240,7 @@ With an argv command such as `["/home/me/.local/share/foto/demo-modi.sh"]`, the 
 
 ## Custom actions
 
-`[custom]` slots `custom-1`..`custom-19` bind commands to keys for the image and file browsers. Use the same placeholder rules as `[wallpaper] command`:
+`[custom]` slots `custom-1`..`custom-19` bind commands to keys for the image and file browsers (and dmenu's custom-key exit). Use the same placeholder rules as `[wallpaper] command`:
 
 ```toml
 [custom]
@@ -254,10 +254,12 @@ custom-2 = ["ctrl+o"]
 
 Placeholders: `{path}` (canonical path, shell-quoted in shell templates), `{raw_path}` (unquoted), `{filename}`, `{dir}`, `{output}`, `{width}`, `{height}`. A string is run with `sh -c`; an argv list is executed directly with each placeholder filling one argument. Values are those of the selected entry; `{output}` is the focused Wayland output. A missing `{output}` or unreadable image dimensions is reported on stderr and the command is not run.
 
+Multi-mark placeholders (images/filebrowser with `--multi-select` and marks): `{paths}` and `{paths_nul}` expand to every marked path in current row order (canonical, like `{path}`). In a **shell** template `{paths}` becomes a shell-quoted space-separated list; `{paths_nul}` is an error (`placeholder {paths_nul} cannot be represented in a shell command; use {paths} or an argv list`). In an **argv** template, a whole-argument `{paths}` or `{paths_nul}` expands to one argument per path (N args); embedding either placeholder inside a longer argument is an error (`placeholder {paths}/{paths_nul} must be a whole argv argument`). With no marks, both expand to the selected entry's path. `{path}`, `{raw_path}`, `{filename}`, `{dir}`, `{width}`, and `{height}` keep describing the first marked path; `{output}` is unchanged.
+
 Behavior by mode:
 
-- **`images` / `filebrowser`** — the command runs detached (foto does not wait for it) and the browser stays open. This is intended for copy/open/rotate-style actions.
-- **`dmenu`** — the key exits immediately with status `10 + slot` (custom-1 → 10, custom-19 → 28) and prints the current selection when one exists (honouring `--index`, `--accept-nth`, and multi-select marks). This lets a picker script react to a shortcut key.
+- **`images` / `filebrowser`** — the command runs detached (foto does not wait for it) and the browser stays open. This is intended for copy/open/rotate-style actions. With `--multi-select` and marks, the command receives the marked paths in row order (`{paths}`/`{paths_nul}`); directories are skipped unless they are the only marked item.
+- **`dmenu`** — the key exits immediately with status `10 + slot` (custom-1 → 10, custom-19 → 28) and prints the current selection when one exists (honouring `--index`, `--accept-nth`, and multi-select marks, one marked row per line in row order). This lets a picker script react to a shortcut key.
 - **Other modes** — the key is consumed and does nothing.
 
 A custom action is not a script-mode callback: it receives no `ROFI_*` environment variables and does not affect the list.

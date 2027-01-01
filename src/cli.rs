@@ -101,7 +101,9 @@ OPTIONS:
     --anchor <pos>, -anchor <pos>, --location <pos>, -location <0-8|name>
                                  Anchor position
     --ignore-case, -i             Force case-insensitive matching
-    --multi-select, -multi-select Multi-select mode
+    --multi-select, -multi-select Multi-select mode: Ctrl+Space/Shift+Enter/Ctrl+click
+                                 mark rows, Shift+click marks a range, Enter applies/opens all
+                                 marked rows in row order
     --index, -index, --format i, -format i
                                  Print the selected index
     --password, -password         Mask typed input

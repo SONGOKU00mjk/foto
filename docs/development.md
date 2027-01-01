@@ -30,6 +30,7 @@ Features:
 | `svg-text` | SVG text and embedded raster images |
 | `codec-avif` | AVIF decoding through system `libdav1d` |
 | `codec-jxl` | JPEG XL decoding (pure Rust) |
+| `rtl` | Arabic/RTL shaping and bidi (rustybuzz + unicode-bidi) |
 | `full` | all of the above |
 
 Packaging builds use `--features full`. CI enforces two release-binary size budgets: the core release binary must not exceed 6,000,000 bytes, and the full-feature release binary must not exceed 10,000,000 bytes. Run the gate with `./scripts/ci.sh`; it builds the core binary first and records its size, then builds `--features full --bin foto` and measures that, so the core size is captured before the full build overwrites `target/release/foto`. Do not hard-code measured binary sizes or test counts in documentation unless you measured them on the final tree.
@@ -54,7 +55,7 @@ cargo test --locked --features full
 ```
 
 - `cargo test --locked` runs the core unit tests (library and binary targets).
-- `cargo test --locked --features full` additionally covers Rofi theme parsing/cache, KDL config, SVG text, AVIF, and JPEG XL code paths.
+- `cargo test --locked --features full` additionally covers Rofi theme parsing/cache, KDL config, SVG text, RTL shaping tests, AVIF, and JPEG XL code paths.
 - `scripts/ci.sh` is the authoritative local gate: it runs `scripts/test-install.sh`, `cargo fmt --check`, clippy for core and full, tests for core and full, a core release build with the 6 MB size guard, and a full-feature release build with the 10 MB size guard. Do not bypass the guards by changing them; reduce size or justify the change.
 
 Tests are colocated with their modules and use `target/test-tmp` under the manifest directory for temporary files, keeping system `/tmp` cleaners out of test runs. Feature-gated tests are compiled only with their feature.

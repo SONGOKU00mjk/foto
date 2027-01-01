@@ -434,7 +434,12 @@ fn fallback_face_from_db(db: &Database, family: &str) -> Result<FaceEntry, Strin
 }
 
 fn face_from_path(path: &str) -> Result<Vec<FaceEntry>, String> {
-    let data = std::fs::read(path).map_err(|err| format!("cannot read '{path}': {err}"))?;
+    // Fallback font paths come from configuration: read them through the
+    // bounded regular-file reader so a FIFO, device, or oversized file cannot
+    // hang startup or exhaust memory.
+    let data =
+        crate::util::read_regular_bounded(std::path::Path::new(path), crate::util::MAX_FILE_BYTES)
+            .map_err(|err| format!("cannot read '{path}': {}", err.describe()))?;
     let bytes: Arc<[u8]> = Arc::from(data);
     let try_index = |index: u32| -> Option<FaceEntry> {
         let font = DueFont::from_bytes(

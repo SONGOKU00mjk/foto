@@ -13,6 +13,7 @@ use crate::entry::{Action, Entry, ModeId};
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use wayland_client::protocol::{wl_registry, wl_seat};
@@ -45,6 +46,8 @@ pub const HELPER_FLAG: &str = "--clipboard-owner";
 pub const GRACE_MS: u64 = 500;
 /// Auto-dismiss delay for status toasts.
 pub const STATUS_TOAST_MS: u64 = 2500;
+/// Maximum concurrent clipboard-selection writer threads per owner process.
+const MAX_WRITER_THREADS: usize = 8;
 
 /// Helper exit codes (see exit_message).
 pub const EXIT_OK: i32 = 0;
@@ -54,6 +57,10 @@ pub const EXIT_NO_PROTOCOL: i32 = 3;
 pub const EXIT_NO_SEAT: i32 = 4;
 pub const EXIT_PROTOCOL: i32 = 5;
 pub const EXIT_TOO_LARGE: i32 = 6;
+
+/// Active writer threads; a paste-flood client cannot make us spawn threads
+/// without bound.
+static WRITER_THREADS: AtomicUsize = AtomicUsize::new(0);
 
 /// MIME types offered, in order; the first one wins for consumers that pick.
 pub const MIME_TYPES: [&str; 5] = [
@@ -276,24 +283,14 @@ fn resolve_lines(
 ) -> Result<(CopyKind, Vec<String>), CopyProblem> {
     let mut payloads: Vec<(String, CopyKind)> = Vec::new();
     if app.multi_select && !app.marked.is_empty() {
-        let mut marked: Vec<usize> = app.marked.iter().copied().collect();
-        marked.sort_by_key(|&idx| {
-            (
-                app.entries
-                    .get(idx)
-                    .map(|entry| entry.source_index)
-                    .unwrap_or(usize::MAX),
-                idx,
-            )
-        });
-        for idx in marked {
+        // Marked rows are copied in current row order, matching what Enter
+        // would accept (filter/sort can reorder the visible rows).
+        for idx in app.marked_entries_in_row_order() {
             if let Some(entry) = app.entries.get(idx) {
-                if entry.selectable {
-                    if let Some(payload) =
-                        entry_payload_with(entry, window_title, app.index_output, app.accept_nth)
-                    {
-                        payloads.push(payload);
-                    }
+                if let Some(payload) =
+                    entry_payload_with(entry, window_title, app.index_output, app.accept_nth)
+                {
+                    payloads.push(payload);
                 }
             }
         }
@@ -569,9 +566,21 @@ impl Owner {
 
     fn spawn_writer(&self, fd: std::os::unix::io::OwnedFd) {
         let payload = Arc::clone(&self.payload);
-        let _ = thread::Builder::new()
+        if WRITER_THREADS.fetch_add(1, Ordering::AcqRel) >= MAX_WRITER_THREADS {
+            WRITER_THREADS.fetch_sub(1, Ordering::AcqRel);
+            // Dropping `fd` closes the pipe; the peer sees EOF instead of us
+            // growing the thread count.
+            return;
+        }
+        let spawned = thread::Builder::new()
             .name("foto-clipboard-send".to_string())
-            .spawn(move || write_payload_fd(fd, payload));
+            .spawn(move || {
+                write_payload_fd(fd, payload);
+                WRITER_THREADS.fetch_sub(1, Ordering::AcqRel);
+            });
+        if spawned.is_err() {
+            WRITER_THREADS.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
 
@@ -1223,7 +1232,9 @@ mod tests {
     }
 
     #[test]
-    fn payload_for_multi_select_orders_by_source_index() {
+    fn payload_for_multi_select_orders_by_row_order() {
+        // Rows keep entry order (b source 1, a source 0); Ctrl+C follows the
+        // visible row order, not the source index (matches Enter's batch).
         let mut app = make_app(
             ModeId::Dmenu,
             vec![dmenu_entry("b", 1), dmenu_entry("a", 0)],
@@ -1234,8 +1245,36 @@ mod tests {
         let payload = payload_for(&app, None).unwrap();
         assert_eq!(payload.kind, CopyKind::Text);
         assert_eq!(payload.count, 2);
-        assert_eq!(payload.text, "a\nb");
+        assert_eq!(payload.text, "b\na");
         assert_eq!(toast_success(payload.kind, payload.count), "Copied 2 lines");
+    }
+
+    #[test]
+    fn payload_for_multi_select_follows_filtered_row_order() {
+        let mut app = make_app(
+            ModeId::Drun,
+            vec![
+                command_entry(ModeId::Drun, "alpha", &[]),
+                command_entry(ModeId::Drun, "beta", &[]),
+                command_entry(ModeId::Drun, "alpine", &[]),
+            ],
+        );
+        app.multi_select = true;
+        app.marked.insert(0);
+        app.marked.insert(2);
+        // Filter narrows rows to alpha/alpine; they are returned in the row
+        // order the user sees, not the source_index order.
+        assert!(app.insert_text("alp"));
+        let expected: Vec<String> = app
+            .rows
+            .iter()
+            .filter(|row| app.marked.contains(&row.entry))
+            .map(|row| app.entries[row.entry].text.clone())
+            .collect();
+        assert_eq!(expected.len(), 2);
+        let payload = payload_for(&app, None).unwrap();
+        let lines: Vec<String> = payload.text.lines().map(str::to_string).collect();
+        assert_eq!(lines, expected);
     }
 
     #[test]
@@ -1275,7 +1314,9 @@ mod tests {
         let payload = payload_for(&app, Some("Raw Title")).unwrap();
         assert_eq!(payload.kind, CopyKind::Items);
         assert_eq!(payload.count, 3);
-        assert_eq!(payload.text, "firefox\n/tmp/a.png\nRaw Title");
+        // Combi rows sort by lowercase text when the query is empty, so the
+        // marked payload follows row order, not source order.
+        assert_eq!(payload.text, "/tmp/a.png\nfirefox\nRaw Title");
         assert_eq!(toast_success(payload.kind, payload.count), "Copied 3 items");
     }
 
@@ -1320,7 +1361,7 @@ mod tests {
         app.marked.insert(1);
         let (kind, lines) = payload_lines(&app, None).unwrap();
         assert_eq!(kind, CopyKind::Text);
-        assert_eq!(lines, vec!["a".to_string(), "b".to_string()]);
+        assert_eq!(lines, vec!["b".to_string(), "a".to_string()]);
     }
 
     #[test]
@@ -1388,5 +1429,35 @@ mod tests {
         let huge = "x".repeat(MAX_CLIPBOARD_BYTES + 1);
         assert!(clipboard.copy(&huge).is_err());
         assert!(clipboard.poll_exit().is_none());
+    }
+
+    #[test]
+    fn writer_threads_are_capped() {
+        use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
+        // A payload larger than the pipe buffer makes each writer block until
+        // the read end is drained, so the cap can be observed deterministically.
+        let owner = Owner::new(vec![b'x'; 1024 * 1024]);
+        let mut readers = Vec::new();
+        for _ in 0..(MAX_WRITER_THREADS + 2) {
+            let (writer, reader) = std::os::unix::net::UnixStream::pair().unwrap();
+            let fd = unsafe { OwnedFd::from_raw_fd(writer.into_raw_fd()) };
+            owner.spawn_writer(fd);
+            readers.push(reader);
+        }
+        let mut waited = 0;
+        while WRITER_THREADS.load(Ordering::Acquire) < MAX_WRITER_THREADS && waited < 200 {
+            thread::sleep(std::time::Duration::from_millis(5));
+            waited += 1;
+        }
+        assert_eq!(WRITER_THREADS.load(Ordering::Acquire), MAX_WRITER_THREADS);
+        // Closing the readers unblocks the writers (EPIPE) and they release
+        // their slots again.
+        drop(readers);
+        let mut waited = 0;
+        while WRITER_THREADS.load(Ordering::Acquire) != 0 && waited < 400 {
+            thread::sleep(std::time::Duration::from_millis(5));
+            waited += 1;
+        }
+        assert_eq!(WRITER_THREADS.load(Ordering::Acquire), 0);
     }
 }

@@ -151,7 +151,7 @@ def start_mock(name, args=()):
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 def stop(p):
-    if p.poll() is None:
+    if p is not None and p.poll() is None:
         p.terminate()
         try:
             p.wait(timeout=2)
@@ -453,6 +453,94 @@ def main():
     except FileNotFoundError:
         pass
     check('filebrowser opens image via xdg-open', rc == 0 and xdg == red, f'rc={rc} xdg={xdg!r} err={err!r}')
+
+    # --- P4-D: multi-select marks and window close ------------------------
+    # Ctrl+Space marks the current row and moves down; Enter prints every
+    # marked row, one per line, in row order.
+    config()
+    rc, out, err = run_foto(['-dmenu', '-multi-select'],
+                            ['chord=ctrl+space', 'chord=ctrl+space', 'key=Return'],
+                            'one\ntwo\nthree\n')
+    check('Rofi -multi-select with Ctrl+Space', rc == 0 and out == 'one\ntwo\n', f'rc={rc} out={out!r} err={err!r}')
+
+    pics = os.path.join(BASE, 'pics')
+    os.makedirs(pics, exist_ok=True)
+    shutil.copy(red, os.path.join(pics, 'red.svg'))
+    shutil.copy(blue, os.path.join(pics, 'blue.svg'))
+    paths_log = os.path.join(BASE, 'paths.log')
+    nul_log = os.path.join(BASE, 'paths_nul.log')
+    for path in (paths_log, nul_log):
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+    # [modes.images] preset=list keeps one item per row so Ctrl+Space walks
+    # every entry in row order; --sort name-desc yields red.svg then blue.svg.
+    # {paths} is shell-quoted (printf arg), {paths_nul} spills NUL-separated
+    # argv arguments into `$@` and is written verbatim by the child.
+    config(images=f'favorites = ["{pics}"]\n', extra=
+           '[modes.images]\npreset = "list"\n'
+           '[custom]\n'
+           'custom-1 = "printf \'%s\\\\n\' {paths} >> ' + paths_log + '"\n'
+           'custom-2 = ["sh", "-c", "printf \'%s\\\\0\' \\"$@\\" > ' + nul_log + '", "sh", "{paths_nul}"]\n'
+           '[keybindings]\n'
+           'custom-1 = ["ctrl+o"]\n'
+           'custom-2 = ["ctrl+u"]\n')
+    rc, out, err = run_foto(['images', '--sort', 'name-desc', '-multi-select'],
+                            ['chord=ctrl+space', 'chord=ctrl+space', 'chord=ctrl+o',
+                             'sleep=1000', 'key=Escape'])
+    paths = ''
+    try:
+        paths = open(paths_log).read().strip().splitlines()
+    except FileNotFoundError:
+        pass
+    expect_paths = [os.path.join(pics, 'red.svg'), os.path.join(pics, 'blue.svg')]
+    check('images multi-select custom action {paths} in row order',
+          rc == 0 and paths == expect_paths, f'rc={rc} paths={paths} expect={expect_paths} err={err!r}')
+    rc, out, err = run_foto(['images', '--sort', 'name-desc', '-multi-select'],
+                            ['chord=ctrl+space', 'chord=ctrl+space', 'chord=ctrl+u',
+                             'sleep=1000', 'key=Escape'])
+    nul = b''
+    try:
+        nul = open(nul_log, 'rb').read()
+    except FileNotFoundError:
+        pass
+    expect_nul = b''.join(p.encode() + b'\0' for p in expect_paths)
+    check('images multi-select custom action {paths_nul} argv',
+          rc == 0 and nul == expect_nul, f'rc={rc} nul={nul!r} expect={expect_nul!r} err={err!r}')
+
+    # Delete / Ctrl+W close the selected window through
+    # zwlr_foreign_toplevel_manager_v1. Only exercised on a wlr compositor
+    # (Hyprland here) with foot available; ext-only compositors cannot close.
+    foot_bin = shutil.which('foot') or ('/usr/sbin/foot' if os.path.exists('/usr/sbin/foot') else None)
+    desktop = BASE_ENV.get('XDG_CURRENT_DESKTOP', '').lower()
+    hyprland = 'hyprland' in desktop or bool(BASE_ENV.get('HYPRLAND_INSTANCE_SIGNATURE'))
+    if foot_bin and hyprland:
+        config()
+        foot = None
+        try:
+            foot = subprocess.Popen([foot_bin, '--title=smoke-window', 'sleep', '40'],
+                                    env=BASE_ENV, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(2.0)
+            # Foot must be mapped before --show window lists it; typing a
+            # filter narrows the list to it, then Delete closes it.
+            rc, out, err = run_foto(['--show', 'window'],
+                                    ['text=smoke', 'sleep=500', 'key=Delete',
+                                     'sleep=1200', 'key=Escape'])
+            closed = False
+            try:
+                foot.wait(timeout=2)
+                closed = True
+            except subprocess.TimeoutExpired:
+                closed = False
+            check('window mode Delete closes selected wlr toplevel',
+                  rc == 0 and closed, f'rc={rc} closed={closed} err={err!r}')
+        finally:
+            stop(foot)
+    else:
+        check('window mode Delete closes selected wlr toplevel', True,
+              f'skipped: foot={foot_bin} hyprland={hyprland}')
 
     kill_logged({'swaybg', 'wbg', 'mpvpaper'})
     failed = [name for name, ok, _ in results if not ok]

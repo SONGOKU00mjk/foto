@@ -9,10 +9,10 @@
 | `drun` | Applications from XDG application directories, frecency-ranked. |
 | `run` | Executables from `$PATH`, cached. |
 | `dmenu` | Stdin picker; one-shot, never in the Tab cycle. |
-| `images` | Image browser; `Enter` applies a wallpaper, `s` toggles the slideshow, `Ctrl+F`/`Ctrl+Shift+F` add/remove favorites (persisted overlay merged with `[images] favorites`; `★` badge on favorite rows). |
+| `images` | Image browser; `Enter` applies a wallpaper, `s` toggles the slideshow (in inspect; outside inspect a plain `s` types in the query unless remapped to a modified chord), `Ctrl+F`/`Ctrl+Shift+F` add/remove favorites (persisted overlay merged with `[images] favorites`; `★` badge on favorite rows). |
 | `wallpaper` | Alias for `images`. `--show wallpaper` / `default_mode = "wallpaper"` open the picker. |
 | `filebrowser` | Directory browser; files open with `xdg-open`. |
-| `window` | Foreign-toplevel list/activation. |
+| `window` | Foreign-toplevel list, activation, close, and minimize (wlr; ext lists only). MRU order, desktop-entry icons, and `[app_id]` badges. |
 | `ssh` | Hosts from `~/.ssh/config` and `known_hosts`. |
 | `combi` | Combined search over configured modes. |
 | `script` | External Rofi `modi`-style script. `modi` is accepted as a mode-name alias. |
@@ -35,7 +35,7 @@ Both Rofi-style single-dash and Fuzzel-style double-dash flags are accepted. Unk
 | Image preview | `-image-preview` | `--image-preview` | Stdin entries are image paths; opens the image browser. |
 | Print index | `-index`, `-format i` | `--index`, `--format i` | `s` prints selected text; last of index/format wins. |
 | Accept Nth field | `-accept-nth N` | `--accept-nth N` | N-th whitespace-separated field of the display text (1-based); takes precedence over `--index`. |
-| Multi-select | `-multi-select` | `--multi-select` | `Shift+Enter` marks; `Enter` prints marked rows in source order. |
+| Multi-select | `-multi-select` | `--multi-select` | `Shift+Enter`, `Ctrl+Space`, `Ctrl+click` mark/unmark; `Shift+click` marks a range; `Enter` applies/opens all marked rows in row order (or prints them one per line in `dmenu`/`script`). |
 | Case handling | `-i` | `--ignore-case` | Forces case-insensitive matching for the run. |
 | Only match | `-no-custom`, `-only-match` | `--only-match`, `--no-custom` | Enter requires an existing row; custom input disabled. |
 | Normalize match | `-normalize-match` | `--normalize-match` | Fold Unicode variants and diacritics for fuzzy, prefix, and exact matching (see [Normalization](#normalization)). Regex matching is unaffected. |
@@ -95,7 +95,7 @@ Out of scope (not implemented and rejected as unknown options):
 Clipboard behavior:
 
 - `ctrl+c` (action `copy`, remappable) copies the current selection payload to the Wayland clipboard via `ext_data_control_manager_v1`, falling back to `zwlr_data_control_manager_v1` (wlr-data-control). It does not close the window and shows a short header toast (`Copied path`, `Copied command`, `Copied 3 lines`, ...).
-- Payloads: formatted selection for `dmenu`/`history`/`script` (honoring `--index` and `--accept-nth`), executable command line for `drun`/`run`/`combi` command entries (shell-quoted for `sh -c` templates; the configured terminal wrapper is not included), bare path(s) for `images`/`filebrowser`/wallpaper entries, host for `ssh`, raw title for `window`. Multi-select joins marked entries with newlines.
+- Payloads: formatted selection for `dmenu`/`history`/`script` (honoring `--index` and `--accept-nth`), executable command line for `drun`/`run`/`combi` command entries (shell-quoted for `sh -c` templates; the configured terminal wrapper is not included), bare path(s) for `images`/`filebrowser`/wallpaper entries, host for `ssh`, raw title for `window`. Multi-select joins marked entries with newlines in current row order.
 - On compositors without either data-control protocol the toast reports `clipboard not supported by compositor`; the window stays open. No external `wl-copy`/`wl-clipboard` is required.
 
 ## Normalization
@@ -170,7 +170,7 @@ printf '\000prompt\037Choose a project\n\000no-custom\037true\nalpha\nbeta\ngamm
 | Case | Output | Exit |
 | --- | --- | --- |
 | Accept a row | Display text, its source index (`--index`/`--format i`), or the Nth field (`--accept-nth`), one per line. | 0 |
-| Multi-select | Marked rows in source order, one per line; with no marks, the selected row. | 0 |
+| Multi-select | Marked rows in current row order, one per line; with no marks, the selected row. | 0 |
 | Custom input (non-empty query with no selectable row selected, Enter, custom input allowed) | Typed text; `--index` falls back to the text; `--accept-nth` still applies. | 0 |
 | `Escape` / cancel | Nothing. | 1 |
 | `custom-N` action key | Current selection, if any (respecting the output flags). | `10 + N` (custom-1 → 10, ... custom-19 → 28) |
@@ -180,7 +180,7 @@ Source indexes are 0-based and count only rows, not headers. `--only-match` / `-
 
 ### Image pipelines
 
-`--image-preview` (with or without `--dmenu`), `foto images -`, and `foto wallpaper -` read image paths from stdin and open the browser; `Enter` applies the wallpaper. `foto images PATH...` and `foto wallpaper PATH1 PATH2...` open the browser on those paths; directories are scanned per `[images]` recursion settings. A single file with `foto wallpaper FILE` applies immediately (no window).
+`--image-preview` (with or without `--dmenu`), `foto images -`, and `foto wallpaper -` read image paths from stdin (64 MiB list cap) and open the browser; `Enter` applies the wallpaper. `foto images PATH...` and `foto wallpaper PATH1 PATH2...` open the browser on those paths; directories are scanned per `[images]` recursion settings. A single file with `foto wallpaper FILE` applies immediately (no window).
 
 ## Script protocol (`modi`)
 
@@ -225,7 +225,7 @@ Unknown script headers warn on stderr (`foto: unsupported script header '...'`) 
 
 ### Output and exit codes
 
-Accepting a row (or custom input) prints with the same rules as dmenu: display text by default, `--index`/`--format i` for row index (custom input falls back to text), `--accept-nth` for a field, and `--multi-select` marks. `foto --show script` exits 0 on accept and on `Escape`; it prints only on accept. An initial script failure shows a `Script error: ...` notice row; later failures print to stderr and leave the list usable. A missing `[script] command` is a startup error.
+Accepting a row (or custom input) prints with the same rules as dmenu: display text by default, `--index`/`--format i` for row index (custom input falls back to text), `--accept-nth` for a field, and `--multi-select` marks (marked rows are printed in current row order, one per line). `foto --show script` exits 0 on accept and on `Escape`; it prints only on accept. An initial script failure shows a `Script error: ...` notice row; later failures print to stderr and leave the list usable. A missing `[script] command` is a startup error.
 
 See [Scripting and protocols](scripting.md#script-mode-modi) for a complete stateful example.
 
@@ -282,7 +282,7 @@ There are no CLI flags for these settings. RTL shaping requires a build with the
 | `mpvpaper` | `mpvpaper <mpvpaper_args...> OUTPUT PATH` | spawn-and-replace; output is the focused/configured output or `all` |
 | `custom` | `[wallpaper] command` | shell string or argv list; takes precedence over `backend` |
 
-Slideshow (`images`/`wallpaper` browser, `s`, `[images] slideshow_interval`, clamped 500 ms–3600 s, default 5 s) applies each selected image through the same wallpaper backend/command path on a detached worker thread, advancing once per interval and wrapping at the end of the list; it is stopped by manual navigation/accept/cancel/mode switch/text edit/pointer selection. A higher-resolution inspect zoom re-decodes from the same thumbnail cache in the background (200 ms debounce, at most one outstanding request, up to the 8192 bucket) and falls back to upscaling the current preview while it loads.
+Slideshow (`images`/`wallpaper` browser, `s`, `[images] slideshow_interval`, clamped 500 ms–3600 s, default 5 s) applies each selected image through the same wallpaper backend/command path on a detached worker thread, advancing once per interval and wrapping at the end of the list; it is stopped by manual navigation/accept/cancel/mode switch/text edit/pointer selection. The default `s` binding dispatches only in inspect; outside inspect a plain `s` types in the query unless remapped to a modified chord (for example `ctrl+s`, which is taken by `sort-next`). A higher-resolution inspect zoom re-decodes from the same thumbnail cache in the background (200 ms debounce, at most one outstanding request, up to the 8192 bucket) and falls back to upscaling the current preview while it loads.
 
 Placeholders for `command`, `[custom]`, and `wbg_args`/`mpvpaper_args`: `{path}`, `{raw_path}`, `{filename}`, `{dir}`, `{output}`, `{width}`, `{height}` (shell-quoted in shell templates, raw in argv; `{path}` raw in argv). Missing `{output}` or unreadable dimensions fail before running the command.
 
@@ -306,32 +306,32 @@ Animated GIF and WebP play in split preview and inspect. Animation decoding is b
 - Requires `zwlr_layer_shell_v1`: Sway, Hyprland, Niri, River 0.2.x (wlroots 0.16), Labwc, and similar.
 - River ≥ 0.5 uses `river_layer_shell_v1` and is not supported by the current layer-shell backend.
 - X11, GNOME/Mutter, and other non-layer-shell desktops are not supported.
-- `window` mode lists toplevels via `zwlr_foreign_toplevel_manager_v1` and activates through it. Compositors exposing only `ext_foreign_toplevel_list_v1` can list windows, but activation exits with an explanatory error. Neither protocol exposes an urgent flag; `foto` marks active, minimized, and fullscreen states.
+- `window` mode lists toplevels via `zwlr_foreign_toplevel_manager_v1` and activates, closes, and minimizes through it. Compositors exposing only `ext_foreign_toplevel_list_v1` can list windows, but activation exits with an explanatory error and close/minimize print the same error and keep the launcher open. Neither protocol exposes an urgent flag; `foto` marks active (`●`), minimized (`[min]`), and fullscreen (`[full]`) states. Rows are ordered with the active window first, then by in-process MRU recency; each row carries a desktop-entry icon (matched by app_id/StartupWMClass, falling back to `application-x-executable`) and an `[app_id]` badge (app_id truncated to 24 characters with `…`). Double-click activates like `Enter`. `Delete`/`Ctrl+W` close and `Ctrl+M` minimizes the selected row (all marked rows in multi-select); close refuses entries whose title names a session/logout/reboot action (`foto: refusing to close session/logout entry`).
 - Multi-output: output names come from `zxdg_output_manager_v1`; fractional scaling uses `wp_fractional_scale_v1` + `wp_viewporter` when available, otherwise integer buffer scale.
-- Pointer: the pointer uses the same `FrameLayout`/hit-test geometry as rendering (`src/hit.rs`, `src/pointer.rs`). Left-click selects the row or the clicked grid cell (including captions and scrolled rows; gaps, the header, the input, the inspect HUD, and clipped rows select nothing). A second click on the same selectable row within `[mouse] double_click_ms` (default 400 ms) accepts it, like `Enter`. Hover highlights a selectable row without changing selection unless `[mouse] hover_select = true`. The vertical wheel scrolls the viewport: `[mouse] wheel_rows` list rows per notch (default 3) or `wheel_grid_rows` grid rows per notch (default 1); grid rows are `grid_columns` entries. Scrolling clamps at the ends and moves the selection to the nearest visible selectable row only when the selected row leaves the viewport. See [Configuration](configuration.md#mouse) for the `[mouse]` keys. The scrollbar is draggable (thumb drag; clicking the track centers the thumb on the pointer and drags it), and clicking a visible mode tab switches to that mode when mode switching is enabled. Clicking the preview pane or its metadata strip enters inspect in browser modes (when the selected entry is an image); it never selects a row. Right-click dispatches the `context-menu` action: in inspect it opens an in-surface context menu anchored at the pointer (Copy path, Open, Apply wallpaper, Add/Remove from favorites, Custom slots, Close; the menu is clamped to the inspect canvas and is drawn in-surface rather than as a compositor popup), and it is a no-op elsewhere. In inspect, the wheel over the image zooms 1x-8x around the pointer, dragging pans a zoomed image, double-clicking resets the zoom, the HUD shows a zoom percentage when zoomed, and clicking the HUD toggles it. Cursor shapes use `wp_cursor_shape_manager_v1` when the compositor advertises it (text over the input, pointer over tabs/rows/preview/HUD, grab over the inspect canvas, grabbing while dragging the scrollbar, default elsewhere); without it no cursor is set.
+- Pointer: the pointer uses the same `FrameLayout`/hit-test geometry as rendering (`src/hit.rs`, `src/pointer.rs`). Left-click selects the row or the clicked grid cell (including captions and scrolled rows; gaps, the header, the input, the inspect HUD, and clipped rows select nothing). A second click on the same selectable row within `[mouse] double_click_ms` (default 400 ms) accepts it, like `Enter` (double-click activates a window in `window` mode through the same accept path). With `--multi-select`, `Ctrl+click` toggles a row's mark (and selects it) and `Shift+click` marks the range from the anchor row; without `--multi-select` those modifier clicks only select the row. Hover highlights a selectable row without changing selection unless `[mouse] hover_select = true`. The vertical wheel scrolls the viewport: `[mouse] wheel_rows` list rows per notch (default 3) or `wheel_grid_rows` grid rows per notch (default 1); grid rows are `grid_columns` entries. Scrolling clamps at the ends and moves the selection to the nearest visible selectable row only when the selected row leaves the viewport. See [Configuration](configuration.md#mouse) for the `[mouse]` keys. The scrollbar is draggable (thumb drag; clicking the track centers the thumb on the pointer and drags it), and clicking a visible mode tab switches to that mode when mode switching is enabled. Clicking the preview pane or its metadata strip enters inspect in browser modes (when the selected entry is an image); it never selects a row. Right-click dispatches the `context-menu` action: in inspect it opens an in-surface context menu anchored at the pointer (Copy path, Open, Apply wallpaper, Add/Remove from favorites, Custom slots, Close; the menu is clamped to the inspect canvas and is drawn in-surface rather than as a compositor popup), and it is a no-op elsewhere. In inspect, the wheel over the image zooms 1x-8x around the pointer, dragging pans a zoomed image, double-clicking resets the zoom, the HUD shows a zoom percentage when zoomed, and clicking the HUD toggles it. Cursor shapes use `wp_cursor_shape_manager_v1` when the compositor advertises it (text over the input, pointer over tabs/rows/preview/HUD, grab over the inspect canvas, grabbing while dragging the scrollbar, default elsewhere); without it no cursor is set.
 - Key map: xkbcommon; `Tab`/`Shift+Tab` switching, key repeat from the compositor's rate/delay.
 
 ## Tested compatibility
 
 What is covered in CI:
 
-- Unit tests for CLI parsing (including `foto favorites list|add|remove`), config/KDL (including `slideshow_interval` parsing/clamping), Rofi theme imports/cache/selectors/non-ASCII, dmenu headers/metadata, script callbacks/data/custom-input placement, drun/run cache invalidation, keybindings, app navigation/grid math/favorites overlay/slideshow/inspect, HUD mtime formatting, zoom/pan LOD bucket selection and debounce/cache reuse, wallpaper args/detection/process matching/slideshow worker thread, favorites CLI, media decoding (SVGZ, animation limits/cancellation, static WebP), cache LRU/TTL, scheduler generations, symlink loops, fit-path pixel identity, and Wayland helpers.
+- Unit tests for CLI parsing (including `foto favorites list|add|remove`), config/KDL (including `slideshow_interval` parsing/clamping), Rofi theme imports/cache/selectors/non-ASCII, dmenu headers/metadata, script callbacks/data/custom-input placement, drun/run cache invalidation, keybindings, app navigation/grid math/favorites overlay/slideshow/inspect, HUD mtime formatting, zoom/pan LOD bucket selection and debounce/cache reuse, wallpaper args/detection/process matching/slideshow worker thread, favorites CLI, media decoding (SVGZ, animation limits/cancellation, static WebP), cache LRU/TTL, scheduler generations, symlink loops, fit-path pixel identity, and Wayland helpers (window MRU ordering, toplevel entry building and icons, request errors, session-entry close refusal, mark helpers, and badge/mark rendering).
 - `scripts/test-install.sh` runs offline and verifies installer syntax, removed options, dry-run plans without clone/fetch, `--package` validation, and `--no-deps` handling.
 
 What the live compatibility suite covers (`scripts/compat-smoke.py`, run manually in a Wayland session with `wp_virtual_keyboard` support and mock wallpaper tools):
 
-- Rofi/Fuzzel dmenu flags and `--format i`/`--index`; multi-select with `Shift+Enter`; `--filter`, `--counter`, `--selected-row`, `--select` (including the missing-text warning), `--mesg`, and `--placeholder`.
+- Rofi/Fuzzel dmenu flags and `--format i`/`--index`; multi-select with `Shift+Enter` and `Ctrl+Space` (Enter prints marked rows one per line in row order); `--filter`, `--counter`, `--selected-row`, `--select` (including the missing-text warning), `--mesg`, and `--placeholder`.
 - `combi` scope prefixes (`dr >`, `run >`) and `[combi] caps` truncation with action preservation.
 - Custom placeholders; direct `foto wallpaper FILE`; `--dmenu --image-preview`, `images -`, `images PATH...`, `wallpaper PATH...`, `wallpaper` with no path, `default_mode = "wallpaper"`, and `--show wallpaper`.
 - `run` launch and `Shift+Enter` terminal launch; `ssh` terminal launch; `combi` action preservation; `Tab`/`Shift+Tab` state; script selection callback and custom input (`ROFI_RETV=2`); `.rasi` first compile and cache hit.
-- Every wallpaper adapter (awww, swww, hyprpaper reload and compat preload/wallpaper/unload, swaybg, wally, wbg, mpvpaper), auto-detection priority (awww-daemon, swww socket, swaybg over wbg, wally over swaybg), actionable no-daemon error, adapter failure surfacing, and filebrowser `xdg-open`.
+- Every wallpaper adapter (awww, swww, hyprpaper reload and compat preload/wallpaper/unload, swaybg, wally, wbg, mpvpaper), auto-detection priority (awww-daemon, swww socket, swaybg over wbg, wally over swaybg), actionable no-daemon error, adapter failure surfacing, and filebrowser `xdg-open`. It also covers multi-mark custom actions in `images` (`{paths}` in row order and argv `{paths_nul}`) and window closing via `Delete` on a wlr compositor (skipped when no wlr protocol or `foot` is available).
 
 The suite prints its own pass/fail count; it is not pinned in this document. It is not part of CI because it needs a live compositor. Run it when changing Wayland, input, media, theme, or wallpaper code; use `FOTO_SMOKE_FEATURES=full` to cover optional features.
 
 ## Known limitations
 
 - `.rasi` is a style subset; Pango markup, widget layout, images, icon rows, and `modi` config semantics are not implemented.
-- `window` activation requires the wlr foreign-toplevel manager; the ext protocol is list-only.
+- `window` activation, close, and minimize require the wlr foreign-toplevel manager; the ext protocol is list-only (close/minimize print an explanatory error and keep the launcher open, and the list carries no active/minimized/fullscreen state).
 - `combi.modes` accepts `window`, but window toplevels are only collected in the standalone `window` mode; a combi query or `win >` scope therefore matches no window entries yet.
 - Script mode is callback-per-invocation, not a long-running modi process; selection updates are coalesced while a callback runs and custom input during a callback is dropped.
 - Custom actions run only in `images`/`filebrowser` (detached, browser stays open) and `dmenu` (exit code + optional selection); they are no-ops in other modes.

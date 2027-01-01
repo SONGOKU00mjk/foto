@@ -160,7 +160,7 @@ pub fn write_atomic_private(path: &Path, data: &[u8]) -> io::Result<()> {
             "cannot create a unique temporary file",
         ));
     };
-    let write = file.write_all(data).and_then(|_| file.flush());
+    let write = file.write_all(data).and_then(|_| file.sync_all());
     drop(file);
     if let Err(err) = write {
         let _ = fs::remove_file(&tmp);
@@ -169,6 +169,11 @@ pub fn write_atomic_private(path: &Path, data: &[u8]) -> io::Result<()> {
     if let Err(err) = fs::rename(&tmp, path) {
         let _ = fs::remove_file(&tmp);
         return Err(err);
+    }
+    // Best-effort directory fsync so the rename survives a crash on filesystems
+    // that support it; some (e.g. over FUSE) reject fsync on directories.
+    if let Ok(dir) = File::open(parent) {
+        let _ = dir.sync_all();
     }
     Ok(())
 }

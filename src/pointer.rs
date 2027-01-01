@@ -7,6 +7,7 @@
 
 use crate::config::MouseConfig;
 use crate::hit::{hit_test, FrameLayout, Hit};
+use crate::keybind::Mods;
 use std::time::{Duration, Instant};
 
 /// One wheel notch is ~10 logical pixels on most Wayland compositors; partial
@@ -112,6 +113,12 @@ pub enum PointerAction {
     InspectPanMove { pos_buf: (f32, f32) },
     /// Left button released, ending an inspect pan drag.
     InspectPanEnd,
+    /// Ctrl+left press on a row: toggle its multi-select mark without moving
+    /// the selection (effective only when `--multi-select` is on).
+    ToggleMark(usize),
+    /// Shift+left press on a row: mark the range from the anchor row to this
+    /// row (effective only when `--multi-select` is on).
+    MarkRange(usize),
 }
 
 /// Effects of one pointer event.
@@ -325,8 +332,14 @@ impl PointerState {
 
     /// Left button press: select the row under the pointer, accept on a
     /// second press on the same row inside the double-click window, start a
-    /// scrollbar drag, or switch tabs.
-    pub fn on_left_press(&mut self, layout: &FrameLayout, now: Instant) -> PointerOutput {
+    /// scrollbar drag, or switch tabs. Ctrl+click requests a mark toggle and
+    /// Shift+click a range mark; modifier clicks never select or accept.
+    pub fn on_left_press(
+        &mut self,
+        layout: &FrameLayout,
+        now: Instant,
+        mods: Mods,
+    ) -> PointerOutput {
         let mut out = PointerOutput::default();
         self.left_down = true;
         self.drag = Drag::None;
@@ -341,20 +354,32 @@ impl PointerState {
         }
         match hit {
             Hit::Row(row) => {
-                let within_window = self.last_click.is_some_and(|(last_row, last_at)| {
-                    last_row == row
-                        && now.saturating_duration_since(last_at)
-                            <= Duration::from_millis(self.config.double_click_ms)
-                });
-                if within_window {
-                    // The first press selected this row; a third press starts
-                    // a new click sequence.
+                if mods.ctrl {
+                    // Ctrl+click marks/unmarks without selecting; a modifier
+                    // click never participates in double-click acceptance.
                     self.last_click = None;
-                    out.actions.push(PointerAction::Accept(row));
-                } else {
-                    self.last_click = Some((row, now));
-                    out.actions.push(PointerAction::Select(row));
+                    out.actions.push(PointerAction::ToggleMark(row));
                     self.update_hover(Some(row), &mut out);
+                } else if mods.shift {
+                    self.last_click = None;
+                    out.actions.push(PointerAction::MarkRange(row));
+                    self.update_hover(Some(row), &mut out);
+                } else {
+                    let within_window = self.last_click.is_some_and(|(last_row, last_at)| {
+                        last_row == row
+                            && now.saturating_duration_since(last_at)
+                                <= Duration::from_millis(self.config.double_click_ms)
+                    });
+                    if within_window {
+                        // The first press selected this row; a third press starts
+                        // a new click sequence.
+                        self.last_click = None;
+                        out.actions.push(PointerAction::Accept(row));
+                    } else {
+                        self.last_click = Some((row, now));
+                        out.actions.push(PointerAction::Select(row));
+                        self.update_hover(Some(row), &mut out);
+                    }
                 }
             }
             Hit::Scrollbar {
@@ -635,7 +660,16 @@ mod tests {
     }
 
     fn press(state: &mut PointerState, layout: &FrameLayout, now: Instant) -> PointerOutput {
-        state.on_left_press(layout, now)
+        state.on_left_press(layout, now, Mods::default())
+    }
+
+    fn press_with_mods(
+        state: &mut PointerState,
+        layout: &FrameLayout,
+        now: Instant,
+        mods: Mods,
+    ) -> PointerOutput {
+        state.on_left_press(layout, now, mods)
     }
 
     fn has_action(out: &PointerOutput, wanted: &PointerAction) -> bool {
@@ -1292,5 +1326,55 @@ mod tests {
         state.set_position(795.0, 250.0, 1.0);
         let out = state.on_motion(&list, Instant::now());
         assert_eq!(out.actions, vec![PointerAction::ScrollTo(14)]);
+    }
+
+    #[test]
+    fn ctrl_click_requests_mark_toggle_without_select_or_accept() {
+        let layout = list_layout();
+        let mut state = state_at(100.0, 85.0);
+        let ctrl = Mods {
+            ctrl: true,
+            ..Mods::default()
+        };
+        let first = press_with_mods(&mut state, &layout, Instant::now(), ctrl);
+        assert_eq!(
+            first.actions,
+            vec![PointerAction::ToggleMark(1), PointerAction::Hover(Some(1))]
+        );
+        assert!(first.redraw);
+        // Ctrl+click never opens a double-click window, so a plain click right
+        // after it only selects.
+        let after = press_with_mods(
+            &mut state,
+            &layout,
+            Instant::now() + Duration::from_millis(50),
+            Mods::default(),
+        );
+        assert!(!has_action(&after, &PointerAction::Accept(1)));
+        assert!(has_action(&after, &PointerAction::Select(1)));
+    }
+
+    #[test]
+    fn shift_click_requests_mark_range_and_ctrl_wins() {
+        let layout = list_layout();
+        let mut state = state_at(100.0, 85.0);
+        let shift = Mods {
+            shift: true,
+            ..Mods::default()
+        };
+        let out = press_with_mods(&mut state, &layout, Instant::now(), shift);
+        assert_eq!(
+            out.actions,
+            vec![PointerAction::MarkRange(1), PointerAction::Hover(Some(1))]
+        );
+        let both = Mods {
+            ctrl: true,
+            shift: true,
+            ..Mods::default()
+        };
+        let out = press_with_mods(&mut state, &layout, Instant::now(), both);
+        // Ctrl wins; hover is already on row 1 from the previous press, so no
+        // Hover action is emitted.
+        assert_eq!(out.actions, vec![PointerAction::ToggleMark(1)]);
     }
 }

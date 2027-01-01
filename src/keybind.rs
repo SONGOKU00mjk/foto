@@ -174,6 +174,9 @@ pub enum Action {
     SortNext,
     ToggleHidden,
     ContextMenu,
+    ToggleMark,
+    WindowClose,
+    WindowMinimize,
     Copy,
     Slideshow,
     FavoriteAdd,
@@ -212,6 +215,9 @@ impl Action {
             "sort-next" | "sort-cycle" => Ok(Action::SortNext),
             "toggle-hidden" | "hidden" => Ok(Action::ToggleHidden),
             "context-menu" | "contextmenu" | "menu" => Ok(Action::ContextMenu),
+            "toggle-mark" | "mark" | "mark-toggle" => Ok(Action::ToggleMark),
+            "window-close" | "close-window" => Ok(Action::WindowClose),
+            "window-minimize" | "minimize" => Ok(Action::WindowMinimize),
             "copy" => Ok(Action::Copy),
             "slideshow" | "slideshow-toggle" | "slide-show" => Ok(Action::Slideshow),
             // Must precede the `favorite-` numeric arm below, which would
@@ -297,6 +303,9 @@ impl KeyMap {
         map.bind_list(Action::SortNext, &["ctrl+s"]);
         map.bind_list(Action::ToggleHidden, &["ctrl+h"]);
         map.bind_list(Action::ContextMenu, &["Menu"]);
+        map.bind_list(Action::ToggleMark, &["ctrl+Space"]);
+        map.bind_list(Action::WindowClose, &["Delete", "ctrl+w"]);
+        map.bind_list(Action::WindowMinimize, &["ctrl+m"]);
         map.bind_list(Action::Copy, &["ctrl+c"]);
         map.bind_list(Action::Slideshow, &["s"]);
         map.bind_list(Action::FavoriteAdd, &["ctrl+f"]);
@@ -767,5 +776,44 @@ mod slideshow_favorite_key_tests {
         assert!(!Action::FavoriteRemove.is_inspect_only());
         assert!(!Action::Copy.is_inspect_only());
         assert!(Action::InspectHud.is_inspect_only());
+    }
+
+    #[test]
+    fn toggle_mark_window_close_and_minimize_actions() {
+        for (name, action) in [
+            ("toggle-mark", Action::ToggleMark),
+            ("mark", Action::ToggleMark),
+            ("mark-toggle", Action::ToggleMark),
+            ("window-close", Action::WindowClose),
+            ("close-window", Action::WindowClose),
+            ("window-minimize", Action::WindowMinimize),
+            ("minimize", Action::WindowMinimize),
+        ] {
+            assert_eq!(Action::parse(name).unwrap(), action, "action {name}");
+            assert!(!action.is_inspect_only(), "action {name}");
+        }
+        let map = KeyMap::defaults();
+        for (binding, action) in [
+            ("ctrl+Space", Action::ToggleMark),
+            ("Delete", Action::WindowClose),
+            ("ctrl+w", Action::WindowClose),
+            ("ctrl+m", Action::WindowMinimize),
+        ] {
+            assert_eq!(
+                map.action_for(&Chord::parse(binding).unwrap()),
+                Some(action),
+                "binding {binding}"
+            );
+        }
+        // The new chords are distinct and did not collide with existing defaults.
+        let mut seen = std::collections::HashSet::new();
+        for (chord, action) in &map.bindings {
+            assert!(
+                seen.insert(*chord),
+                "duplicate chord binding {:?} ({:?})",
+                chord,
+                action
+            );
+        }
     }
 }

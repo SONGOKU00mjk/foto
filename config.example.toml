@@ -221,6 +221,8 @@ run = 0
 # Pointer behaviour. Clicking a row selects it; clicking the same row twice
 # within double_click_ms accepts it. The wheel scrolls the viewport, not the
 # selection. The scrollbar can be dragged.
+# With --multi-select, Ctrl+click toggles a row's mark and Shift+click marks
+# the range from the anchor row (without it they just select).
 hover_select = false
 double_click_ms = 400
 wheel_rows = 3
@@ -243,9 +245,14 @@ max_entries = 100
 # under [keybindings]. Commands run detached with {path}, {raw_path},
 # {filename}, {dir}, {output}, {width}, {height} placeholders and the same
 # shell/argv quoting rules as [wallpaper] command.
+# With --multi-select marks, {paths} (shell-quoted list, or one argv argument
+# per path when whole) and {paths_nul} (argv whole-argument only) expand to
+# every marked path in row order; {paths_nul} is an error in shell templates.
 # In dmenu, a custom key exits with status 10..28 (10 + slot) and prints the
-# current selection when present; in other modes it does nothing.
+# current selection when present (marked rows one per line in row order); in
+# other modes it does nothing.
 # custom-1 = "wl-copy {path}"
+# custom-2 = ["printf", "%s\0", "{paths_nul}"]  # NUL-separated marked paths
 # custom-2 = ["foot", "-e", "imv", "{raw_path}"]
 
 [keybindings]
@@ -285,4 +292,12 @@ sort-next = ["ctrl+s"]
 toggle-hidden = ["ctrl+h"]
 # favorite-1..favorite-9 default to alt+1..alt+9 for quick jump to favorites
 # (images/filebrowser only; a non-directory favorite opens its parent in filebrowser).
+# Multi-select: cycle the current row's mark and move down.
+toggle-mark = ["ctrl+Space"]
+# Window mode: close (Delete / ctrl+w) and minimize (ctrl+m) the selected
+# window (or every marked window). Close/minimize need
+# zwlr_foreign_toplevel_manager_v1; ext-only compositors print an error and
+# keep the launcher open. Session/logout entries are never closed.
+window-close = ["Delete", "ctrl+w"]
+window-minimize = ["ctrl+m"]
 # custom-1 = ["ctrl+o"]

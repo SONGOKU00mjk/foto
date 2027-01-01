@@ -171,6 +171,9 @@ history {
 //     // {filename}, {dir}, {output}, {width}, {height}. In images/filebrowser
 //     // they run detached and keep the browser open; in dmenu they exit 10..28
 //     // (10 + slot) and print the selection.
+//     // With --multi-select marks, {paths} (shell-quoted list, or one argv
+//     // argument per path when whole) and {paths_nul} (argv whole-argument
+//     // only) expand to every marked path in row order.
 //     custom-1 "wl-copy {path}"
 //     custom-2 "foot -e imv {raw_path}"
 // }
@@ -221,9 +224,17 @@ keybindings {
     sort-next "ctrl+s"
     toggle-hidden "ctrl+h"
     // favorite-1..favorite-9 default to alt+1..alt+9 (images/filebrowser only).
-    // Wallpaper slideshow toggle (images/filebrowser); a plain "s" types in the
-    // query when remapped to an unmodified key, so default only dispatches on
-    // plain "s" outside text-entry contexts. Add/remove favorites:
+    // Multi-select: cycle the current row's mark and move down.
+    toggle-mark "ctrl+Space"
+    // Window mode: close and minimize the selected window (or every marked
+    // window). Both need zwlr_foreign_toplevel_manager_v1; ext-only
+    // compositors print an error and keep the launcher open. Session/logout
+    // entries are never closed.
+    window-close "Delete" "ctrl+w"
+    window-minimize "ctrl+m"
+    // Default "s" dispatches Slideshow only in inspect; outside inspect a plain
+    // "s" types in the query. Remap it to a modified chord to dispatch outside
+    // inspect. Add/remove favorites:
     // slideshow "s"
     // favorite-add "ctrl+f"
     // favorite-remove "ctrl+shift+f"

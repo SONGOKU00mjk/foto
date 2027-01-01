@@ -26,7 +26,7 @@ It is built around three ideas:
 
 ## Highlights
 
-- **Modes:** `drun`, `run`, `dmenu`, `images` (alias `wallpaper`), `filebrowser`, `window`, `ssh`, `combi`, and `script`. `Tab` / `Shift+Tab` cycle the configured modes.
+- **Modes:** `drun`, `run`, `dmenu`, `images` (alias `wallpaper`), `filebrowser`, `window`, `ssh`, `combi`, `history`, and `script`. `Tab` / `Shift+Tab` cycle the configured modes.
 - **Pickers and scripts:** Rofi single-dash and Fuzzel double-dash flags, streaming dmenu stdin, icons/metadata/nonselectable rows, NUL headers (`prompt`, `no-custom`), multi-select, index and field output, and a script mode with `ROFI_RETV`/`ROFI_INFO`/`ROFI_INPUT`/`ROFI_DATA` (plus `FOTO_*` aliases).
 - **Images:** persistent LRU/TTL thumbnail cache, visible-first async decoding, grid/split layouts, filtering, sorting, favorites, inspect with HUD, animated GIF/WebP preview, SVG and SVGZ, and bounded decoding.
 - **Wallpapers:** `awww`/`swww`, `swaybg`, `wally`, `hyprpaper`, `wbg`, `mpvpaper`, or a custom command; `foto wallpaper FILE` applies one file directly; auto-detection and safe spawn-and-replace.
@@ -95,6 +95,7 @@ Use `--lines`, `--width`, `--anchor`, `--prompt`, `--theme`, `--sort`, and `--co
 | `window` | Foreign-toplevel list and activation (list-only on compositors exposing only `ext-foreign-toplevel-list-v1`). |
 | `ssh` | Hosts from `~/.ssh/config` and `known_hosts`, launched with `ssh` in a terminal. |
 | `combi` | Searches several modes at once, keeps each entry's original action, and launches the selected result. |
+| `history` | Input history recorded by previous accepts, most recent first. Default-on; disabled by `[history] enabled = false`. |
 | `script` | External Rofi `modi`-style script mode with callbacks, headers, custom input, and persisted data. |
 
 `foto --show <mode>` opens a mode directly; `[general] default_mode` sets the default, and `[general] modes` controls the `Tab` cycle. `images` and `wallpaper` are the same browser: `wallpaper` is an alias that selects it for the wallpaper workflow. `foto --show wallpaper` and `default_mode = "wallpaper"` open the picker; only `foto wallpaper FILE` (a single non-directory path) applies a file directly.

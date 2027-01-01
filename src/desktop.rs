@@ -10,6 +10,7 @@ pub struct DesktopFile {
     pub keywords: Vec<String>,
     pub exec: Vec<String>,
     pub icon: Option<String>,
+    pub startup_wm_class: Option<String>,
     pub terminal: bool,
     pub path: Option<PathBuf>,
     pub hidden: bool,
@@ -260,6 +261,9 @@ pub fn parse_desktop(content: &str, locale_candidates: &[String]) -> Option<Desk
         keywords: localized_list("Keywords"),
         exec,
         icon: lookup("Icon").map(unescape).filter(|s| !s.is_empty()),
+        startup_wm_class: lookup("StartupWMClass")
+            .map(unescape)
+            .filter(|s| !s.is_empty()),
         terminal: boolean("Terminal"),
         path: lookup("Path")
             .map(|p| PathBuf::from(unescape(p)))
@@ -341,5 +345,21 @@ TryExec=firefox
     fn missing_name_returns_none() {
         assert!(parse_desktop("[Desktop Entry]\nExec=app", &[]).is_none());
         assert!(parse_desktop("[Other]\nName=X", &[]).is_none());
+    }
+
+    #[test]
+    fn reads_and_unescapes_startup_wm_class() {
+        let content = "[Desktop Entry]\nName=App\nExec=app\nStartupWMClass=My\\sApp\n";
+        let f = parse_desktop(content, &[]).unwrap();
+        assert_eq!(f.startup_wm_class.as_deref(), Some("My App"));
+        // Empty or missing StartupWMClass stays None.
+        let f = parse_desktop(
+            "[Desktop Entry]\nName=App\nExec=app\nStartupWMClass=\n",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(f.startup_wm_class, None);
+        let f = parse_desktop("[Desktop Entry]\nName=App\nExec=app\n", &[]).unwrap();
+        assert_eq!(f.startup_wm_class, None);
     }
 }

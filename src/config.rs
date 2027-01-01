@@ -928,6 +928,11 @@ impl Layout {
         if !(self.font_size > 0.0 && self.font_size.is_finite()) {
             return Err("layout.font_size must be positive".to_string());
         }
+        // Match the .rasi clamp upper bound: absurd sizes would otherwise make
+        // the glyph rasterizer allocate unbounded bitmaps.
+        if self.font_size > 200.0 {
+            return Err("layout.font_size must be at most 200".to_string());
+        }
         if self.font.trim().is_empty() {
             return Err("layout.font must not be empty".to_string());
         }
@@ -1861,6 +1866,13 @@ mod tests {
         assert!(Config::from_file_str("[keybindings]\naccept = [\"ctrl\"]").is_err());
         assert!(Config::from_file_str("[layout]\nlines = 0").is_err());
         assert!(Config::from_file_str("[layout]\nbackground_opacity = 2").is_err());
+        // Absurd font sizes would make glyph rasterization allocate unbounded
+        // bitmaps; the upper bound matches the .rasi theme clamp.
+        assert!(Config::from_file_str("[layout]\nfont_size = 200").is_ok());
+        let err = Config::from_file_str("[layout]\nfont_size = 200.5").unwrap_err();
+        assert!(err.contains("at most 200"), "{err}");
+        assert!(Config::from_file_str("[layout]\nfont_size = 0").is_err());
+        assert!(Config::from_file_str("[layout]\nfont_size = -3").is_err());
     }
 
     #[test]

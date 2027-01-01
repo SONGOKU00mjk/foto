@@ -395,6 +395,9 @@ fn build_mode_instance(
     if mode == ModeId::Script {
         app.set_script_command(config.script.command.clone());
     }
+    if mode == ModeId::Window {
+        app.set_show_app_id_badges(true);
+    }
     Ok(ModeInstance {
         app,
         layout,
@@ -443,6 +446,49 @@ fn handle_session_selection(
         Selection::Dmenu(items) => {
             write_dmenu_output(&items, ctx.cli.index, ctx.cli.accept_nth)?;
             record_history(ctx.history, ctx.app, ctx.accepted_mode, ctx.cli, ctx.config);
+            Ok(ExitCode::from((exit_code & 0xff) as u8))
+        }
+        Selection::Batch(items) => {
+            // Q3: attempt every item; a failing launch/apply does not stop the
+            // rest of the batch, and the first error is reported at the end.
+            let mut first_error: Option<String> = None;
+            let mut dmenu_items: Vec<DmenuItem> = Vec::new();
+            for item in items {
+                match item {
+                    Selection::Dmenu(rows) => dmenu_items.extend(rows),
+                    Selection::Launch { spec, frecency_key } => {
+                        if let Some(key) = frecency_key {
+                            frecency.record_launch(&key);
+                            if let Err(err) = frecency.save() {
+                                eprintln!("foto: warning: cannot save frecency state: {err}");
+                            }
+                        }
+                        if let Err(err) = exec::launch(&spec, &ctx.config.terminal) {
+                            first_error.get_or_insert_with(|| {
+                                format!("failed to launch '{}': {err}", spec.program)
+                            });
+                        }
+                    }
+                    Selection::Wallpaper { path, output } => {
+                        if let Err(err) =
+                            wallpaper::apply(&ctx.config.wallpaper, &path, output.as_deref())
+                        {
+                            first_error
+                                .get_or_insert_with(|| format!("wallpaper action failed: {err}"));
+                        }
+                    }
+                    // Window activation already ran in `finish`; nothing to do
+                    // in the main process. Nested batches are not produced.
+                    Selection::Window(_) | Selection::Batch(_) => {}
+                }
+            }
+            record_history(ctx.history, ctx.app, ctx.accepted_mode, ctx.cli, ctx.config);
+            if let Some(err) = first_error {
+                return Err(err);
+            }
+            if !dmenu_items.is_empty() {
+                write_dmenu_output(&dmenu_items, ctx.cli.index, ctx.cli.accept_nth)?;
+            }
             Ok(ExitCode::from((exit_code & 0xff) as u8))
         }
     }
@@ -608,7 +654,9 @@ fn run_session(cli: &Cli, mut config: Config, initial_mode: ModeId) -> Result<Ex
                 }
                 ModeId::Combi => {
                     // A directory entry from a combined filebrowser switches
-                    // to the filebrowser at that directory.
+                    // to the filebrowser at that directory. Marks do not
+                    // survive a mode switch, so drop them before caching.
+                    current.app.clear_marks();
                     cached.insert(current_mode, current);
                     let target = ModeId::Filebrowser;
                     let existing = cached.remove(&target);
@@ -663,6 +711,7 @@ fn run_session(cli: &Cli, mut config: Config, initial_mode: ModeId) -> Result<Ex
                 }
             },
             WindowOutcome::SwitchMode { forward } => {
+                current.app.clear_marks();
                 cached.insert(current_mode, current);
                 let next = if forward {
                     (index + 1) % modes.len()
@@ -690,6 +739,7 @@ fn run_session(cli: &Cli, mut config: Config, initial_mode: ModeId) -> Result<Ex
                 // treat a click on the active tab as a no-op.
                 let target = target.min(modes.len().saturating_sub(1));
                 if target != index {
+                    current.app.clear_marks();
                     cached.insert(current_mode, current);
                     index = target;
                     current_mode = modes[index];
@@ -751,6 +801,18 @@ fn run_dmenu(cli: &Cli, config: Config) -> Result<ExitCode, String> {
                     };
                     record_history(&mut history, &app, ModeId::Dmenu, cli, &config);
                     write_dmenu_output(&items, cli.index, cli.accept_nth)?;
+                }
+                Selection::Batch(items) => {
+                    let Some(rows) = batch_dmenu_items(&items) else {
+                        return Err("internal error: launcher selection in dmenu mode".to_string());
+                    };
+                    let mut history = if config.history.enabled {
+                        History::load(xdg::history_path(), config.history.max_entries)
+                    } else {
+                        History::empty()
+                    };
+                    record_history(&mut history, &app, ModeId::Dmenu, cli, &config);
+                    write_dmenu_output(&rows, cli.index, cli.accept_nth)?;
                 }
                 Selection::Launch { .. } | Selection::Wallpaper { .. } | Selection::Window(_) => {
                     return Err("internal error: launcher selection in dmenu mode".to_string());
@@ -819,11 +881,24 @@ fn current_seed() -> u64 {
         .unwrap_or(1)
 }
 
+/// Cap for image-path lists read from stdin (`images -`, `--image-preview`).
+const MAX_STDIN_IMAGE_LIST_BYTES: u64 = 64 * 1024 * 1024;
+
 fn read_stdin_lines() -> Result<Vec<String>, String> {
+    read_stdin_lines_from(io::stdin(), MAX_STDIN_IMAGE_LIST_BYTES)
+}
+
+fn read_stdin_lines_from(reader: impl Read, limit: u64) -> Result<Vec<String>, String> {
     let mut input = String::new();
-    io::stdin()
+    let mut limited = reader.take(limit.saturating_add(1));
+    limited
         .read_to_string(&mut input)
         .map_err(|err| format!("cannot read image paths from stdin: {err}"))?;
+    if input.len() as u64 > limit {
+        return Err(format!(
+            "stdin image path list exceeds the {limit} byte limit"
+        ));
+    }
     Ok(input.lines().map(str::to_string).collect())
 }
 
@@ -900,6 +975,23 @@ fn initial_media_entries(
         ));
     }
     Ok((entries, None))
+}
+
+/// Flatten a multi-select `Selection::Batch` from `run_dmenu` into dmenu rows.
+/// Only dmenu items are valid in dmenu mode; any other kind is an internal
+/// error (the caller keeps the existing message). Order is preserved.
+fn batch_dmenu_items(items: &[Selection]) -> Option<Vec<DmenuItem>> {
+    let mut rows = Vec::new();
+    for item in items {
+        match item {
+            Selection::Dmenu(entries) => rows.extend(entries.iter().cloned()),
+            Selection::Batch(nested) => rows.extend(batch_dmenu_items(nested)?),
+            Selection::Launch { .. } | Selection::Wallpaper { .. } | Selection::Window(_) => {
+                return None;
+            }
+        }
+    }
+    Some(rows)
 }
 
 fn write_dmenu_output(
@@ -1079,6 +1171,40 @@ mod tests {
         assert_eq!(many.len(), 3);
     }
 
+    fn dmenu_item(text: &str, index: Option<usize>) -> DmenuItem {
+        DmenuItem {
+            text: text.to_string(),
+            index,
+            info: None,
+        }
+    }
+
+    #[test]
+    fn batch_dmenu_items_flattens_in_order_and_rejects_launchers() {
+        let selections = vec![
+            Selection::Dmenu(vec![dmenu_item("one", Some(0)), dmenu_item("two", Some(1))]),
+            Selection::Batch(vec![Selection::Dmenu(vec![dmenu_item("three", Some(2))])]),
+        ];
+        let rows = batch_dmenu_items(&selections).unwrap();
+        assert_eq!(
+            rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>(),
+            vec!["one", "two", "three"]
+        );
+        assert_eq!(rows[2].index, Some(2));
+
+        let mixed = vec![
+            Selection::Dmenu(vec![dmenu_item("one", None)]),
+            Selection::Window("wlr:1".to_string()),
+        ];
+        assert!(batch_dmenu_items(&mixed).is_none());
+        let nested_mixed = vec![Selection::Batch(vec![Selection::Wallpaper {
+            path: PathBuf::from("/tmp/a.png"),
+            output: None,
+        }])];
+        assert!(batch_dmenu_items(&nested_mixed).is_none());
+        assert_eq!(batch_dmenu_items(&[]), Some(Vec::new()));
+    }
+
     #[test]
     fn load_mode_entries_combi_with_window_ok() {
         let mut config = Config::defaults();
@@ -1093,5 +1219,15 @@ mod tests {
         .unwrap();
         assert!(entries.is_empty());
         assert_eq!(dir, None);
+    }
+
+    #[test]
+    fn stdin_image_list_is_capped() {
+        let lines = read_stdin_lines_from(io::Cursor::new(b"a.png\nb.png\n"), 64).unwrap();
+        assert_eq!(lines, vec!["a.png".to_string(), "b.png".to_string()]);
+        // Exactly at the limit is accepted; one byte over is an error.
+        assert!(read_stdin_lines_from(io::Cursor::new(b"abcde"), 5).is_ok());
+        let err = read_stdin_lines_from(io::Cursor::new(b"abcdef"), 5).unwrap_err();
+        assert!(err.contains("byte limit"), "{err}");
     }
 }

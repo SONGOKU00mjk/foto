@@ -21,6 +21,8 @@ const MAX_STATE_BYTES: u64 = 1024 * 1024;
 #[derive(Debug, Clone)]
 pub struct PlaceholderContext {
     pub path: PathBuf,
+    /// All marked/selected canonical paths; `path` is always `paths[0]`.
+    pub paths: Vec<PathBuf>,
     pub output: Option<String>,
     pub dimensions: Option<(u32, u32)>,
     pub dimension_error: Option<String>,
@@ -74,30 +76,77 @@ pub fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-fn expand_shell_placeholders(template: &str, ctx: &PlaceholderContext) -> Result<String, String> {
-    let mut out = template.to_string();
-    if out.contains("{raw_path}") {
-        out = out.replace("{raw_path}", &ctx.path.to_string_lossy());
+/// Placeholder names recognized by both shell and argv expansion, longest
+/// first so `{paths}` is not mistaken for `{path}`.
+const PLACEHOLDERS: [&str; 9] = [
+    "{paths_nul}",
+    "{paths}",
+    "{raw_path}",
+    "{path}",
+    "{filename}",
+    "{dir}",
+    "{output}",
+    "{width}",
+    "{height}",
+];
+
+/// Expand placeholders in a single pass over the original template. Values
+/// substituted for one placeholder are never rescanned, so a file name that
+/// happens to contain placeholder syntax cannot be re-expanded (which could
+/// otherwise break shell quoting or inject raw text).
+fn expand_placeholders<F>(template: &str, mut replacement: F) -> Result<String, String>
+where
+    F: FnMut(&str) -> Result<String, String>,
+{
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    'scan: while let Some(brace) = rest.find('{') {
+        out.push_str(&rest[..brace]);
+        let tail = &rest[brace..];
+        for name in PLACEHOLDERS {
+            if let Some(after) = tail.strip_prefix(name) {
+                out.push_str(&replacement(name)?);
+                rest = after;
+                continue 'scan;
+            }
+        }
+        // Not a known placeholder: emit the brace and keep scanning after it.
+        out.push('{');
+        rest = &tail[1..];
     }
-    if out.contains("{path}") {
-        out = out.replace("{path}", &shell_quote(&ctx.path.to_string_lossy()));
-    }
-    if out.contains("{filename}") {
-        out = out.replace("{filename}", &shell_quote(&ctx.filename()));
-    }
-    if out.contains("{dir}") {
-        out = out.replace("{dir}", &shell_quote(&ctx.dir()));
-    }
-    if out.contains("{output}") {
-        let output = ctx.require_output()?;
-        out = out.replace("{output}", &shell_quote(output));
-    }
-    if out.contains("{width}") || out.contains("{height}") {
-        let (width, height) = ctx.require_dimensions()?;
-        out = out.replace("{width}", &width.to_string());
-        out = out.replace("{height}", &height.to_string());
-    }
+    out.push_str(rest);
     Ok(out)
+}
+
+fn expand_shell_placeholders(template: &str, ctx: &PlaceholderContext) -> Result<String, String> {
+    expand_placeholders(template, |name| {
+        match name {
+        "{paths_nul}" => Err(
+            "placeholder {paths_nul} cannot be represented in a shell command; use {paths} or an argv list"
+                .to_string(),
+        ),
+        "{paths}" => Ok(ctx
+            .paths
+            .iter()
+            .map(|path| shell_quote(&path.to_string_lossy()))
+            .collect::<Vec<_>>()
+            .join(" ")),
+        "{raw_path}" => Ok(ctx.path.to_string_lossy().into_owned()),
+        "{path}" => Ok(shell_quote(&ctx.path.to_string_lossy())),
+        "{filename}" => Ok(shell_quote(&ctx.filename())),
+        "{dir}" => Ok(shell_quote(&ctx.dir())),
+        "{output}" => Ok(shell_quote(ctx.require_output()?)),
+        "{width}" | "{height}" => {
+            let (width, height) = ctx.require_dimensions()?;
+            Ok(if name == "{width}" {
+                width.to_string()
+            } else {
+                height.to_string()
+            })
+        }
+        _ => Ok(name.to_string()),
+    }
+    })
 }
 
 fn expand_argv_placeholders(
@@ -106,21 +155,38 @@ fn expand_argv_placeholders(
 ) -> Result<Vec<String>, String> {
     let mut out = Vec::with_capacity(args.len());
     for arg in args {
-        let mut value = arg.clone();
-        if value.contains("{output}") {
-            let output = ctx.require_output()?;
-            value = value.replace("{output}", output);
+        if arg == "{paths}" || arg == "{paths_nul}" {
+            out.extend(
+                ctx.paths
+                    .iter()
+                    .map(|path| path.to_string_lossy().into_owned()),
+            );
+            continue;
         }
-        if value.contains("{width}") || value.contains("{height}") {
-            let (width, height) = ctx.require_dimensions()?;
-            value = value.replace("{width}", &width.to_string());
-            value = value.replace("{height}", &height.to_string());
+        if arg.contains("{paths}") || arg.contains("{paths_nul}") {
+            return Err(
+                "placeholder {paths}/{paths_nul} must be a whole argv argument".to_string(),
+            );
         }
         let raw_path = ctx.path.to_string_lossy().into_owned();
-        value = value.replace("{raw_path}", &raw_path);
-        value = value.replace("{path}", &raw_path);
-        value = value.replace("{filename}", &ctx.filename());
-        value = value.replace("{dir}", &ctx.dir());
+        let value = expand_placeholders(arg, |name| match name {
+            "{paths_nul}" | "{paths}" => {
+                Err("placeholder {paths}/{paths_nul} must be a whole argv argument".to_string())
+            }
+            "{raw_path}" | "{path}" => Ok(raw_path.clone()),
+            "{filename}" => Ok(ctx.filename()),
+            "{dir}" => Ok(ctx.dir()),
+            "{output}" => Ok(ctx.require_output()?.to_string()),
+            "{width}" | "{height}" => {
+                let (width, height) = ctx.require_dimensions()?;
+                Ok(if name == "{width}" {
+                    width.to_string()
+                } else {
+                    height.to_string()
+                })
+            }
+            _ => Ok(name.to_string()),
+        })?;
         out.push(value);
     }
     Ok(out)
@@ -150,7 +216,40 @@ fn build_context(path: &Path, focused_output: Option<&str>) -> Result<Placeholde
     }
     let dimensions = decode::image_dimensions(&canonical);
     Ok(PlaceholderContext {
+        paths: vec![canonical.clone()],
         path: canonical,
+        output: focused_output
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
+        dimensions: dimensions.as_ref().ok().copied(),
+        dimension_error: dimensions.err(),
+    })
+}
+
+/// Build a placeholder context for several marked paths. The first path drives
+/// `{path}`/`{filename}`/`{dir}`/`{width}`/`{height}`; `{paths}` expands to all.
+fn build_context_paths(
+    paths: &[PathBuf],
+    focused_output: Option<&str>,
+) -> Result<PlaceholderContext, String> {
+    let Some(first) = paths.first() else {
+        return Err("no paths to expand placeholders".to_string());
+    };
+    let mut canonical_paths = Vec::with_capacity(paths.len());
+    for path in paths {
+        canonical_paths.push(fs::canonicalize(path).unwrap_or_else(|_| path.clone()));
+    }
+    let first_canonical = &canonical_paths[0];
+    if !first_canonical.is_file() {
+        return Err(format!(
+            "wallpaper image is not a readable file: {}",
+            first.display()
+        ));
+    }
+    let dimensions = decode::image_dimensions(first_canonical);
+    Ok(PlaceholderContext {
+        path: first_canonical.clone(),
+        paths: canonical_paths,
         output: focused_output
             .filter(|value| !value.is_empty())
             .map(str::to_string),
@@ -166,7 +265,21 @@ pub fn run_custom_action(
     path: &Path,
     focused_output: Option<&str>,
 ) -> Result<(), String> {
-    let ctx = build_context(path, focused_output)?;
+    run_custom_action_paths(
+        template,
+        std::slice::from_ref(&path.to_path_buf()),
+        focused_output,
+    )
+}
+
+/// Run a custom action template for one or more marked images. With marks,
+/// `{paths}`/`{paths_nul}` expand to every path in row order.
+pub fn run_custom_action_paths(
+    template: &CommandTemplate,
+    paths: &[PathBuf],
+    focused_output: Option<&str>,
+) -> Result<(), String> {
+    let ctx = build_context_paths(paths, focused_output)?;
     run_custom(template, &ctx)
 }
 
@@ -961,10 +1074,175 @@ mod tests {
     fn context(path: &str, output: Option<&str>) -> PlaceholderContext {
         PlaceholderContext {
             path: PathBuf::from(path),
+            paths: vec![PathBuf::from(path)],
             output: output.map(str::to_string),
             dimensions: Some((3840, 2160)),
             dimension_error: None,
         }
+    }
+
+    #[test]
+    fn shell_and_argv_paths_placeholders_expand_marked_paths() {
+        let mut ctx = context("/tmp/a b.png", None);
+        ctx.paths = vec![PathBuf::from("/tmp/a b.png"), PathBuf::from("/tmp/c'd.png")];
+        // Shell `{paths}` quotes every path and joins with spaces.
+        let shell = expand_shell_template("prog {paths}", &ctx).unwrap();
+        assert_eq!(shell, "prog '/tmp/a b.png' '/tmp/c'\\''d.png'");
+        // Single path: `{paths}` equals `{path}`.
+        let single = context("/tmp/a b.png", None);
+        assert_eq!(
+            expand_shell_template("prog {paths}", &single).unwrap(),
+            expand_shell_template("prog {path}", &single).unwrap()
+        );
+        // `{paths_nul}` in a shell template is an error, command not run.
+        let err = expand_shell_template("prog {paths_nul}", &ctx).unwrap_err();
+        assert!(
+            err.contains("placeholder {paths_nul} cannot be represented in a shell command"),
+            "{err}"
+        );
+        // Argv whole-argument `{paths}` and `{paths_nul}` become one arg per path.
+        for placeholder in ["{paths}", "{paths_nul}"] {
+            let args = expand_argv_template(
+                &[
+                    "prog".to_string(),
+                    placeholder.to_string(),
+                    "--flag".to_string(),
+                ],
+                &ctx,
+            )
+            .unwrap();
+            assert_eq!(args, vec!["prog", "/tmp/a b.png", "/tmp/c'd.png", "--flag"]);
+        }
+        // Embedded placeholders are rejected in argv form.
+        for placeholder in ["x{paths}", "x{paths_nul}"] {
+            let err = expand_argv_template(&["prog".to_string(), placeholder.to_string()], &ctx)
+                .unwrap_err();
+            assert!(err.contains("must be a whole argv argument"), "{err}");
+        }
+    }
+
+    #[test]
+    fn build_context_paths_validates_first_path_and_keeps_all_paths() {
+        let root = crate::test_root().join(format!("foto-wallpaper-paths-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let first = root.join("one.png");
+        let second = root.join("two.png");
+        fs::write(&first, b"not really a png").unwrap();
+        fs::write(&second, b"not really a png").unwrap();
+
+        let err = build_context_paths(&[], Some("DP-1")).unwrap_err();
+        assert_eq!(err, "no paths to expand placeholders");
+
+        let ctx = build_context_paths(&[first.clone(), second.clone()], Some("DP-1")).unwrap();
+        assert_eq!(ctx.path, fs::canonicalize(&first).unwrap());
+        assert_eq!(ctx.paths.len(), 2);
+        assert_eq!(ctx.paths[1], fs::canonicalize(&second).unwrap());
+        assert_eq!(ctx.output.as_deref(), Some("DP-1"));
+
+        let missing = root.join("missing.png");
+        let err = build_context_paths(std::slice::from_ref(&missing), None).unwrap_err();
+        assert!(
+            err.contains("wallpaper image is not a readable file"),
+            "{err}"
+        );
+        // Later paths are carried as-is when they cannot be canonicalized; only
+        // the first path (which drives {path}/{width}/{height}) must be readable.
+        let ctx = build_context_paths(&[first.clone(), missing.clone()], None).unwrap();
+        assert_eq!(ctx.paths.len(), 2);
+        assert_eq!(ctx.paths[0], fs::canonicalize(&first).unwrap());
+        assert_eq!(ctx.paths[1], missing);
+
+        // A non-file first path is rejected, but later non-files are only carried as paths.
+        let dir = root.join("dir");
+        fs::create_dir_all(&dir).unwrap();
+        let err = build_context_paths(&[dir], None).unwrap_err();
+        assert!(
+            err.contains("wallpaper image is not a readable file"),
+            "{err}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_custom_action_paths_expands_argv_placeholder_to_every_path() {
+        let root = crate::test_root().join(format!("foto-custom-paths-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let first = root.join("a b.png");
+        let second = root.join("c.png");
+        let log = root.join("args.log");
+        fs::write(&first, b"x").unwrap();
+        fs::write(&second, b"x").unwrap();
+        let template = CommandTemplate::Args(vec![
+            "sh".to_string(),
+            "-c".to_string(),
+            "shift; printf '%s\\n' \"$@\" > \"$0\"".to_string(),
+            log.to_string_lossy().into_owned(),
+            "sh".to_string(),
+            "{paths_nul}".to_string(),
+        ]);
+        run_custom_action_paths(&template, &[first.clone(), second.clone()], None).unwrap();
+        // run_custom spawns detached; wait briefly for the child to write.
+        let mut text = String::new();
+        for _ in 0..200 {
+            if let Ok(read) = fs::read_to_string(&log) {
+                if read.lines().count() >= 2 {
+                    text = read;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                fs::canonicalize(&first).unwrap().to_string_lossy().as_ref(),
+                fs::canonicalize(&second)
+                    .unwrap()
+                    .to_string_lossy()
+                    .as_ref(),
+            ]
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shell_expansion_never_rescans_substituted_values() {
+        // Security regression (HIGH-1): a marked file name that contains
+        // placeholder syntax must stay inside its shell quotes and must not be
+        // re-expanded into the raw path. Previously `{paths}` expanded first
+        // and a later `{raw_path}` pass replaced the text inside the quoted
+        // expansion, allowing shell injection from an attacker-controlled name.
+        let mut ctx = context("/tmp/ok.png", None);
+        ctx.paths = vec![
+            PathBuf::from("/tmp/evil{raw_path}'; touch /tmp/pwned; '").with_extension("png"),
+            PathBuf::from("/tmp/second.png"),
+        ];
+        let expanded = expand_shell_template("prog {paths}", &ctx).unwrap();
+        // `{raw_path}` is preserved literally inside the single quotes (not
+        // re-expanded to ctx.path), and the embedded quote is escaped, so the
+        // whole file name stays one harmless shell word.
+        assert_eq!(
+            expanded,
+            "prog '/tmp/evil{raw_path}'\\''; touch /tmp/pwned; '\\''.png' /tmp/second.png"
+        );
+        assert!(!expanded.contains("/tmp/ok.png"), "{expanded}");
+
+        // A raw file name containing `{path}` must stay raw and not be
+        // re-quoted/rescanned either.
+        let mut ctx = context("/tmp/a{path}.png", None);
+        ctx.paths = vec![PathBuf::from("/tmp/a{path}.png")];
+        let expanded = expand_shell_template("prog {raw_path}", &ctx).unwrap();
+        assert_eq!(expanded, "prog /tmp/a{path}.png");
+
+        // Unknown braces are preserved verbatim.
+        let ctx = context("/tmp/a.png", None);
+        assert_eq!(
+            expand_shell_template("prog {unknown} {path}", &ctx).unwrap(),
+            "prog {unknown} /tmp/a.png"
+        );
     }
 
     #[test]

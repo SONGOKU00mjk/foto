@@ -4,16 +4,21 @@ use crate::binio::{Decoder, Encoder};
 use crate::desktop::{self, DesktopFile};
 use crate::entry::{Action, CommandSpec, Entry, ModeId};
 use crate::frecency::Frecency;
+use crate::util;
 use crate::xdg;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-const MAGIC: &[u8] = b"FOTODRUN2";
+const MAGIC: &[u8] = b"FOTODRUN3";
 const MAX_DEPTH: usize = 8;
+/// Hard cap for the on-disk app index cache.
+const MAX_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+/// Hard cap for a single `.desktop` file read during a scan.
+const MAX_DESKTOP_FILE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FileFingerprint {
@@ -30,8 +35,8 @@ struct CacheKey {
     files: Vec<FileFingerprint>,
 }
 
-#[derive(Debug, Clone)]
-struct DrunRecord {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DrunRecord {
     name: String,
     extra: Option<String>,
     icon: Option<String>,
@@ -39,6 +44,7 @@ struct DrunRecord {
     cwd: Option<String>,
     terminal: bool,
     id: String,
+    startup_wm_class: Option<String>,
 }
 
 pub struct LoadedDrun {
@@ -186,6 +192,7 @@ fn record_from(mut entry: DesktopFile, id: String) -> DrunRecord {
         cwd: entry.path.map(|p| p.to_string_lossy().into_owned()),
         terminal: entry.terminal,
         id,
+        startup_wm_class: entry.startup_wm_class,
     }
 }
 
@@ -211,10 +218,14 @@ fn scan(
             if !seen_ids.insert(id.clone()) {
                 continue;
             }
-            let content = match fs::read_to_string(&path) {
+            let content = match util::read_regular_text_bounded(&path, MAX_DESKTOP_FILE_BYTES) {
                 Ok(content) => content,
                 Err(err) => {
-                    warnings.push(format!("cannot read {}: {err}", path.display()));
+                    warnings.push(format!(
+                        "cannot read {}: {}",
+                        path.display(),
+                        err.describe()
+                    ));
                     continue;
                 }
             };
@@ -261,6 +272,13 @@ fn encode_cache(key: &CacheKey, records: &[DrunRecord]) -> Vec<u8> {
         enc.opt_str(record.cwd.as_deref());
         enc.u8(record.terminal as u8);
         enc.str(&record.id);
+        match record.startup_wm_class.as_deref() {
+            Some(class) => {
+                enc.u8(1);
+                enc.str(class);
+            }
+            None => enc.u8(0),
+        }
     }
     enc.into_vec()
 }
@@ -318,6 +336,11 @@ fn decode_cache(data: &[u8]) -> Result<(CacheKey, Vec<DrunRecord>), &'static str
             _ => return Err("invalid boolean in cache"),
         };
         let id = dec.str()?;
+        let startup_wm_class = match dec.u8()? {
+            0 => None,
+            1 => Some(dec.str()?),
+            _ => return Err("invalid startup_wm_class tag in cache"),
+        };
         records.push(DrunRecord {
             name,
             extra,
@@ -326,23 +349,18 @@ fn decode_cache(data: &[u8]) -> Result<(CacheKey, Vec<DrunRecord>), &'static str
             cwd,
             terminal,
             id,
+            startup_wm_class,
         });
     }
     Ok((key, records))
 }
 
 fn write_cache(path: &Path, key: &CacheKey, records: &[DrunRecord]) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    fs::write(&tmp, encode_cache(key, records))?;
-    fs::rename(tmp, path)?;
-    Ok(())
+    util::write_atomic_private(path, &encode_cache(key, records))
 }
 
 fn read_cache(path: &Path, key: &CacheKey) -> Option<Vec<DrunRecord>> {
-    let data = fs::read(path).ok()?;
+    let data = util::read_regular_bounded(path, MAX_CACHE_BYTES).ok()?;
     let (cached_key, records) = decode_cache(&data).ok()?;
     if cached_key == *key {
         Some(records)
@@ -379,14 +397,13 @@ fn build_entries(records: Vec<DrunRecord>, frecency: &Frecency) -> Vec<Entry> {
         .collect()
 }
 
-/// Load entries using explicit sources; useful for tests.
-pub fn load(
+/// Read or build the cached record list using explicit sources.
+fn load_records(
     app_dirs: &[PathBuf],
     locale_candidates: &[String],
     current_desktops: &[String],
-    frecency: &Frecency,
     cache_path: &Path,
-) -> LoadedDrun {
+) -> (Vec<DrunRecord>, Vec<String>) {
     let key = current_key(app_dirs, locale_candidates, current_desktops);
     let mut warnings = Vec::new();
     let records = match read_cache(cache_path, &key) {
@@ -402,6 +419,19 @@ pub fn load(
             records
         }
     };
+    (records, warnings)
+}
+
+/// Load entries using explicit sources; useful for tests.
+pub fn load(
+    app_dirs: &[PathBuf],
+    locale_candidates: &[String],
+    current_desktops: &[String],
+    frecency: &Frecency,
+    cache_path: &Path,
+) -> LoadedDrun {
+    let (records, warnings) =
+        load_records(app_dirs, locale_candidates, current_desktops, cache_path);
     LoadedDrun {
         entries: build_entries(records, frecency),
         warnings,
@@ -413,6 +443,58 @@ pub fn load_default(frecency: &Frecency) -> LoadedDrun {
     let locale = desktop::locale_candidates_from_env();
     let desktops = desktop::current_desktops_from_env();
     load(&dirs, &locale, &desktops, frecency, &xdg::drun_cache_path())
+}
+
+/// Build the window-icon lookup table from drun records. Keys are lowercased
+/// and inserted in record order (first insert wins): id, id without
+/// `.desktop`, `StartupWMClass`, and last-resort the localized name.
+pub(crate) fn icon_map_from_records(records: &[DrunRecord]) -> HashMap<String, String> {
+    let mut icons: HashMap<String, String> = HashMap::new();
+    for record in records {
+        let Some(icon) = record.icon.as_deref().filter(|icon| !icon.is_empty()) else {
+            continue;
+        };
+        let mut keys: Vec<String> = Vec::new();
+        keys.push(record.id.to_lowercase());
+        if let Some(stem) = record.id.strip_suffix(".desktop") {
+            keys.push(stem.to_lowercase());
+        }
+        if let Some(class) = record
+            .startup_wm_class
+            .as_deref()
+            .filter(|class| !class.is_empty())
+        {
+            keys.push(class.to_lowercase());
+        }
+        keys.push(record.name.to_lowercase());
+        for key in keys {
+            icons.entry(key).or_insert_with(|| icon.to_string());
+        }
+    }
+    icons
+}
+
+/// Load the icon lookup table from a cache or a fresh scan, returning cache
+/// warnings alongside it.
+pub fn load_icon_map(
+    app_dirs: &[PathBuf],
+    locale_candidates: &[String],
+    current_desktops: &[String],
+    cache_path: &Path,
+) -> (HashMap<String, String>, Vec<String>) {
+    let (records, warnings) =
+        load_records(app_dirs, locale_candidates, current_desktops, cache_path);
+    (icon_map_from_records(&records), warnings)
+}
+
+/// Build the icon lookup table from the XDG desktop environment. Cache/scan
+/// warnings are discarded so window mode opens quietly.
+pub fn default_icon_map() -> HashMap<String, String> {
+    let dirs = xdg::applications_dirs();
+    let locale = desktop::locale_candidates_from_env();
+    let desktops = desktop::current_desktops_from_env();
+    let (icons, _warnings) = load_icon_map(&dirs, &locale, &desktops, &xdg::drun_cache_path());
+    icons
 }
 
 #[cfg(test)]
@@ -633,6 +715,74 @@ mod tests {
     }
 
     #[test]
+    fn non_regular_cache_and_oversized_desktop_files_are_rejected() {
+        let dir = temp_dir("bounded");
+        let apps = dir.join("applications");
+        write_desktop(&apps.join("app.desktop"), "Alpha", "");
+        // A FIFO at the cache path must not hang the reader; it is treated as
+        // a cache miss and rebuilt.
+        let cache = dir.join("cache.bin");
+        let fifo_c = std::ffi::CString::new(cache.to_string_lossy().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        let loaded = load(
+            std::slice::from_ref(&apps),
+            &[],
+            &[],
+            &Frecency::empty(),
+            &cache,
+        );
+        assert_eq!(loaded.entries[0].text, "Alpha");
+
+        // An oversized .desktop file is skipped with a warning naming the cap
+        // instead of being read into memory.
+        let huge = apps.join("huge.desktop");
+        let mut body = String::from("[Desktop Entry]\nName=Huge\nExec=huge\n");
+        body.push_str(&"#".repeat((MAX_DESKTOP_FILE_BYTES as usize) + 16));
+        fs::write(&huge, body).unwrap();
+        let loaded = load(
+            std::slice::from_ref(&apps),
+            &[],
+            &[],
+            &Frecency::empty(),
+            &dir.join("cache2.bin"),
+        );
+        assert!(loaded.entries.iter().all(|entry| entry.text != "Huge"));
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("exceeds the")),
+            "{:?}",
+            loaded.warnings
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_write_is_private_and_atomic() {
+        let dir = temp_dir("atomic-cache");
+        let path = dir.join("cache.bin");
+        let key = current_key(&[], &[], &[]);
+        let records = Vec::new();
+        write_cache(&path, &key, &records).unwrap();
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert!(read_cache(&path, &key).is_some());
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".foto-tmp-")
+            })
+            .collect();
+        assert!(leftovers.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn carries_frecency_bias_and_frecency_key() {
         let dir = temp_dir("frecency");
         let apps = dir.join("applications");
@@ -652,6 +802,111 @@ mod tests {
             loaded.entries[0].frecency_key.as_deref(),
             Some("app.desktop")
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cache_roundtrip_preserves_startup_wm_class_and_rejects_old_magic() {
+        let key = CacheKey {
+            locale: "C".to_string(),
+            desktop: "sway".to_string(),
+            files: Vec::new(),
+        };
+        let records = vec![
+            DrunRecord {
+                name: "Firefox".to_string(),
+                extra: None,
+                icon: Some("firefox".to_string()),
+                exec: vec!["/usr/bin/firefox".to_string()],
+                cwd: None,
+                terminal: false,
+                id: "org.mozilla.firefox.desktop".to_string(),
+                startup_wm_class: Some("firefox".to_string()),
+            },
+            DrunRecord {
+                name: "Plain".to_string(),
+                extra: None,
+                icon: None,
+                exec: vec!["plain".to_string()],
+                cwd: None,
+                terminal: true,
+                id: "plain.desktop".to_string(),
+                startup_wm_class: None,
+            },
+        ];
+        let bytes = encode_cache(&key, &records);
+        let (decoded_key, decoded) = decode_cache(&bytes).unwrap();
+        assert_eq!(decoded_key, key);
+        assert_eq!(decoded, records);
+        assert_eq!(decoded[0].startup_wm_class.as_deref(), Some("firefox"));
+        // Old FOTODRUN2 caches are rejected so they get rescanned/rewritten.
+        let mut old = bytes.clone();
+        old[7] = b'2';
+        assert_eq!(decode_cache(&old).unwrap_err(), "bad drun cache magic");
+    }
+
+    #[test]
+    fn icon_map_keys_are_lowercase_and_first_wins() {
+        let records = vec![
+            DrunRecord {
+                name: "Firefox".to_string(),
+                extra: None,
+                icon: Some("firefox".to_string()),
+                exec: vec!["firefox".to_string()],
+                cwd: None,
+                terminal: false,
+                id: "org.mozilla.firefox.desktop".to_string(),
+                startup_wm_class: Some("FireFox".to_string()),
+            },
+            DrunRecord {
+                name: "Other".to_string(),
+                extra: None,
+                icon: Some("other".to_string()),
+                exec: vec!["other".to_string()],
+                cwd: None,
+                terminal: false,
+                id: "org.mozilla.firefox.desktop".to_string(),
+                startup_wm_class: None,
+            },
+            DrunRecord {
+                name: "NoIcon".to_string(),
+                extra: None,
+                icon: None,
+                exec: vec!["noicon".to_string()],
+                cwd: None,
+                terminal: false,
+                id: "noicon.desktop".to_string(),
+                startup_wm_class: None,
+            },
+        ];
+        let icons = icon_map_from_records(&records);
+        assert_eq!(
+            icons.get("org.mozilla.firefox.desktop").map(String::as_str),
+            Some("firefox")
+        );
+        assert_eq!(
+            icons.get("org.mozilla.firefox").map(String::as_str),
+            Some("firefox")
+        );
+        assert_eq!(icons.get("firefox").map(String::as_str), Some("firefox"));
+        assert!(!icons.contains_key("noicon"));
+    }
+
+    #[test]
+    fn startup_wm_class_survives_a_fresh_scan_and_cache() {
+        let dir = temp_dir("wmclass");
+        let apps = dir.join("applications");
+        write_desktop(
+            &apps.join("app.desktop"),
+            "App",
+            "Icon=app-icon\nStartupWMClass=AppWm\n",
+        );
+        let cache = dir.join("cache.bin");
+        let (icons, _) = load_icon_map(std::slice::from_ref(&apps), &[], &[], &cache);
+        assert_eq!(icons.get("appwm").map(String::as_str), Some("app-icon"));
+        // Second load reads the FOTODRUN3 cache.
+        let (again, _) = load_icon_map(std::slice::from_ref(&apps), &[], &[], &cache);
+        assert_eq!(again.get("appwm").map(String::as_str), Some("app-icon"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

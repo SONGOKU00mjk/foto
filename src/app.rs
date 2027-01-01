@@ -97,6 +97,9 @@ pub enum Selection {
         output: Option<String>,
     },
     Window(String),
+    /// Several selections accepted together (multi-select Enter). Items are in
+    /// current row order and never mix window activation with other kinds.
+    Batch(Vec<Selection>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -223,6 +226,8 @@ pub struct App {
     pub keymap: KeyMap,
     pub multi_select: bool,
     pub marked: HashSet<usize>,
+    /// Row of the last mark toggled; anchor for Shift+click range marking.
+    pub mark_anchor: Option<usize>,
     pub only_match: bool,
     pub password: bool,
     pub index_output: bool,
@@ -259,6 +264,8 @@ pub struct App {
     pub custom_actions: BTreeMap<u8, CommandTemplate>,
     /// Draw `[origin]` badges before entries in combi mode.
     pub show_mode_badges: bool,
+    /// Draw `[app_id]` badges before the title (window mode).
+    pub show_app_id_badges: bool,
     /// External script command for `script` (modi) mode.
     pub script_command: Option<CommandTemplate>,
     filtered_query: String,
@@ -421,6 +428,7 @@ impl App {
             keymap: settings.keymap,
             multi_select: settings.multi_select,
             marked: HashSet::new(),
+            mark_anchor: None,
             only_match: settings.only_match,
             password: settings.password,
             index_output: settings.index_output,
@@ -441,6 +449,7 @@ impl App {
             mode_tab_index: 0,
             custom_actions: BTreeMap::new(),
             show_mode_badges: false,
+            show_app_id_badges: false,
             script_command: None,
             filtered_query: String::new(),
             lowercase_keys: Vec::new(),
@@ -489,6 +498,14 @@ impl App {
     }
 
     fn rebuild_rows(&mut self) {
+        // Capture the previous view only when a Shift+click anchor is live, so
+        // a refilter/refsort can drop a stale anchor (Q10).
+        let anchor_check = self.mark_anchor.map(|_| {
+            (
+                self.filtered_query.clone(),
+                self.rows.iter().map(|row| row.entry).collect::<Vec<_>>(),
+            )
+        });
         let parsed = if self.mode == ModeId::Combi {
             crate::matcher::parse_combi_query(&self.input)
         } else {
@@ -551,6 +568,17 @@ impl App {
         });
         self.rows = rows;
         self.filtered_query = self.input.clone();
+        if let Some((old_query, old_entries)) = anchor_check {
+            let unchanged = old_query == self.filtered_query
+                && old_entries.len() == self.rows.len()
+                && old_entries
+                    .iter()
+                    .zip(self.rows.iter())
+                    .all(|(entry, row)| *entry == row.entry);
+            if !unchanged {
+                self.mark_anchor = None;
+            }
+        }
         // A rebuild invalidates the row index under the pointer until the next
         // pointer motion refreshes it.
         self.hovered = None;
@@ -728,7 +756,7 @@ impl App {
         self.prompt = prompt;
         self.entries = entries;
         self.lowercase_keys = self.entries.iter().map(|e| e.text.to_lowercase()).collect();
-        self.marked.clear();
+        self.clear_marks();
         self.recompute();
     }
 
@@ -1729,6 +1757,10 @@ impl App {
         self.show_mode_badges = enabled;
     }
 
+    pub fn set_show_app_id_badges(&mut self, enabled: bool) {
+        self.show_app_id_badges = enabled;
+    }
+
     pub fn set_script_command(&mut self, command: Option<CommandTemplate>) {
         self.script_command = command;
     }
@@ -1936,6 +1968,7 @@ impl App {
     }
 
     pub fn toggle_mark_current(&mut self) {
+        self.mark_anchor = self.selected;
         if let Some(entry_idx) = self.selected_row().map(|row| row.entry) {
             if self.entries[entry_idx].selectable && !self.marked.insert(entry_idx) {
                 self.marked.remove(&entry_idx);
@@ -1944,24 +1977,172 @@ impl App {
         self.move_down();
     }
 
+    /// Remove every mark and reset the Shift+click range anchor.
+    pub fn clear_marks(&mut self) {
+        self.marked.clear();
+        self.mark_anchor = None;
+    }
+
+    /// Mark or unmark one entry index (used by window rebuilds to restore
+    /// marks by window key).
+    pub fn set_marked(&mut self, entry_index: usize, marked: bool) {
+        if marked {
+            self.marked.insert(entry_index);
+        } else {
+            self.marked.remove(&entry_index);
+        }
+    }
+
+    /// Marked selectable entry indexes in current row order. Hidden marked
+    /// rows are not returned.
+    pub fn marked_entries_in_row_order(&self) -> Vec<usize> {
+        self.rows
+            .iter()
+            .map(|row| row.entry)
+            .filter(|&entry| self.marked.contains(&entry) && self.entries[entry].selectable)
+            .collect()
+    }
+
+    /// Ctrl+click: toggle the mark on `row` without moving the selection.
+    /// Returns true when a selectable row was toggled.
+    pub fn toggle_mark_row(&mut self, row: usize) -> bool {
+        let Some(entry_idx) = self.rows.get(row).map(|r| r.entry) else {
+            return false;
+        };
+        if !self.entries[entry_idx].selectable {
+            return false;
+        }
+        if !self.marked.insert(entry_idx) {
+            self.marked.remove(&entry_idx);
+        }
+        self.mark_anchor = Some(row);
+        true
+    }
+
+    /// Shift+click: mark every selectable row between the anchor and `row`
+    /// (insert only, never unmark). Returns true when a mark was added.
+    pub fn mark_range_to(&mut self, row: usize) -> bool {
+        if row >= self.rows.len() {
+            return false;
+        }
+        let anchor = self
+            .mark_anchor
+            .or(self.selected)
+            .unwrap_or(row)
+            .min(self.rows.len() - 1);
+        let (start, end) = if anchor <= row {
+            (anchor, row)
+        } else {
+            (row, anchor)
+        };
+        let mut changed = false;
+        for r in start..=end {
+            let entry_idx = self.rows[r].entry;
+            if self.entries[entry_idx].selectable {
+                changed |= self.marked.insert(entry_idx);
+            }
+        }
+        self.mark_anchor = Some(row);
+        changed
+    }
+
+    /// Turn the marked rows into one acceptance outcome (Enter). Marked
+    /// entries are mapped by action in row order: dmenu rows are merged into
+    /// one `Selection::Dmenu`; directories are skipped unless the only mapped
+    /// item is a single directory; mixed kinds are not batched (Q4: the first
+    /// mapped item's kind wins and the rest are dropped).
+    fn marked_selection(&self) -> Option<Outcome> {
+        enum Mapped {
+            Dmenu(DmenuItem),
+            Item(Selection),
+            Dir(PathBuf),
+        }
+        fn kind(selection: &Selection) -> u8 {
+            match selection {
+                Selection::Dmenu(_) => 0,
+                Selection::Launch { .. } => 1,
+                Selection::Wallpaper { .. } => 2,
+                Selection::Window(_) => 3,
+                Selection::Batch(_) => 4,
+            }
+        }
+        let mut mapped: Vec<Mapped> = Vec::new();
+        for entry_idx in self.marked_entries_in_row_order() {
+            let entry = &self.entries[entry_idx];
+            match &entry.action {
+                Action::Dmenu => mapped.push(Mapped::Dmenu(DmenuItem {
+                    text: entry.text.clone(),
+                    index: Some(entry.source_index),
+                    info: entry.info.clone(),
+                })),
+                Action::Launch(spec) => mapped.push(Mapped::Item(Selection::Launch {
+                    spec: spec.clone(),
+                    frecency_key: entry.frecency_key.clone(),
+                })),
+                Action::Wallpaper(path) => mapped.push(Mapped::Item(Selection::Wallpaper {
+                    path: path.clone(),
+                    output: None,
+                })),
+                Action::Window(key) => mapped.push(Mapped::Item(Selection::Window(key.clone()))),
+                Action::OpenDirectory(path) => mapped.push(Mapped::Dir(path.clone())),
+                Action::None => {}
+            }
+        }
+        if mapped.is_empty() {
+            return None;
+        }
+        // A marked directory only navigates when it is the sole mapped item.
+        if mapped.iter().all(|m| matches!(m, Mapped::Dir(_))) {
+            return match mapped.as_slice() {
+                [Mapped::Dir(path)] => Some(Outcome::Navigate(path.clone())),
+                _ => None,
+            };
+        }
+        mapped.retain(|m| !matches!(m, Mapped::Dir(_)));
+        // Dmenu rows (dmenu/script modes) always merge into one Dmenu payload.
+        if mapped.iter().all(|m| matches!(m, Mapped::Dmenu(_))) {
+            let items = mapped
+                .into_iter()
+                .filter_map(|m| match m {
+                    Mapped::Dmenu(item) => Some(item),
+                    _ => None,
+                })
+                .collect();
+            return Some(Outcome::Accept(Selection::Dmenu(items)));
+        }
+        // Q4: no mixed-mode batch; accept only items of the first mapped kind.
+        let first_kind = match &mapped[0] {
+            Mapped::Dmenu(_) => {
+                let items: Vec<DmenuItem> = mapped
+                    .into_iter()
+                    .filter_map(|m| match m {
+                        Mapped::Dmenu(item) => Some(item),
+                        _ => None,
+                    })
+                    .collect();
+                return (!items.is_empty()).then_some(Outcome::Accept(Selection::Dmenu(items)));
+            }
+            Mapped::Item(selection) => kind(selection),
+            Mapped::Dir(_) => 0,
+        };
+        let mut items: Vec<Selection> = mapped
+            .into_iter()
+            .filter_map(|m| match m {
+                Mapped::Item(selection) if kind(&selection) == first_kind => Some(selection),
+                _ => None,
+            })
+            .collect();
+        match items.len() {
+            0 => None,
+            1 => items.pop().map(Outcome::Accept),
+            _ => Some(Outcome::Accept(Selection::Batch(items))),
+        }
+    }
+
     fn accept_dmenu(&self) -> Outcome {
         if self.multi_select && !self.marked.is_empty() {
-            let mut marked: Vec<usize> = self.marked.iter().copied().collect();
-            marked.sort_by_key(|&idx| (self.entries[idx].source_index, idx));
-            let items = marked
-                .into_iter()
-                .filter(|&idx| self.entries[idx].selectable)
-                .map(|idx| {
-                    let entry = &self.entries[idx];
-                    DmenuItem {
-                        text: entry.text.clone(),
-                        index: Some(entry.source_index),
-                        info: entry.info.clone(),
-                    }
-                })
-                .collect::<Vec<_>>();
-            if !items.is_empty() {
-                return Outcome::Accept(Selection::Dmenu(items));
+            if let Some(outcome) = self.marked_selection() {
+                return outcome;
             }
         }
 
@@ -2219,6 +2400,15 @@ impl App {
                 self.toggle_hidden();
                 Outcome::Continue
             }
+            KeyAction::ToggleMark => {
+                if self.multi_select {
+                    self.toggle_mark_current();
+                }
+                Outcome::Continue
+            }
+            // Window close/minimize are intercepted in the window layer; these
+            // arms keep the actions harmless in other modes and the inspect view.
+            KeyAction::WindowClose | KeyAction::WindowMinimize => Outcome::Continue,
             KeyAction::Favorite(n) => self.favorite_outcome(n),
             KeyAction::Slideshow => {
                 self.toggle_slideshow(Instant::now());
@@ -4614,5 +4804,437 @@ mod tests {
         // Re-reading the same selection is a cache hit.
         app.hud_mtime.borrow_mut().text = Some("sentinel-2".to_string());
         assert_eq!(app.hud_mtime_text(), Some("sentinel-2".to_string()));
+    }
+
+    // --- P4-D: multi-select marks, batch acceptance, window actions -----
+
+    fn launch_entry(name: &str, bias: i32, frecency: Option<&str>) -> Entry {
+        let spec = CommandSpec {
+            program: format!("/usr/bin/{name}"),
+            args: vec![],
+            cwd: None,
+            terminal: false,
+        };
+        Entry {
+            text: name.to_string(),
+            extra: None,
+            info: None,
+            icon: None,
+            selectable: true,
+            source_index: 0,
+            action: Action::Launch(spec),
+            bias,
+            frecency_key: frecency.map(str::to_string),
+            origin: ModeId::Drun,
+            media: None,
+        }
+    }
+
+    fn dir_entry(name: &str) -> Entry {
+        let mut entry = media_entry(name, 0, None, true);
+        entry.action = Action::OpenDirectory(PathBuf::from(name));
+        entry
+    }
+
+    fn wallpaper_entry(name: &str) -> Entry {
+        let mut entry = media_entry(name, 10, None, false);
+        entry.action = Action::Wallpaper(PathBuf::from(format!("/tmp/{name}")));
+        entry
+    }
+
+    #[test]
+    fn toggle_mark_row_flips_marks_without_moving_selection() {
+        let mut app = dmenu_app(&["a", "b", "c", "d"]);
+        app.multi_select = true;
+        assert_eq!(app.selected, Some(0));
+        assert!(app.toggle_mark_row(1));
+        assert!(app.is_marked(1));
+        assert_eq!(app.selected, Some(0), "Ctrl+click must not move selection");
+        assert_eq!(app.mark_anchor, Some(1));
+        assert!(app.toggle_mark_row(1));
+        assert!(!app.is_marked(1), "second toggle unmarks");
+        assert_eq!(app.selected, Some(0));
+        assert!(!app.toggle_mark_row(9), "out-of-range row is ignored");
+    }
+
+    #[test]
+    fn mark_range_to_marks_between_anchor_and_row_and_is_insert_only() {
+        let mut app = dmenu_app(&["a", "b", "c", "d", "e"]);
+        app.multi_select = true;
+        // First Shift+click with no anchor starts from the selected row (0).
+        assert!(app.mark_range_to(2));
+        assert_eq!(app.marked_entries_in_row_order(), vec![0, 1, 2]);
+        assert_eq!(app.mark_anchor, Some(2));
+        // Extending forward from the new anchor marks only the new rows.
+        assert!(app.mark_range_to(4));
+        assert_eq!(app.marked_entries_in_row_order(), vec![0, 1, 2, 3, 4]);
+        // Shrinking the range is insert-only: nothing gets unmarked.
+        assert!(!app.mark_range_to(1));
+        assert_eq!(app.marked_entries_in_row_order(), vec![0, 1, 2, 3, 4]);
+        assert_eq!(app.mark_anchor, Some(1));
+        assert!(!app.mark_range_to(99), "out-of-range row is ignored");
+    }
+
+    #[test]
+    fn mark_range_to_uses_selected_when_anchor_is_none_and_skips_unselectable() {
+        let mut entries = dmenu_entries(&["a", "b", "c", "d"]);
+        entries[1].selectable = false;
+        let mut app = App::new(ModeId::Dmenu, entries, Settings::default());
+        app.multi_select = true;
+        app.handle_action(KeyAction::Down);
+        assert_eq!(app.selected, Some(2));
+        assert_eq!(app.mark_anchor, None);
+        assert!(app.mark_range_to(3));
+        assert_eq!(app.marked_entries_in_row_order(), vec![2, 3]);
+        assert!(!app.is_marked(1), "nonselectable row is never marked");
+        // Ctrl+click on a nonselectable row does nothing.
+        let mut entries = dmenu_entries(&["a", "b"]);
+        entries[0].selectable = false;
+        let mut app = App::new(ModeId::Dmenu, entries, Settings::default());
+        app.multi_select = true;
+        assert!(!app.toggle_mark_row(0));
+        assert!(!app.is_marked(0));
+    }
+
+    #[test]
+    fn marks_survive_filtering_but_hidden_rows_are_not_returned() {
+        let mut app = dmenu_app(&["alpha", "beta", "alps"]);
+        app.multi_select = true;
+        assert!(app.toggle_mark_row(0));
+        assert!(app.toggle_mark_row(1));
+        assert!(app.toggle_mark_row(2));
+        app.insert_text("al");
+        assert_eq!(row_texts(&app).len(), 2);
+        let mut visible_marks = app.marked_entries_in_row_order();
+        visible_marks.sort_unstable();
+        assert_eq!(visible_marks, vec![0, 2]);
+        assert!(app.is_marked(1), "the hidden mark itself is kept");
+        assert_eq!(
+            app.mark_anchor, None,
+            "filter change drops the range anchor"
+        );
+        match app.handle_action(KeyAction::Accept) {
+            Outcome::Accept(Selection::Dmenu(items)) => {
+                let mut texts: Vec<&str> = items.iter().map(|item| item.text.as_str()).collect();
+                texts.sort_unstable();
+                assert_eq!(texts, vec!["alpha", "alps"], "only visible marked rows");
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        // Clearing the filter brings the hidden mark back.
+        app.backspace();
+        app.backspace();
+        assert_eq!(app.marked_entries_in_row_order(), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn marked_dmenu_rows_are_merged_in_row_order_not_source_order() {
+        let mut entries = dmenu_entries(&["alpha", "alpine"]);
+        entries[1].bias = 100;
+        let mut app = App::new(ModeId::Dmenu, entries, Settings::default());
+        app.multi_select = true;
+        app.insert_text("al");
+        assert_eq!(
+            row_texts(&app),
+            vec!["alpine", "alpha"],
+            "bias puts row order ahead of source order"
+        );
+        assert!(app.toggle_mark_row(0));
+        assert!(app.toggle_mark_row(1));
+        match app.marked_selection() {
+            Some(Outcome::Accept(Selection::Dmenu(items))) => {
+                let texts: Vec<&str> = items.iter().map(|item| item.text.as_str()).collect();
+                assert_eq!(texts, vec!["alpine", "alpha"]);
+                assert_eq!(items[0].index, Some(1));
+                assert_eq!(items[1].index, Some(0));
+                assert_eq!(items[0].info.as_deref(), Some("info-1"));
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn accept_without_marks_falls_back_to_selected_row() {
+        let mut app = dmenu_app(&["one", "two"]);
+        app.multi_select = true;
+        assert_eq!(
+            app.handle_action(KeyAction::Accept),
+            Outcome::Accept(Selection::Dmenu(vec![DmenuItem {
+                text: "one".to_string(),
+                index: Some(0),
+                info: Some("info-0".to_string()),
+            }]))
+        );
+    }
+
+    #[test]
+    fn marked_selection_single_and_batch_wallpaper() {
+        // Single mark keeps the plain Wallpaper selection.
+        let mut app = images_app(vec![wallpaper_entry("a.png"), wallpaper_entry("b.png")]);
+        app.multi_select = true;
+        app.set_marked(1, true);
+        assert_eq!(
+            app.handle_action(KeyAction::Accept),
+            Outcome::Accept(Selection::Wallpaper {
+                path: PathBuf::from("/tmp/b.png"),
+                output: None,
+            })
+        );
+        // Two marks become a Batch in row order (sort is Name).
+        let mut app = images_app(vec![wallpaper_entry("b.png"), wallpaper_entry("a.png")]);
+        app.multi_select = true;
+        app.set_marked(0, true);
+        app.set_marked(1, true);
+        match app.handle_action(KeyAction::Accept) {
+            Outcome::Accept(Selection::Batch(items)) => {
+                assert_eq!(
+                    items,
+                    vec![
+                        Selection::Wallpaper {
+                            path: PathBuf::from("/tmp/a.png"),
+                            output: None,
+                        },
+                        Selection::Wallpaper {
+                            path: PathBuf::from("/tmp/b.png"),
+                            output: None,
+                        },
+                    ]
+                );
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn marked_selection_batches_launches_in_row_order() {
+        let mut app = App::new(
+            ModeId::Drun,
+            vec![
+                launch_entry("alpha", 0, Some("alpha")),
+                launch_entry("beta", 10, Some("beta")),
+                launch_entry("gamma", 5, None),
+            ],
+            Settings::default(),
+        );
+        app.multi_select = true;
+        // Row order (bias desc): beta, gamma, alpha.
+        assert_eq!(row_texts(&app), vec!["beta", "gamma", "alpha"]);
+        app.set_marked(0, true); // alpha (entry 0)
+        app.set_marked(1, true); // beta (entry 1)
+        match app.handle_action(KeyAction::Accept) {
+            Outcome::Accept(Selection::Batch(items)) => {
+                assert_eq!(items.len(), 2);
+                match (&items[0], &items[1]) {
+                    (
+                        Selection::Launch {
+                            spec: first,
+                            frecency_key: first_key,
+                        },
+                        Selection::Launch {
+                            spec: second,
+                            frecency_key: second_key,
+                        },
+                    ) => {
+                        assert_eq!(first.program, "/usr/bin/beta");
+                        assert_eq!(first_key.as_deref(), Some("beta"));
+                        assert_eq!(second.program, "/usr/bin/alpha");
+                        assert_eq!(second_key.as_deref(), Some("alpha"));
+                    }
+                    other => panic!("unexpected batch: {other:?}"),
+                }
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        // A single mark is a plain Launch, keeping the existing payload.
+        let mut app = App::new(
+            ModeId::Drun,
+            vec![launch_entry("alpha", 0, Some("alpha"))],
+            Settings::default(),
+        );
+        app.multi_select = true;
+        app.set_marked(0, true);
+        match app.handle_action(KeyAction::Accept) {
+            Outcome::Accept(Selection::Launch { spec, frecency_key }) => {
+                assert_eq!(spec.program, "/usr/bin/alpha");
+                assert_eq!(frecency_key.as_deref(), Some("alpha"));
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn marked_selection_skips_directories_unless_sole_marked_item() {
+        let mut app = App::new(
+            ModeId::Filebrowser,
+            vec![dir_entry("albums"), launch_entry("photo.png", 0, None)],
+            Settings::default(),
+        );
+        app.multi_select = true;
+        // Mixed directory + file: the directory is skipped.
+        app.set_marked(0, true);
+        app.set_marked(1, true);
+        match app.marked_selection() {
+            Some(Outcome::Accept(Selection::Launch { spec, .. })) => {
+                assert_eq!(spec.program, "/usr/bin/photo.png");
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        // A sole marked directory navigates into it.
+        app.clear_marks();
+        app.set_marked(0, true);
+        assert_eq!(
+            app.marked_selection(),
+            Some(Outcome::Navigate(PathBuf::from("albums")))
+        );
+        // Two marked directories do not batch: no Navigate batch exists.
+        let mut dirs = App::new(
+            ModeId::Filebrowser,
+            vec![dir_entry("one"), dir_entry("two")],
+            Settings::default(),
+        );
+        dirs.multi_select = true;
+        dirs.set_marked(0, true);
+        dirs.set_marked(1, true);
+        assert_eq!(dirs.marked_selection(), None);
+    }
+
+    #[test]
+    fn marked_selection_drops_mixed_kinds_after_first_row_kind() {
+        // Row order: Launch (bias 10) then Wallpaper (bias 0).
+        let mut launch = launch_entry("tool", 10, None);
+        launch.origin = ModeId::Images;
+        let mut wallpaper = wallpaper_entry("pic.png");
+        wallpaper.bias = 0;
+        let mut app = App::new(ModeId::Combi, vec![wallpaper, launch], Settings::default());
+        app.multi_select = true;
+        assert_eq!(row_texts(&app), vec!["tool", "pic.png"]);
+        app.set_marked(0, true);
+        app.set_marked(1, true);
+        match app.marked_selection() {
+            Some(Outcome::Accept(Selection::Launch { spec, .. })) => {
+                assert_eq!(spec.program, "/usr/bin/tool");
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        // Marked rows that map to no selection are ignored; when nothing is
+        // mapped, Accept falls through to the selected row.
+        let mut entries = dmenu_entries(&["nothing-a", "nothing-b"]);
+        entries[0].action = Action::None;
+        entries[1].action = Action::None;
+        let mut app = App::new(ModeId::Filebrowser, entries, Settings::default());
+        app.multi_select = true;
+        app.set_marked(1, true);
+        assert_eq!(app.marked_selection(), None);
+        assert_eq!(app.handle_action(KeyAction::Accept), Outcome::Continue);
+    }
+
+    #[test]
+    fn toggle_mark_action_requires_multi_select_and_moves_down() {
+        // Without --multi-select the toggle is a no-op.
+        let mut app = dmenu_app(&["one", "two"]);
+        assert_eq!(app.handle_action(KeyAction::ToggleMark), Outcome::Continue);
+        assert!(app.marked.is_empty());
+        assert_eq!(app.selected, Some(0));
+        // With --multi-select it marks the current row and moves down.
+        let mut app = dmenu_app(&["one", "two"]);
+        app.multi_select = true;
+        assert_eq!(app.handle_action(KeyAction::ToggleMark), Outcome::Continue);
+        assert!(app.is_marked(0));
+        assert_eq!(app.selected, Some(1));
+        // Toggling the already marked first row again unmarks it.
+        app.handle_action(KeyAction::Up);
+        app.handle_action(KeyAction::ToggleMark);
+        assert!(!app.is_marked(0));
+        assert_eq!(app.selected, Some(1));
+    }
+
+    #[test]
+    fn window_close_and_minimize_actions_are_noops_in_app() {
+        let mut app = dmenu_app(&["one", "two"]);
+        app.multi_select = true;
+        app.set_marked(0, true);
+        assert_eq!(app.handle_action(KeyAction::WindowClose), Outcome::Continue);
+        assert_eq!(
+            app.handle_action(KeyAction::WindowMinimize),
+            Outcome::Continue
+        );
+        assert!(app.is_marked(0), "window actions leave marks alone");
+        assert_eq!(app.selected, Some(0));
+        // In inspect view the window actions are ignored as well.
+        let mut images = images_app(vec![media_entry("a.png", 1, None, false)]);
+        images.handle_action(KeyAction::Inspect);
+        assert!(images.inspect_active());
+        assert_eq!(
+            images.handle_action(KeyAction::WindowClose),
+            Outcome::Continue
+        );
+        assert_eq!(
+            images.handle_action(KeyAction::WindowMinimize),
+            Outcome::Continue
+        );
+        assert!(images.inspect_active());
+    }
+
+    #[test]
+    fn clear_marks_and_replace_mode_reset_marks_and_anchor() {
+        let mut app = dmenu_app(&["one", "two", "three"]);
+        app.multi_select = true;
+        app.toggle_mark_row(0);
+        app.mark_range_to(2);
+        assert_eq!(app.marked_entries_in_row_order(), vec![0, 1, 2]);
+        assert!(app.mark_anchor.is_some());
+        app.clear_marks();
+        assert!(app.marked.is_empty());
+        assert_eq!(app.mark_anchor, None);
+        assert_eq!(app.marked_entries_in_row_order(), Vec::<usize>::new());
+        // replace_mode (mode switch) clears marks before recomputing.
+        app.toggle_mark_row(0);
+        app.mark_range_to(1);
+        app.replace_mode(
+            ModeId::Dmenu,
+            dmenu_entries(&["x", "y"]),
+            "Pick".to_string(),
+        );
+        assert!(app.marked.is_empty());
+        assert_eq!(app.mark_anchor, None);
+        assert_eq!(row_texts(&app), vec!["x", "y"]);
+    }
+
+    #[test]
+    fn window_mode_marks_batch_activate_in_row_order() {
+        let make = |key: &str, text: &str, bias: i32| Entry {
+            text: text.to_string(),
+            extra: Some("app".to_string()),
+            info: Some("app".to_string()),
+            icon: None,
+            selectable: true,
+            source_index: 0,
+            action: Action::Window(key.to_string()),
+            bias,
+            frecency_key: None,
+            origin: ModeId::Window,
+            media: None,
+        };
+        let mut app = App::new(
+            ModeId::Window,
+            vec![make("wlr:1", "one", 0), make("wlr:2", "two", 20_001)],
+            Settings::default(),
+        );
+        app.multi_select = true;
+        assert_eq!(row_texts(&app), vec!["two", "one"]);
+        app.set_marked(0, true);
+        app.set_marked(1, true);
+        match app.handle_action(KeyAction::Accept) {
+            Outcome::Accept(Selection::Batch(items)) => {
+                assert_eq!(
+                    items,
+                    vec![
+                        Selection::Window("wlr:2".to_string()),
+                        Selection::Window("wlr:1".to_string()),
+                    ]
+                );
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
     }
 }

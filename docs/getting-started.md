@@ -28,7 +28,7 @@ foto
 
 The `drun` mode opens a layer-shell window listing applications from your `.desktop` files. Type to filter, use `Up` / `Down` to move, and press `Enter` to launch. `Escape` closes the picker.
 
-By default, `Tab` and `Shift+Tab` cycle through the configured modes (`drun`, `run`, `images`, `filebrowser`, `window`, `ssh`, `combi`, plus `script` when configured). Each mode has its own prompt and layout. Use `foto --show <mode>` to open a specific mode directly.
+By default, `Tab` and `Shift+Tab` cycle through the configured modes (`drun`, `run`, `images`, `filebrowser`, `window`, `ssh`, `combi`, `history`, plus `script` when configured). Each mode has its own prompt and layout. Use `foto --show <mode>` to open a specific mode directly.
 
 Try the other common modes:
 

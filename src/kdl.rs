@@ -400,13 +400,19 @@ fn parse_layout(node: Option<&Node>) -> Result<LayoutFile, String> {
     let Some(node) = node else {
         return Ok(layout);
     };
-    layout.preset = opt_string(node, "preset")?.and_then(|value| match value.as_str() {
-        "list" => Some(crate::config::Preset::List),
-        "grid" => Some(crate::config::Preset::Grid),
-        "list-split" => Some(crate::config::Preset::ListSplit),
-        "grid-split" => Some(crate::config::Preset::GridSplit),
-        _ => None,
-    });
+    if let Some(value) = opt_string(node, "preset")? {
+        layout.preset = Some(match value.as_str() {
+            "list" => crate::config::Preset::List,
+            "grid" => crate::config::Preset::Grid,
+            "list-split" => crate::config::Preset::ListSplit,
+            "grid-split" => crate::config::Preset::GridSplit,
+            other => {
+                return Err(format!(
+                    "layout.preset: unknown preset '{other}' (expected list, grid, list-split, grid-split)"
+                ))
+            }
+        });
+    }
     if let Some(value) = opt_string(node, "width")? {
         layout.width = Some(
             crate::config::Dimension::parse(&value)
@@ -519,17 +525,9 @@ pub fn parse_config(input: &str) -> Result<ConfigFile, String> {
                 file.general = GeneralFile {
                     default_mode: opt_string(node, "default_mode")?,
                     terminal: opt_string(node, "terminal")?,
-                    modes: {
-                        let values = node
-                            .child("modes")
-                            .map(node_strings)
-                            .transpose()?
-                            .unwrap_or_default();
-                        if values.is_empty() {
-                            None
-                        } else {
-                            Some(values)
-                        }
+                    modes: match node.child("modes") {
+                        Some(child) => Some(node_strings(child)?),
+                        None => None,
                     },
                     mode_switcher: opt_bool(node, "mode_switcher")?,
                     theme_rasi: opt_string(node, "theme_rasi")?,
@@ -547,16 +545,28 @@ pub fn parse_config(input: &str) -> Result<ConfigFile, String> {
                 };
             }
             "matching" => {
-                file.matching = MatchingFile {
-                    mode: opt_string(node, "mode")?
-                        .and_then(|value| crate::matcher::MatchMode::parse(&value)),
-                    case: opt_string(node, "case")?.and_then(|value| match value.as_str() {
-                        "smart" => Some(crate::matcher::CaseMode::Smart),
-                        "sensitive" => Some(crate::matcher::CaseMode::Sensitive),
-                        "insensitive" => Some(crate::matcher::CaseMode::Insensitive),
-                        _ => None,
-                    }),
+                let mode = match opt_string(node, "mode")? {
+                    Some(value) => Some(crate::matcher::MatchMode::parse(&value).ok_or_else(|| {
+                        format!(
+                            "matching.mode: unknown matching mode '{value}' (expected fuzzy, prefix, exact, regex)"
+                        )
+                    })?),
+                    None => None,
                 };
+                let case = match opt_string(node, "case")? {
+                    Some(value) => Some(match value.as_str() {
+                        "smart" => crate::matcher::CaseMode::Smart,
+                        "sensitive" => crate::matcher::CaseMode::Sensitive,
+                        "insensitive" => crate::matcher::CaseMode::Insensitive,
+                        other => {
+                            return Err(format!(
+                                "matching.case: unknown case mode '{other}' (expected smart, sensitive, insensitive)"
+                            ))
+                        }
+                    }),
+                    None => None,
+                };
+                file.matching = MatchingFile { mode, case };
             }
             "images" => {
                 let mut images = ImagesFile::default();
@@ -605,17 +615,9 @@ pub fn parse_config(input: &str) -> Result<ConfigFile, String> {
             }
             "combi" => {
                 file.combi = CombiFile {
-                    modes: {
-                        let values = node
-                            .child("modes")
-                            .map(node_strings)
-                            .transpose()?
-                            .unwrap_or_default();
-                        if values.is_empty() {
-                            None
-                        } else {
-                            Some(values)
-                        }
+                    modes: match node.child("modes") {
+                        Some(child) => Some(node_strings(child)?),
+                        None => None,
                     },
                     badges: opt_bool(node, "badges")?,
                     caps: parse_combi_caps(node)?,
@@ -986,5 +988,65 @@ mod slideshow_kdl_tests {
             err.contains("expected integer seconds or a duration like '5s' or '500ms'"),
             "{err}"
         );
+    }
+}
+
+#[cfg(test)]
+mod kdl_validation_tests {
+    use super::parse_config;
+    use crate::config::Config;
+
+    #[test]
+    fn kdl_rejects_invalid_preset_and_matching_values() {
+        let err = parse_config(r##"layout { preset "spiral" }"##).unwrap_err();
+        assert!(err.contains("layout.preset"), "{err}");
+        assert!(err.contains("spiral"), "{err}");
+        let err = parse_config(r##"matching { mode "substring" }"##).unwrap_err();
+        assert!(err.contains("matching.mode"), "{err}");
+        assert!(err.contains("substring"), "{err}");
+        let err = parse_config(r##"matching { case "fold" }"##).unwrap_err();
+        assert!(err.contains("matching.case"), "{err}");
+        assert!(err.contains("fold"), "{err}");
+        // Valid values still parse.
+        let cfg = Config::from_file(
+            parse_config(
+                r##"layout {
+                    preset "grid-split"
+                }
+                matching {
+                    mode "exact"
+                    case "sensitive"
+                }"##,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cfg.matching_mode, crate::matcher::MatchMode::Exact);
+        assert_eq!(cfg.case_mode, crate::matcher::CaseMode::Sensitive);
+    }
+
+    #[test]
+    fn kdl_empty_modes_matches_toml_empty_modes() {
+        // An empty `modes` child disables the mode cycle just like TOML
+        // `modes = []` (no implicit history/script entries are appended).
+        let kdl = Config::from_file(parse_config("general {\n    modes\n}").unwrap()).unwrap();
+        let toml = Config::from_file_str("[general]\nmodes = []\n").unwrap();
+        assert_eq!(kdl.mode_order, toml.mode_order);
+        assert!(kdl.mode_order.is_empty());
+
+        // An empty `combi.modes` child is rejected by validation instead of
+        // silently falling back to the default combi modes.
+        let err = Config::from_file(parse_config("combi {\n    modes\n}").unwrap()).unwrap_err();
+        assert!(
+            err.contains("combi.modes must contain at least one mode"),
+            "{err}"
+        );
+
+        // Default cycle parity (no modes key at all): KDL and TOML agree.
+        let kdl_default =
+            Config::from_file(parse_config("general {\n    default_mode \"drun\"\n}").unwrap())
+                .unwrap();
+        let toml_default = Config::from_file_str("[general]\ndefault_mode = \"drun\"\n").unwrap();
+        assert_eq!(kdl_default.mode_order, toml_default.mode_order);
     }
 }

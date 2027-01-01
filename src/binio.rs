@@ -71,11 +71,12 @@ impl<'a> Decoder<'a> {
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8], &'static str> {
-        if self.pos + n > self.data.len() {
+        let end = self.pos.checked_add(n).ok_or("truncated input")?;
+        if end > self.data.len() {
             return Err("truncated input");
         }
-        let out = &self.data[self.pos..self.pos + n];
-        self.pos += n;
+        let out = &self.data[self.pos..end];
+        self.pos = end;
         Ok(out)
     }
 
@@ -132,5 +133,53 @@ impl<'a> Decoder<'a> {
 
     pub fn remaining(&self) -> usize {
         self.data.len().saturating_sub(self.pos)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn take_rejects_overflowing_lengths_without_panicking() {
+        let mut dec = Decoder::new(b"abcd");
+        assert!(dec.bytes(usize::MAX).is_err());
+        assert_eq!(dec.remaining(), 4);
+        assert_eq!(dec.bytes(4).unwrap(), b"abcd");
+        assert!(dec.bytes(1).is_err());
+        assert_eq!(dec.remaining(), 0);
+        // A corrupt length prefix larger than the buffer is a clean error,
+        // not an overflow or allocation; the absurd-length guard fires first.
+        let mut dec = Decoder::new(&[0xff, 0xff, 0xff, 0xff, b'x']);
+        assert_eq!(dec.str().unwrap_err(), "string too large");
+        // A plausible-but-truncated length is reported as truncated input.
+        let mut dec = Decoder::new(&[5, 0, 0, 0, b'x']);
+        assert_eq!(dec.str().unwrap_err(), "truncated input");
+    }
+
+    #[test]
+    fn encoder_decoder_roundtrip() {
+        let mut enc = Encoder::new();
+        enc.u8(7);
+        enc.u32(0x1234_5678);
+        enc.u64(0xdead_beef_cafe_f00d);
+        enc.i64(-5);
+        enc.str("hello");
+        enc.opt_str(Some("x"));
+        enc.opt_str(None);
+        enc.opt_u64(Some(9));
+        enc.opt_u64(None);
+        let bytes = enc.into_vec();
+        let mut dec = Decoder::new(&bytes);
+        assert_eq!(dec.u8().unwrap(), 7);
+        assert_eq!(dec.u32().unwrap(), 0x1234_5678);
+        assert_eq!(dec.u64().unwrap(), 0xdead_beef_cafe_f00d);
+        assert_eq!(dec.i64().unwrap(), -5);
+        assert_eq!(dec.str().unwrap(), "hello");
+        assert_eq!(dec.opt_str().unwrap(), Some("x".to_string()));
+        assert_eq!(dec.opt_str().unwrap(), None);
+        assert_eq!(dec.opt_u64().unwrap(), Some(9));
+        assert_eq!(dec.opt_u64().unwrap(), None);
+        assert_eq!(dec.remaining(), 0);
     }
 }
