@@ -3,6 +3,7 @@
 //! Usage: vptr [TOKEN...]
 //!   abs=X,Y        move pointer to output logical coordinates
 //!   click          press and release the left button
+//!   rclick         press and release the right button
 //!   scroll=STEPS   scroll down (positive) or up (negative) in wheel steps
 //!   sleep=MILLIS   wait between events
 
@@ -94,6 +95,13 @@ fn main() {
             pointer.frame();
             time = time.wrapping_add(1);
             pointer.button(time, 272, ButtonState::Released);
+            pointer.frame();
+            time = time.wrapping_add(1);
+        } else if arg == "rclick" {
+            pointer.button(time, 273, ButtonState::Pressed);
+            pointer.frame();
+            time = time.wrapping_add(1);
+            pointer.button(time, 273, ButtonState::Released);
             pointer.frame();
             time = time.wrapping_add(1);
         } else if let Some(steps) = arg.strip_prefix("scroll=") {
