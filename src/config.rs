@@ -220,6 +220,152 @@ pub enum Preset {
 }
 
 // ---------------------------------------------------------------------------
+// Layout direction / text alignment
+// ---------------------------------------------------------------------------
+
+/// Requested layout direction for the chrome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectionMode {
+    Auto,
+    Ltr,
+    Rtl,
+}
+
+impl DirectionMode {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(DirectionMode::Auto),
+            "ltr" => Ok(DirectionMode::Ltr),
+            "rtl" => Ok(DirectionMode::Rtl),
+            other => Err(format!(
+                "expected \"auto\", \"ltr\", or \"rtl\", got \"{other}\""
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DirectionMode::Auto => "auto",
+            DirectionMode::Ltr => "ltr",
+            DirectionMode::Rtl => "rtl",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for DirectionMode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        DirectionMode::parse(&s).map_err(de::Error::custom)
+    }
+}
+
+/// Requested alignment of chrome text within its box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextAlignMode {
+    Auto,
+    Left,
+    Right,
+    Center,
+}
+
+impl TextAlignMode {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(TextAlignMode::Auto),
+            "left" => Ok(TextAlignMode::Left),
+            "right" => Ok(TextAlignMode::Right),
+            "center" => Ok(TextAlignMode::Center),
+            other => Err(format!(
+                "expected \"auto\", \"left\", \"right\", or \"center\", got \"{other}\""
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TextAlignMode::Auto => "auto",
+            TextAlignMode::Left => "left",
+            TextAlignMode::Right => "right",
+            TextAlignMode::Center => "center",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for TextAlignMode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        TextAlignMode::parse(&s).map_err(de::Error::custom)
+    }
+}
+
+/// Resolved chrome direction after applying the locale for `auto`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChromeDirection {
+    Ltr,
+    Rtl,
+}
+
+impl ChromeDirection {
+    pub fn is_rtl(self) -> bool {
+        matches!(self, ChromeDirection::Rtl)
+    }
+}
+
+/// Languages whose default script is right-to-left. Compared against the
+/// language code extracted from a locale string.
+const RTL_LANGUAGES: &[&str] = &[
+    "ar", "he", "iw", "fa", "ur", "ps", "sd", "ug", "yi", "dv", "ckb", "nqo", "syr",
+];
+
+/// Extract the lowercase language code from a locale string such as
+/// `ar_EG.UTF-8` (cut at the first `_`, `.` or `@`).
+pub fn locale_language(locale: &str) -> String {
+    let cut = locale.find(['_', '.', '@']).unwrap_or(locale.len());
+    locale[..cut].trim().to_ascii_lowercase()
+}
+
+/// Whether a locale string names an RTL language.
+pub fn locale_is_rtl(locale: &str) -> bool {
+    let language = locale_language(locale);
+    RTL_LANGUAGES.contains(&language.as_str())
+}
+
+/// Locale from the environment: first non-empty of LC_ALL, LC_CTYPE,
+/// LC_MESSAGES, LANG.
+pub fn locale_from_env() -> Option<String> {
+    for key in ["LC_ALL", "LC_CTYPE", "LC_MESSAGES", "LANG"] {
+        if let Ok(value) = std::env::var(key) {
+            let value = value.trim();
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Feature gate for RTL chrome: pure so it is unit-testable. Returns the
+/// resolved direction when supported.
+pub fn ensure_chrome_direction_supported(
+    layout: &Layout,
+    locale: Option<&str>,
+) -> Result<ChromeDirection, String> {
+    let direction = layout.chrome_direction_with_locale(locale);
+    #[cfg(not(feature = "rtl"))]
+    if direction.is_rtl() {
+        return Err(match layout.direction {
+            DirectionMode::Rtl => "layout.direction = \"rtl\" requires the 'rtl' feature; rebuild with --features rtl or set layout.direction = \"ltr\"".to_string(),
+            _ => format!(
+                "layout direction resolves to RTL (locale {}), but foto was built without the 'rtl' feature; rebuild with --features rtl or set layout.direction = \"ltr\"",
+                locale.unwrap_or("unknown")
+            ),
+        });
+    }
+    let _ = (layout, locale, direction);
+    Ok(direction)
+}
+
+// ---------------------------------------------------------------------------
 // Raw configuration file
 // ---------------------------------------------------------------------------
 
@@ -254,6 +400,10 @@ pub struct LayoutFile {
     pub output: Option<String>,
     pub row_height: Option<f32>,
     pub prompt: Option<String>,
+    pub direction: Option<DirectionMode>,
+    pub text_align: Option<TextAlignMode>,
+    #[serde(default)]
+    pub font_fallback: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -627,6 +777,7 @@ pub struct Layout {
     pub lines: usize,
     pub anchor: Anchor,
     pub font: String,
+    pub font_fallback: Vec<String>,
     pub font_size: f32,
     pub padding: f32,
     pub border_width: f32,
@@ -636,6 +787,8 @@ pub struct Layout {
     pub output: Option<String>,
     pub row_height: Option<f32>,
     pub prompt: Option<String>,
+    pub direction: DirectionMode,
+    pub text_align: TextAlignMode,
 }
 
 impl Default for Layout {
@@ -647,6 +800,7 @@ impl Default for Layout {
             lines: 8,
             anchor: Anchor::Center,
             font: "JetBrainsMono Nerd Font".to_string(),
+            font_fallback: Vec::new(),
             font_size: 16.0,
             padding: 12.0,
             border_width: 1.0,
@@ -656,6 +810,8 @@ impl Default for Layout {
             output: None,
             row_height: None,
             prompt: None,
+            direction: DirectionMode::Auto,
+            text_align: TextAlignMode::Auto,
         }
     }
 }
@@ -679,6 +835,9 @@ impl Layout {
         }
         if let Some(v) = &file.font {
             self.font = v.clone();
+        }
+        if let Some(v) = &file.font_fallback {
+            self.font_fallback = v.iter().map(|entry| entry.trim().to_string()).collect();
         }
         if let Some(v) = file.font_size {
             self.font_size = v;
@@ -707,6 +866,12 @@ impl Layout {
         if let Some(v) = &file.prompt {
             self.prompt = Some(v.clone());
         }
+        if let Some(v) = file.direction {
+            self.direction = v;
+        }
+        if let Some(v) = file.text_align {
+            self.text_align = v;
+        }
     }
 
     pub fn row_height(&self) -> f32 {
@@ -723,6 +888,11 @@ impl Layout {
         }
         if self.font.trim().is_empty() {
             return Err("layout.font must not be empty".to_string());
+        }
+        for (index, entry) in self.font_fallback.iter().enumerate() {
+            if entry.trim().is_empty() {
+                return Err(format!("layout.font_fallback[{index}] must not be empty"));
+            }
         }
         if !(self.padding >= 0.0 && self.padding.is_finite()) {
             return Err("layout.padding must be non-negative".to_string());
@@ -760,6 +930,26 @@ impl Layout {
             }
         }
         Ok(())
+    }
+
+    /// Chrome direction resolved against a given locale (pure).
+    pub fn chrome_direction_with_locale(&self, locale: Option<&str>) -> ChromeDirection {
+        match self.direction {
+            DirectionMode::Ltr => ChromeDirection::Ltr,
+            DirectionMode::Rtl => ChromeDirection::Rtl,
+            DirectionMode::Auto => {
+                if locale.map(locale_is_rtl).unwrap_or(false) {
+                    ChromeDirection::Rtl
+                } else {
+                    ChromeDirection::Ltr
+                }
+            }
+        }
+    }
+
+    /// Chrome direction resolved against the process locale environment.
+    pub fn chrome_direction(&self) -> ChromeDirection {
+        self.chrome_direction_with_locale(locale_from_env().as_deref())
     }
 
     /// Apply command line overrides to a resolved layout.
@@ -1350,6 +1540,12 @@ impl Config {
         }
         if let Some(row_height) = theme.row_height {
             self.base_layout.row_height = Some(row_height);
+        }
+        if let Some(direction) = theme.direction {
+            self.base_layout.direction = direction;
+        }
+        if let Some(text_align) = theme.text_align {
+            self.base_layout.text_align = text_align;
         }
         if let Some(lines) = theme.lines {
             self.base_layout.lines = lines;
@@ -1956,5 +2152,161 @@ mod tests {
         // Invalid types are rejected by TOML deserialization.
         assert!(Config::from_file_str("[mouse]\nhover_select = \"yes\"").is_err());
         assert!(Config::from_file_str("[mouse]\nwheel_rows = -1").is_err());
+    }
+
+    #[test]
+    fn locale_language_and_rtl_detection_tables() {
+        // Extraction takes the language code before _ / . / @.
+        assert_eq!(locale_language("ar_EG.UTF-8"), "ar");
+        assert_eq!(locale_language("fa_IR"), "fa");
+        assert_eq!(locale_language("ckb_IQ@euro"), "ckb");
+        assert_eq!(locale_language("C.UTF-8"), "c");
+        assert_eq!(locale_language("POSIX"), "posix");
+        assert_eq!(locale_language("  he_IL  "), "he");
+
+        for (locale, expected) in [
+            ("ar_EG.UTF-8", true),
+            ("ar", true),
+            ("he_IL", true),
+            ("fa_IR", true),
+            ("ckb_IQ", true),
+            ("iw_IL", true),
+            ("ur_PK", true),
+            ("ps_AF", true),
+            ("sd_PK", true),
+            ("ug_CN", true),
+            ("yi_US", true),
+            ("dv_MV", true),
+            ("nqo_GN", true),
+            ("syr", true),
+            ("en_US.UTF-8", false),
+            ("C", false),
+            ("POSIX", false),
+            ("sr_RS", false),
+            ("", false),
+        ] {
+            assert_eq!(locale_is_rtl(locale), expected, "locale {locale:?}");
+        }
+    }
+
+    #[test]
+    fn chrome_direction_resolves_explicit_and_locale_auto() {
+        let auto = Layout::default();
+        assert_eq!(
+            auto.chrome_direction_with_locale(Some("ar_EG.UTF-8")),
+            ChromeDirection::Rtl
+        );
+        assert_eq!(
+            auto.chrome_direction_with_locale(Some("en_US.UTF-8")),
+            ChromeDirection::Ltr
+        );
+        assert_eq!(
+            auto.chrome_direction_with_locale(None),
+            ChromeDirection::Ltr
+        );
+
+        let ltr = Layout {
+            direction: DirectionMode::Ltr,
+            ..Layout::default()
+        };
+        assert_eq!(
+            ltr.chrome_direction_with_locale(Some("ar_EG.UTF-8")),
+            ChromeDirection::Ltr
+        );
+
+        let rtl = Layout {
+            direction: DirectionMode::Rtl,
+            ..Layout::default()
+        };
+        assert_eq!(
+            rtl.chrome_direction_with_locale(Some("en_US.UTF-8")),
+            ChromeDirection::Rtl
+        );
+    }
+
+    #[test]
+    fn chrome_direction_feature_gate() {
+        let auto_ar = Layout::default();
+        let explicit_rtl = Layout {
+            direction: DirectionMode::Rtl,
+            ..Layout::default()
+        };
+        let explicit_ltr = Layout {
+            direction: DirectionMode::Ltr,
+            ..Layout::default()
+        };
+        let auto_en = Layout::default();
+
+        #[cfg(feature = "rtl")]
+        {
+            assert_eq!(
+                ensure_chrome_direction_supported(&auto_ar, Some("ar_EG.UTF-8")),
+                Ok(ChromeDirection::Rtl)
+            );
+            assert_eq!(
+                ensure_chrome_direction_supported(&explicit_rtl, Some("en_US.UTF-8")),
+                Ok(ChromeDirection::Rtl)
+            );
+        }
+        #[cfg(not(feature = "rtl"))]
+        {
+            let resolved = ensure_chrome_direction_supported(&auto_ar, Some("ar_EG.UTF-8"))
+                .expect_err("RTL chrome must be rejected without the rtl feature");
+            assert!(resolved.contains("without the 'rtl' feature"), "{resolved}");
+            assert!(resolved.contains("layout.direction"), "{resolved}");
+            let explicit = ensure_chrome_direction_supported(&explicit_rtl, Some("en_US.UTF-8"))
+                .expect_err("explicit rtl must be rejected without the rtl feature");
+            assert!(explicit.contains("'rtl' feature"), "{explicit}");
+            assert!(explicit.contains("layout.direction"), "{explicit}");
+        }
+        assert_eq!(
+            ensure_chrome_direction_supported(&explicit_ltr, Some("ar_EG.UTF-8")),
+            Ok(ChromeDirection::Ltr)
+        );
+        assert_eq!(
+            ensure_chrome_direction_supported(&auto_en, Some("en_US.UTF-8")),
+            Ok(ChromeDirection::Ltr)
+        );
+    }
+
+    #[test]
+    fn layout_direction_and_alignment_parse_and_validate() {
+        let cfg = Config::defaults();
+        assert_eq!(cfg.base_layout.direction, DirectionMode::Auto);
+        assert_eq!(cfg.base_layout.text_align, TextAlignMode::Auto);
+        assert!(cfg.base_layout.font_fallback.is_empty());
+
+        let cfg = Config::from_file_str(
+            "[layout]\ndirection = \"rtl\"\ntext_align = \"right\"\nfont_fallback = [\"Noto Naskh Arabic\", \"/tmp/f.ttf\"]\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.base_layout.direction, DirectionMode::Rtl);
+        assert_eq!(cfg.base_layout.text_align, TextAlignMode::Right);
+        assert_eq!(
+            cfg.base_layout.font_fallback,
+            vec!["Noto Naskh Arabic".to_string(), "/tmp/f.ttf".to_string()]
+        );
+        // Mode overrides accept the same keys independently.
+        let cfg = Config::from_file_str(
+            "[layout]\ndirection = \"ltr\"\n[modes.images]\ndirection = \"rtl\"\ntext_align = \"center\"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.base_layout.direction, DirectionMode::Ltr);
+        let images = cfg.layout_for("images").unwrap();
+        assert_eq!(images.direction, DirectionMode::Rtl);
+        assert_eq!(images.text_align, TextAlignMode::Center);
+
+        let err = Config::from_file_str("[layout]\ndirection = \"sideways\"").unwrap_err();
+        assert!(err.contains("direction"), "{err}");
+        let err = Config::from_file_str("[layout]\ntext_align = \"justify\"").unwrap_err();
+        assert!(err.contains("text_align"), "{err}");
+
+        let err =
+            Config::from_file_str("[layout]\nfont_fallback = [\"Noto\", \"  \"]").unwrap_err();
+        assert!(err.contains("font_fallback[1]"), "{err}");
+        assert!(err.contains("must not be empty"), "{err}");
+        // Mode override validation names the mode.
+        let err = Config::from_file_str("[modes.drun]\nfont_fallback = [\"\"]").unwrap_err();
+        assert!(err.contains("modes.drun"), "{err}");
     }
 }

@@ -408,6 +408,21 @@ fn parse_layout(node: Option<&Node>) -> Result<LayoutFile, String> {
     layout.row_height = opt_number(node, "row_height")?.map(|value| value as f32);
     layout.output = opt_string(node, "output")?;
     layout.prompt = opt_string(node, "prompt")?;
+    if let Some(value) = opt_string(node, "direction")? {
+        layout.direction = Some(
+            crate::config::DirectionMode::parse(&value)
+                .map_err(|err| format!("layout.direction: {err}"))?,
+        );
+    }
+    if let Some(value) = opt_string(node, "text_align")? {
+        layout.text_align = Some(
+            crate::config::TextAlignMode::parse(&value)
+                .map_err(|err| format!("layout.text_align: {err}"))?,
+        );
+    }
+    if let Some(child) = node.child("font_fallback") {
+        layout.font_fallback = Some(node_strings(child)?);
+    }
     if let Some(margins) = node.child("margins") {
         layout.margins = Some(Margins {
             top: opt_number(margins, "top")?.unwrap_or(0.0) as f32,
@@ -771,5 +786,59 @@ mod tests {
             err.starts_with("general.default_mode: unknown mode 'bogus'"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn kdl_parses_layout_direction_align_and_font_fallback() {
+        let kdl = parse_config(
+            r##"
+            layout {
+                direction "rtl"
+                text_align "right"
+                font_fallback "Noto Naskh Arabic" "/tmp/fallback.ttf"
+            }
+            modes {
+                images {
+                    direction "ltr"
+                    text_align "center"
+                    font_fallback "Noto Sans" "DejaVu Sans"
+                }
+            }
+            "##,
+        )
+        .unwrap();
+        let cfg = Config::from_file(kdl).unwrap();
+        let base = cfg.layout_for("dmenu").unwrap();
+        assert_eq!(base.direction, crate::config::DirectionMode::Rtl);
+        assert_eq!(base.text_align, crate::config::TextAlignMode::Right);
+        assert_eq!(
+            base.font_fallback,
+            vec![
+                "Noto Naskh Arabic".to_string(),
+                "/tmp/fallback.ttf".to_string()
+            ]
+        );
+        let images = cfg.layout_for("images").unwrap();
+        assert_eq!(images.direction, crate::config::DirectionMode::Ltr);
+        assert_eq!(images.text_align, crate::config::TextAlignMode::Center);
+        assert_eq!(
+            images.font_fallback,
+            vec!["Noto Sans".to_string(), "DejaVu Sans".to_string()]
+        );
+
+        // A single inline array is accepted as well.
+        let kdl = parse_config(r##"layout { font_fallback ["Noto Naskh Arabic", "/tmp/a.ttf"] }"##)
+            .unwrap();
+        let cfg = Config::from_file(kdl).unwrap();
+        assert_eq!(
+            cfg.layout_for("dmenu").unwrap().font_fallback,
+            vec!["Noto Naskh Arabic".to_string(), "/tmp/a.ttf".to_string()]
+        );
+
+        // Invalid values surface a clear parse error naming the key.
+        let err = parse_config(r##"layout { direction "sideways" }"##).unwrap_err();
+        assert!(err.contains("layout.direction"), "{err}");
+        let err = parse_config(r##"layout { text_align "justify" }"##).unwrap_err();
+        assert!(err.contains("layout.text_align"), "{err}");
     }
 }

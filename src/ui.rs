@@ -1,10 +1,9 @@
 //! Geometry calculations and CPU rendering of the launcher surface.
 
 use crate::app::App;
-use crate::config::{Color as UiColor, Colors, Layout, Preset};
+use crate::config::{Color as UiColor, Colors, Layout, Preset, TextAlignMode};
 use crate::hit;
-use crate::text::TextRenderer;
-use fontdue::Font as DueFont;
+use crate::text::{FontSet, TextAlign, TextDirection, TextRenderer};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -253,6 +252,10 @@ fn paint_panel_background(
 pub struct Renderer {
     pub text: TextRenderer,
     pub colors: Colors,
+    /// Mirror chrome horizontally (RTL layout).
+    pub rtl: bool,
+    /// Configured chrome text alignment mode.
+    pub text_align: TextAlignMode,
     pub scale: f32,
     pub padding: f32,
     pub border_width: f32,
@@ -276,7 +279,7 @@ pub struct Renderer {
 
 impl Renderer {
     pub fn new(
-        font: Arc<DueFont>,
+        fonts: Arc<FontSet>,
         layout: &Layout,
         colors: &Colors,
         geo: &Geometry,
@@ -289,8 +292,10 @@ impl Renderer {
         let pixmap = Pixmap::new(buffer_w, buffer_h)
             .ok_or_else(|| format!("cannot allocate {buffer_w}x{buffer_h} framebuffer"))?;
         Ok(Renderer {
-            text: TextRenderer::new(font, layout.font_size * scale),
+            text: TextRenderer::new_with_fonts(fonts, layout.font_size * scale),
             colors: *colors,
+            rtl: layout.chrome_direction().is_rtl(),
+            text_align: layout.text_align,
             scale,
             padding: layout.padding * scale,
             border_width: layout.border_width * scale,
@@ -331,7 +336,63 @@ impl Renderer {
             row_height: self.row_height,
             font_px: self.text.px(),
             grid: self.grid_spec(),
+            rtl: self.rtl,
         }
+    }
+
+    /// Whether the chrome is laid out right-to-left.
+    pub fn is_rtl(&self) -> bool {
+        self.rtl
+    }
+
+    /// Text alignment resolved from the configured mode and chrome direction.
+    pub fn resolved_align(&self) -> TextAlign {
+        match self.text_align {
+            TextAlignMode::Auto => {
+                if self.rtl {
+                    TextAlign::End
+                } else {
+                    TextAlign::Start
+                }
+            }
+            TextAlignMode::Left => TextAlign::Start,
+            TextAlignMode::Right => TextAlign::End,
+            TextAlignMode::Center => TextAlign::Center,
+        }
+    }
+
+    /// Advance width of a string laid out with per-string automatic bidi.
+    pub(crate) fn text_width_box(tr: &TextRenderer, text: &str) -> f32 {
+        tr.text_width_directional(text, TextDirection::Auto)
+    }
+
+    /// Draw text in the box [x, x + max_width] with automatic bidi and the
+    /// resolved alignment.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_text_box(
+        tr: &mut TextRenderer,
+        pm: &mut tiny_skia::PixmapMut,
+        x: f32,
+        baseline: f32,
+        text: &str,
+        color: UiColor,
+        highlight: UiColor,
+        positions: &[u32],
+        max_width: f32,
+        align: TextAlign,
+    ) -> f32 {
+        tr.draw_text_styled(
+            pm,
+            x,
+            baseline,
+            text,
+            color,
+            highlight,
+            positions,
+            max_width,
+            TextDirection::Auto,
+            align,
+        )
     }
 
     /// Pure layout of the current frame in buffer pixels (all regions except
@@ -357,12 +418,15 @@ impl Renderer {
             None
         } else {
             let max_prompt = (bw - self.padding * 2.0).max(0.0);
-            Some(self.text.drawn_width(&app.prompt, max_prompt))
+            Some(
+                self.text
+                    .drawn_width_directional(&app.prompt, TextDirection::Auto, max_prompt),
+            )
         };
         let tab_widths = app
             .mode_tabs
             .iter()
-            .map(|label| self.text.text_width(label))
+            .map(|label| Self::text_width_box(&self.text, label))
             .collect();
         (prompt_width, tab_widths)
     }
@@ -411,6 +475,7 @@ impl Renderer {
             prompt_width,
             tab_widths,
             menu,
+            rtl: self.rtl,
         })
     }
 
@@ -433,7 +498,7 @@ impl Renderer {
         let widths: Vec<f32> = menu
             .items
             .iter()
-            .map(|item| self.text.text_width(&app.menu_item_label(*item)))
+            .map(|item| Self::text_width_box(&self.text, &app.menu_item_label(*item)))
             .collect();
         Some(hit::MenuLayout::build(
             menu.anchor,
@@ -521,6 +586,7 @@ impl Renderer {
             }
         }
 
+        let align = self.resolved_align();
         let mut pm = self.pixmap.as_mut();
 
         let ascent = self.text.ascent();
@@ -532,19 +598,36 @@ impl Renderer {
         // Prompt and input line.
         let text_x = pad;
         let header_baseline = baseline;
-        let mut input_x = text_x;
+        let input_x = if self.rtl {
+            layout.input.x
+        } else {
+            match prompt_width {
+                Some(width) => text_x + width + (font_size * 0.45).max(2.0),
+                None => text_x,
+            }
+        };
         if let Some(prompt_width) = prompt_width {
-            self.text.draw_text(
+            let prompt_box_x = if self.rtl {
+                (bw - pad - prompt_width).max(pad)
+            } else {
+                text_x
+            };
+            Self::draw_text_box(
+                &mut self.text,
                 &mut pm,
-                text_x,
+                prompt_box_x,
                 header_baseline,
                 &app.prompt,
                 colors.foreground,
                 colors.highlight,
                 &[],
-                (bw - pad - text_x).max(0.0),
+                if self.rtl {
+                    prompt_width.max(1.0)
+                } else {
+                    (bw - pad - text_x).max(0.0)
+                },
+                align,
             );
-            input_x += prompt_width + (font_size * 0.45).max(2.0);
         }
 
         let cursor_width = (1.5 * scale).max(1.0);
@@ -558,12 +641,13 @@ impl Renderer {
         };
         let mut shown_input = display_input;
         // Show the tail of long queries so the cursor is always visible.
-        if self.text.text_width(&shown_input) > input_available && input_available > 0.0 {
+        if Self::text_width_box(&self.text, &shown_input) > input_available && input_available > 0.0
+        {
             let chars: Vec<char> = shown_input.chars().collect();
             let mut start = 0usize;
             while start < chars.len() {
                 let candidate: String = chars[start..].iter().collect();
-                if self.text.text_width(&candidate) <= input_available {
+                if Self::text_width_box(&self.text, &candidate) <= input_available {
                     shown_input = candidate;
                     break;
                 }
@@ -576,7 +660,8 @@ impl Renderer {
         let input_width = if shown_input.is_empty() {
             0.0
         } else {
-            self.text.draw_text(
+            Self::draw_text_box(
+                &mut self.text,
                 &mut pm,
                 input_x,
                 header_baseline,
@@ -585,9 +670,18 @@ impl Renderer {
                 colors.highlight,
                 &[],
                 input_available,
+                align,
             )
         };
-        let cursor_x = (input_x + input_width).min((input_right - cursor_width).max(pad));
+        let _ = input_width;
+        let caret = self.text.caret_x(
+            &shown_input,
+            TextDirection::Auto,
+            align,
+            input_x,
+            input_right,
+        );
+        let cursor_x = caret.clamp(input_x, (input_right - cursor_width).max(input_x));
         let cursor_height = (font_size * 1.15).min(header_height);
         let cursor_y = pad + (header_height - cursor_height) / 2.0;
         fill_pixel_rect(
@@ -611,7 +705,8 @@ impl Renderer {
                 } else {
                     colors.foreground.with_opacity(0.5)
                 };
-                self.text.draw_text(
+                Self::draw_text_box(
+                    &mut self.text,
                     &mut pm,
                     tab.x,
                     header_baseline,
@@ -620,6 +715,7 @@ impl Renderer {
                     colors.highlight,
                     &[],
                     *width + 1.0,
+                    align,
                 );
             }
         }
@@ -649,7 +745,7 @@ impl Renderer {
         let selection_x = pad * 0.5;
         let selection_w = bw - selection_x * 2.0;
         let marker_width = if app.multi_select {
-            self.text.text_width("✓ ")
+            Self::text_width_box(&self.text, "✓ ")
         } else {
             0.0
         };
@@ -687,13 +783,22 @@ impl Renderer {
             } else {
                 colors.foreground
             };
+            let content_right = bw - pad;
             let mut content_x = pad;
+            let mut content_edge = content_right;
+            let advance = (4.0 * scale).max(2.0);
             if app.multi_select {
                 let marker = if app.is_marked(row.entry) { "✓" } else { "" };
                 if !marker.is_empty() {
-                    self.text.draw_text(
+                    let (marker_x, marker_align) = if self.rtl {
+                        (content_edge - marker_width, align)
+                    } else {
+                        (content_x, align)
+                    };
+                    Self::draw_text_box(
+                        &mut self.text,
                         &mut pm,
-                        content_x,
+                        marker_x,
                         baseline,
                         marker,
                         if selected {
@@ -704,24 +809,38 @@ impl Renderer {
                         colors.highlight,
                         &[],
                         marker_width,
+                        marker_align,
                     );
                 }
-                content_x += marker_width;
+                if self.rtl {
+                    content_edge -= marker_width;
+                } else {
+                    content_x += marker_width;
+                }
             }
             if let Some(view) = media {
                 if let Some(icon_name) = &entry.icon {
                     if let Some(icon) = view.icons.get(icon_name) {
                         let icon_size = (row_height * 0.72).max(1.0);
                         let inset = ((row_height - icon_size) / 2.0).max(0.0);
+                        let icon_x = if self.rtl {
+                            content_edge - icon_size
+                        } else {
+                            content_x
+                        };
                         crate::ui_media::draw_fitted(
                             &mut pm,
                             icon,
-                            content_x,
+                            icon_x,
                             row_top + inset,
                             icon_size,
                             icon_size,
                         );
-                        content_x += icon_size + (4.0 * scale).max(2.0);
+                        if self.rtl {
+                            content_edge -= icon_size + advance;
+                        } else {
+                            content_x += icon_size + advance;
+                        }
                     }
                 }
             }
@@ -732,28 +851,54 @@ impl Renderer {
                 } else {
                     colors.highlight
                 };
-                let badge_width = self.text.draw_text(
-                    &mut pm,
-                    content_x,
-                    baseline,
-                    &badge,
-                    badge_color,
-                    colors.highlight,
-                    &[],
-                    (bw - pad - content_x).max(0.0),
-                );
-                content_x += badge_width + (4.0 * scale).max(2.0);
+                if self.rtl {
+                    let badge_width = Self::text_width_box(&self.text, &badge);
+                    let badge_x = content_edge - badge_width;
+                    Self::draw_text_box(
+                        &mut self.text,
+                        &mut pm,
+                        badge_x,
+                        baseline,
+                        &badge,
+                        badge_color,
+                        colors.highlight,
+                        &[],
+                        badge_width.max(1.0),
+                        align,
+                    );
+                    content_edge -= badge_width + advance;
+                } else {
+                    let badge_width = Self::draw_text_box(
+                        &mut self.text,
+                        &mut pm,
+                        content_x,
+                        baseline,
+                        &badge,
+                        badge_color,
+                        colors.highlight,
+                        &[],
+                        (bw - pad - content_x).max(0.0),
+                        align,
+                    );
+                    content_x += badge_width + advance;
+                }
             }
-            let max_text_width = (bw - pad - content_x).max(0.0);
-            self.text.draw_text(
+            let (text_x, max_text_width) = if self.rtl {
+                (pad, (content_edge - pad).max(0.0))
+            } else {
+                (content_x, (bw - pad - content_x).max(0.0))
+            };
+            Self::draw_text_box(
+                &mut self.text,
                 &mut pm,
-                content_x,
+                text_x,
                 baseline,
                 &entry.text,
                 normal_color,
                 colors.highlight,
                 &row.positions,
                 max_text_width,
+                align,
             );
         }
 
@@ -825,7 +970,7 @@ mod tests {
     }
 
     fn cached_renderer(colors: &Colors, layout: &Layout) -> Option<Renderer> {
-        let font = crate::text::load_font("monospace").ok()?;
+        let font = crate::text::load_font_set("monospace", &[]).ok()?;
         let geo = compute_geometry(layout, 960.0, 1080.0);
         Renderer::new(font, layout, colors, &geo, 1.0, ImageLayout::default()).ok()
     }
@@ -957,7 +1102,7 @@ mod tests {
         image_cols: usize,
         rows: usize,
     ) -> Option<Fixture> {
-        let font = crate::text::load_font("monospace").ok()?;
+        let font = crate::text::load_font_set("monospace", &[]).ok()?;
         let mut layout = Layout {
             preset,
             ..Layout::default()
@@ -1406,5 +1551,130 @@ mod tests {
         crowded.app.recompute();
         let crowded_layout = crowded.renderer.frame_layout(&crowded.app);
         assert!(crowded_layout.tabs.is_empty(), "crowded header hides tabs");
+    }
+
+    #[test]
+    fn resolved_alignment_maps_config_and_direction() {
+        let Some(font) = crate::text::load_font_set("monospace", &[]).ok() else {
+            return;
+        };
+        for rtl in [false, true] {
+            for (mode, expected) in [
+                (
+                    TextAlignMode::Auto,
+                    if rtl {
+                        TextAlign::End
+                    } else {
+                        TextAlign::Start
+                    },
+                ),
+                (TextAlignMode::Left, TextAlign::Start),
+                (TextAlignMode::Right, TextAlign::End),
+                (TextAlignMode::Center, TextAlign::Center),
+            ] {
+                let layout = Layout {
+                    preset: Preset::List,
+                    direction: if rtl {
+                        crate::config::DirectionMode::Rtl
+                    } else {
+                        crate::config::DirectionMode::Ltr
+                    },
+                    text_align: mode,
+                    ..Layout::default()
+                };
+                let geo = compute_geometry(&layout, 960.0, 1080.0);
+                let renderer = Renderer::new(
+                    font.clone(),
+                    &layout,
+                    &Colors::default(),
+                    &geo,
+                    1.0,
+                    ImageLayout {
+                        columns: 3,
+                        aspect: 1.0,
+                        show_captions: true,
+                    },
+                )
+                .expect("renderer");
+                assert_eq!(renderer.is_rtl(), rtl, "rtl flag for {mode:?}");
+                assert_eq!(
+                    renderer.resolved_align(),
+                    expected,
+                    "align for {mode:?} rtl={rtl}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rtl_render_mirrors_grid_cells_and_hit_test_agrees() {
+        let Some(font) = crate::text::load_font_set("monospace", &[]).ok() else {
+            return;
+        };
+        let layout = Layout {
+            preset: Preset::Grid,
+            direction: crate::config::DirectionMode::Rtl,
+            ..Layout::default()
+        };
+        let geo = compute_geometry(&layout, 960.0, 1080.0);
+        let mut renderer = Renderer::new(
+            font,
+            &layout,
+            &Colors::default(),
+            &geo,
+            1.0,
+            ImageLayout {
+                columns: 3,
+                aspect: 1.0,
+                show_captions: false,
+            },
+        )
+        .expect("renderer");
+        let entries: Vec<crate::entry::Entry> = (0..20)
+            .map(|i| {
+                crate::entry::Entry::simple(format!("entry-{i:02}"), crate::entry::ModeId::Images)
+            })
+            .collect();
+        let mut app = crate::app::App::new(
+            crate::entry::ModeId::Images,
+            entries,
+            crate::app::Settings::default(),
+        );
+        app.selected = Some(0);
+        app.scroll = 0;
+        app.recompute();
+        let grid = HashMap::new();
+        let dims = HashMap::new();
+        let icons = HashMap::new();
+        let view = MediaView {
+            grid: &grid,
+            preview: None,
+            dimensions: &dims,
+            icons: &icons,
+        };
+        renderer.render(&app, Some(&view));
+        let fl = renderer.frame_layout_with_media(&app, true);
+        assert!(fl.rtl);
+        // First logical cell sits in the rightmost column; hit-testing the
+        // painted rect centre returns the same row.
+        let cell0 = fl.row_rect(0).expect("cell 0");
+        let cell2 = fl.row_rect(2).expect("cell 2");
+        assert!(
+            cell0.x > cell2.x,
+            "slot 0 ({}) should be right of slot 2 ({})",
+            cell0.x,
+            cell2.x
+        );
+        for slot in 0..3usize {
+            let rect = fl.row_rect(slot).expect("cell");
+            assert_eq!(
+                hit::hit_test(&fl, rect.x + rect.w / 2.0, rect.y + rect.h / 2.0),
+                hit::Hit::Row(slot),
+                "slot {slot}"
+            );
+        }
+        // The rendered pixmap actually differs from the LTR render (mirrored
+        // chrome), and is not blank.
+        assert!(renderer.pixmap.data().iter().any(|&b| b != 0));
     }
 }

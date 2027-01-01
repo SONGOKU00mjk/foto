@@ -581,6 +581,7 @@ mod tests {
             prompt_width: None,
             tab_widths: &[],
             menu: None,
+            rtl: false,
         }
     }
 

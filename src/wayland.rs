@@ -12,11 +12,11 @@ use crate::pointer::{CursorShape, PointerAction, PointerConfig, PointerOutput, P
 use crate::script::{self, ScriptOutput};
 use crate::shm::{self, ShmBuffer};
 use crate::text;
+use crate::text::FontSet;
 use crate::ui::{compute_geometry, geometry_for_size, ImageLayout, Renderer};
 use calloop::channel::Channel;
 use calloop::EventLoop;
 use calloop_wayland_source::WaylandSource;
-use fontdue::Font as DueFont;
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -119,7 +119,7 @@ pub struct Runtime {
     app: App,
     layout: Layout,
     colors: Colors,
-    font: Arc<DueFont>,
+    font: Arc<FontSet>,
 
     compositor: Option<wl_compositor::WlCompositor>,
     shm: Option<wl_shm::WlShm>,
@@ -201,7 +201,7 @@ impl Runtime {
         colors: Colors,
         image_layout: ImageLayout,
     ) -> Result<Self, String> {
-        let font = text::load_font(&layout.font)?;
+        let font = text::load_font_set(&layout.font, &layout.font_fallback)?;
         let ready_fd = std::env::var("FOTO_READY_FD")
             .ok()
             .and_then(|value| value.parse::<i32>().ok());

@@ -281,6 +281,8 @@ pub struct FrameLayout {
     pub scroll: usize,
     /// Total number of rows in `app.rows`.
     pub row_count: usize,
+    /// Whether the frame was laid out right-to-left (mirrored chrome).
+    pub rtl: bool,
 }
 
 /// Explicit renderer metrics needed to build a [`FrameLayout`].
@@ -311,6 +313,8 @@ pub struct BuildParams<'a> {
     /// Measured widths of the mode-tab labels.
     pub tab_widths: &'a [f32],
     pub menu: Option<MenuLayout>,
+    /// Mirror the chrome for right-to-left layout.
+    pub rtl: bool,
 }
 
 /// Pure geometry inputs shared by the media helpers and [`FrameLayout::build`].
@@ -324,6 +328,8 @@ pub struct MediaParams {
     pub row_height: f32,
     pub font_px: f32,
     pub grid: GridSpec,
+    /// Mirror panes and grid columns for right-to-left layout.
+    pub rtl: bool,
 }
 
 /// Content area plus list/preview panes for grid and split presets.
@@ -369,6 +375,16 @@ pub fn grid_metrics(
     }
 }
 
+/// Logical slot column (0..columns, reading order) to visual column (0 =
+/// leftmost on screen). With `rtl`, slot 0 lands in the rightmost column.
+pub fn grid_visual_column(columns: usize, slot_column: usize, rtl: bool) -> usize {
+    if rtl {
+        columns - 1 - slot_column
+    } else {
+        slot_column
+    }
+}
+
 /// Map a pointer position (in buffer pixels) inside the grid list rectangle to
 /// an entry index in `app.rows`, accounting for the current scroll offset.
 ///
@@ -380,6 +396,7 @@ pub fn grid_hit_test(
     pointer: (f32, f32),
     scroll: usize,
     row_count: usize,
+    rtl: bool,
 ) -> Option<usize> {
     let (px, py) = pointer;
     if list.w <= 0.0
@@ -402,6 +419,7 @@ pub fn grid_hit_test(
     if rel_x - column as f32 * cell_stride >= metrics.cell_w {
         return None; // horizontal gap between cells
     }
+    let slot_column = grid_visual_column(metrics.columns, column, rtl);
     let grid_row = (rel_y / metrics.row_stride).floor() as usize;
     let row_top = grid_row as f32 * metrics.row_stride;
     if rel_y - row_top >= metrics.row_extent {
@@ -412,7 +430,7 @@ pub fn grid_hit_test(
     }
     let index = scroll
         .checked_add(grid_row.checked_mul(metrics.columns)?)?
-        .checked_add(column)?;
+        .checked_add(slot_column)?;
     (index < row_count).then_some(index)
 }
 
@@ -455,16 +473,27 @@ pub fn pane_layout(preset: Preset, media: &MediaParams) -> PaneLayout {
         0.0
     };
     let list_w = (content.w - preview_w - gap).max(1.0);
-    let list = Rect::from_xywh(content.x, content.y, list_w, content.h);
-    let preview = if split {
-        Some(Rect::from_xywh(
-            content.x + list_w + gap,
-            content.y,
-            preview_w,
-            content.h,
-        ))
+    let (list, preview) = if media.rtl {
+        let preview = if split {
+            Some(Rect::from_xywh(content.x, content.y, preview_w, content.h))
+        } else {
+            None
+        };
+        let list = Rect::from_xywh(content.x + preview_w + gap, content.y, list_w, content.h);
+        (list, preview)
     } else {
-        None
+        let list = Rect::from_xywh(content.x, content.y, list_w, content.h);
+        let preview = if split {
+            Some(Rect::from_xywh(
+                content.x + list_w + gap,
+                content.y,
+                preview_w,
+                content.h,
+            ))
+        } else {
+            None
+        };
+        (list, preview)
     };
     PaneLayout {
         content,
@@ -554,6 +583,7 @@ pub fn media_pointer_row(
         (x as f32 * media.scale, y as f32 * media.scale),
         scroll,
         row_count,
+        media.rtl,
     )
 }
 
@@ -573,6 +603,7 @@ impl FrameLayout {
             scroll: params.scroll,
             row_count: params.row_count,
             menu: params.menu.clone(),
+            rtl: params.rtl,
             ..FrameLayout::default()
         };
 
@@ -590,27 +621,62 @@ impl FrameLayout {
         } else {
             params.tab_widths.iter().sum::<f32>() + tabs_gap * (params.tab_widths.len() - 1) as f32
         };
-        let input_x = match params.prompt_width {
-            Some(width) => text_x + width + (font_px * 0.45).max(2.0),
-            None => text_x,
-        };
-        let tabs_x = bw - pad - tabs_width;
-        let show_tabs =
-            !params.tab_widths.is_empty() && tabs_x > input_x + (bw - pad - text_x) * 0.35;
-        let input_right = if show_tabs {
-            (tabs_x - tabs_gap).max(input_x)
-        } else {
-            bw - pad
-        };
         layout.header = Rect::from_xywh(0.0, 0.0, bw, pad + header_height);
-        layout.input = Rect::from_xywh(text_x, pad, (input_right - text_x).max(0.0), header_height);
-        if show_tabs {
-            let mut tab_x = tabs_x;
-            for width in params.tab_widths {
-                layout
-                    .tabs
-                    .push(Rect::from_xywh(tab_x, pad, *width, header_height));
-                tab_x += width + tabs_gap;
+        if params.rtl {
+            let prompt_gap = if params.prompt_width.is_some() {
+                (font_px * 0.45).max(2.0)
+            } else {
+                0.0
+            };
+            let prompt_width = params.prompt_width.unwrap_or(0.0);
+            let input_right = (bw - pad - prompt_width - prompt_gap).max(pad);
+            let tabs_right = pad + tabs_width;
+            let show_tabs = !params.tab_widths.is_empty()
+                && tabs_right < input_right - (bw - pad - text_x) * 0.35;
+            let input_left = if show_tabs {
+                (tabs_right + tabs_gap).min(input_right)
+            } else {
+                pad
+            };
+            layout.input = Rect::from_xywh(
+                input_left,
+                pad,
+                (input_right - input_left).max(0.0),
+                header_height,
+            );
+            if show_tabs {
+                let mut tab_x = pad + tabs_width;
+                for width in params.tab_widths {
+                    tab_x -= width;
+                    layout
+                        .tabs
+                        .push(Rect::from_xywh(tab_x, pad, *width, header_height));
+                    tab_x -= tabs_gap;
+                }
+            }
+        } else {
+            let input_x = match params.prompt_width {
+                Some(width) => text_x + width + (font_px * 0.45).max(2.0),
+                None => text_x,
+            };
+            let tabs_x = bw - pad - tabs_width;
+            let show_tabs =
+                !params.tab_widths.is_empty() && tabs_x > input_x + (bw - pad - text_x) * 0.35;
+            let input_right = if show_tabs {
+                (tabs_x - tabs_gap).max(input_x)
+            } else {
+                bw - pad
+            };
+            layout.input =
+                Rect::from_xywh(text_x, pad, (input_right - text_x).max(0.0), header_height);
+            if show_tabs {
+                let mut tab_x = tabs_x;
+                for width in params.tab_widths {
+                    layout
+                        .tabs
+                        .push(Rect::from_xywh(tab_x, pad, *width, header_height));
+                    tab_x += width + tabs_gap;
+                }
             }
         }
 
@@ -623,6 +689,7 @@ impl FrameLayout {
             row_height,
             font_px,
             grid: params.grid,
+            rtl: params.rtl,
         };
         if params.preset == Preset::List {
             let list_top = pad + header_height;
@@ -638,6 +705,7 @@ impl FrameLayout {
                     layout.viewport_rows,
                     layout.row_count,
                     layout.scroll,
+                    params.rtl,
                 ));
             }
             return layout;
@@ -669,6 +737,7 @@ impl FrameLayout {
                         layout.row_count,
                         layout.scroll,
                         scale,
+                        params.rtl,
                     ));
                 }
             }
@@ -689,7 +758,7 @@ impl FrameLayout {
             if metrics.columns == 0 {
                 return None;
             }
-            let column = slot % metrics.columns;
+            let column = grid_visual_column(metrics.columns, slot % metrics.columns, self.rtl);
             let grid_row = slot / metrics.columns;
             let top = grid_row as f32 * metrics.row_stride;
             if top + metrics.cell_h > self.list.h + 0.5 {
@@ -762,6 +831,7 @@ pub fn hit_test(layout: &FrameLayout, x: f32, y: f32) -> Hit {
                 (x, y),
                 layout.scroll,
                 layout.row_count,
+                layout.rtl,
             ) {
                 Some(row)
                     if layout.viewport_rows > 0
@@ -887,14 +957,19 @@ fn list_scrollbar(
     viewport_rows: usize,
     row_count: usize,
     scroll: usize,
+    rtl: bool,
 ) -> ScrollbarGeom {
-    let track_x = bw - (4.0 * scale).max(2.0) - (scale * 1.5).max(1.0);
+    let thumb_w = (2.0 * scale).max(1.0);
+    let track_x = if rtl {
+        (4.0 * scale).max(2.0) + (scale * 1.5).max(1.0) - thumb_w
+    } else {
+        bw - (4.0 * scale).max(2.0) - (scale * 1.5).max(1.0)
+    };
     let track_y = list_top;
     let track_h = (row_height * viewport_rows as f32)
         .min(bh - list_top)
         .max(0.0);
     let visible_fraction = viewport_rows as f32 / row_count as f32;
-    let thumb_w = (2.0 * scale).max(1.0);
     let thumb_h = (track_h * visible_fraction).max(6.0 * scale).min(track_h);
     let max_scroll = row_count.saturating_sub(viewport_rows).max(1) as f32;
     let progress =
@@ -914,6 +989,7 @@ fn grid_scrollbar(
     row_count: usize,
     scroll: usize,
     scale: f32,
+    rtl: bool,
 ) -> ScrollbarGeom {
     let visible_rows = capacity.checked_div(metrics.columns).unwrap_or(0);
     let track_h = metrics.cell_h * visible_rows as f32;
@@ -924,7 +1000,11 @@ fn grid_scrollbar(
         (scroll.min(row_count.saturating_sub(capacity)) as f32 / max_scroll).clamp(0.0, 1.0);
     let thumb_y = list.y + (track_h - thumb_h) * progress;
     let thumb_w = (2.0 * scale).max(1.0);
-    let track_x = list.x + list.w - thumb_w;
+    let track_x = if rtl {
+        list.x
+    } else {
+        list.x + list.w - thumb_w
+    };
     ScrollbarGeom {
         track: Rect::from_xywh(track_x, list.y, thumb_w, track_h),
         thumb: Rect::from_xywh(track_x, thumb_y, thumb_w, thumb_h),
@@ -972,6 +1052,7 @@ mod tests {
             prompt_width: None,
             tab_widths: NO_TABS,
             menu: None,
+            rtl: false,
         }
     }
 
@@ -999,6 +1080,7 @@ mod tests {
             prompt_width: None,
             tab_widths: NO_TABS,
             menu: None,
+            rtl: false,
         }
     }
 
@@ -1552,6 +1634,7 @@ mod tests {
                 aspect: 1.0,
                 show_captions: false,
             },
+            rtl: false,
         };
         assert_eq!(media_visible_capacity(Preset::Grid, &media), Some(6));
         assert_eq!(media_grid_columns(Preset::Grid, &media), Some(3));
@@ -1568,5 +1651,172 @@ mod tests {
             None
         );
         assert_eq!(media_visible_capacity(Preset::List, &media), None);
+    }
+
+    fn rtl_list_params() -> BuildParams<'static> {
+        let mut params = list_params();
+        params.rtl = true;
+        params.tab_widths = TABS;
+        params.prompt_width = Some(80.0);
+        params
+    }
+
+    #[test]
+    fn rtl_grid_row_rect_mirrors_columns_and_pointer_matches() {
+        for &scale in &[1.0f32, 2.0] {
+            let mut params = grid_params(Preset::Grid);
+            params.buffer_w = 800.0 * scale;
+            params.buffer_h = 800.0 * scale;
+            params.scale = scale;
+            params.rtl = true;
+            let layout = FrameLayout::build(params);
+            let metrics = layout.cells.expect("grid metrics");
+            // At scale 2 the grid is still 3 columns but cells are wider, so
+            // the layout width changes; derive the expected cell rects from
+            // the same metrics and assert the mirror of slot 0 vs column 2.
+            let cell_w = metrics.cell_w;
+            let gap = metrics.cell_gap;
+            let stride = cell_w + gap;
+            let col0 = layout.list.x + 2.0 * stride;
+            let col2 = layout.list.x;
+            let rect0 = layout.row_rect(0).expect("slot 0");
+            assert!((rect0.x - col0).abs() < 0.01, "slot 0 x {}", rect0.x);
+            assert!((rect0.w - cell_w).abs() < 0.01);
+            // Slot 2 (third logical column) lands in the leftmost column.
+            let rect2 = layout.row_rect(2).expect("slot 2");
+            assert!((rect2.x - col2).abs() < 0.01, "slot 2 x {}", rect2.x);
+            // Hit at the centre of each rendered cell returns the logical slot.
+            for slot in 0..3usize {
+                let rect = layout.row_rect(slot).expect("cell");
+                let hit = hit_test(&layout, rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
+                assert_eq!(hit, Hit::Row(slot), "slot {slot} at scale {scale}");
+            }
+            // media_pointer_row mirrors identically.
+            let media = MediaParams {
+                buffer_w: 800.0 * scale,
+                buffer_h: 800.0 * scale,
+                padding: 10.0 * scale,
+                header_height: 30.0 * scale,
+                scale,
+                row_height: 30.0 * scale,
+                font_px: 10.0 * scale,
+                grid: GridSpec {
+                    columns: metrics.columns,
+                    aspect: 1.0,
+                    show_captions: false,
+                },
+                rtl: true,
+            };
+            let panes = pane_layout(Preset::Grid, &media);
+            let rect = layout.row_rect(0).expect("slot 0");
+            let px = (rect.x + rect.w * 0.5) as f64 / scale as f64;
+            let py = (rect.y + rect.h * 0.5) as f64 / scale as f64;
+            assert_eq!(
+                media_pointer_row(Preset::Grid, &media, px, py, 0, 20),
+                Some(0)
+            );
+            assert!(panes.list.x >= panes.content.x);
+            // Neighbouring renderer and hit-test agree for the whole first row.
+            for slot in 0..metrics.columns {
+                let rect = layout.row_rect(slot).expect("cell");
+                assert!(
+                    layout.list.contains(rect.x, rect.y),
+                    "slot {slot} rect inside list"
+                );
+                let _ = rect;
+            }
+        }
+    }
+
+    #[test]
+    fn rtl_list_header_mirrors_input_prompt_and_tabs() {
+        let layout = FrameLayout::build(rtl_list_params());
+        assert_eq!(layout.tabs.len(), 3);
+        // Tabs pack leftwards from the right edge of the tab strip, so the
+        // last tab ends up nearest the left pad and tab 0 nearest the input.
+        assert_rect(layout.tabs[0], Rect::from_xywh(132.0, 10.0, 40.0, 30.0));
+        assert_rect(layout.tabs[1], Rect::from_xywh(76.0, 10.0, 50.0, 30.0));
+        assert_rect(layout.tabs[2], Rect::from_xywh(10.0, 10.0, 60.0, 30.0));
+        // Input ends to the left of the prompt, which ends at bw - pad.
+        let input = layout.input;
+        assert!(
+            (input.right() - (800.0 - 10.0 - 80.0 - 4.5)).abs() < 0.01,
+            "{:?}",
+            input
+        );
+        assert!((input.x - (10.0 + 162.0 + 6.0)).abs() < 0.01, "{:?}", input);
+        // Hit-testing agrees with the mirrored boxes.
+        assert_eq!(hit_test(&layout, 150.0, 20.0), Hit::Tab(0));
+        assert_eq!(hit_test(&layout, 100.0, 20.0), Hit::Tab(1));
+        assert_eq!(hit_test(&layout, 40.0, 20.0), Hit::Tab(2));
+        assert_eq!(hit_test(&layout, 400.0, 20.0), Hit::Input);
+        assert_eq!(hit_test(&layout, 790.0, 20.0), Hit::Header);
+
+        // A wide prompt hides the tabs in RTL just as it does in LTR.
+        let mut hide = list_params();
+        hide.rtl = true;
+        hide.tab_widths = TABS;
+        hide.prompt_width = Some(400.0);
+        let hidden = FrameLayout::build(hide);
+        assert!(hidden.tabs.is_empty());
+        assert_eq!(hit_test(&hidden, 20.0, 20.0), Hit::Input);
+        assert_eq!(hit_test(&hidden, 300.0, 20.0), Hit::Input);
+        assert_eq!(hit_test(&hidden, 400.0, 20.0), Hit::Header);
+        // Prompt region is header, not input.
+        let mut wide = list_params();
+        wide.rtl = true;
+        wide.prompt_width = Some(200.0);
+        let wide_layout = FrameLayout::build(wide);
+        assert_eq!(hit_test(&wide_layout, 500.0, 20.0), Hit::Input);
+        assert_eq!(hit_test(&wide_layout, 700.0, 20.0), Hit::Header);
+        assert_eq!(hit_test(&wide_layout, 790.0, 20.0), Hit::Header);
+    }
+
+    #[test]
+    fn rtl_list_scrollbar_sits_on_the_left() {
+        let layout = FrameLayout::build(rtl_list_params());
+        let scrollbar = layout.scrollbar.expect("scrollbar");
+        // Thumb width 2, track at left with the mirrored strip margin.
+        assert!(
+            (scrollbar.track.x - 3.5).abs() < 0.01,
+            "{:?}",
+            scrollbar.track
+        );
+        assert!((scrollbar.track.w - 2.0).abs() < 0.01);
+        assert_eq!(
+            hit_test(&layout, 4.5, 50.0),
+            Hit::Scrollbar {
+                track: true,
+                thumb: true,
+                draggable: true,
+            }
+        );
+        // The widened hit strip now sits on the left; the right edge is a row.
+        assert_eq!(hit_test(&layout, 788.0, 50.0), Hit::Row(0));
+        assert_eq!(hit_test(&layout, 600.0, 50.0), Hit::Row(0));
+    }
+
+    #[test]
+    fn rtl_split_panes_put_preview_left_and_list_right() {
+        let mut params = grid_params(Preset::GridSplit);
+        params.rtl = true;
+        let layout = FrameLayout::build(params);
+        let preview = layout.preview.expect("preview");
+        assert!(preview.x < layout.list.x, "preview left of list");
+        // Preview hugs the content left edge and list hugs the right edge.
+        let right_margin = 800.0 - (layout.list.x + layout.list.w);
+        assert!((preview.x - 10.0).abs() < 0.01, "{:?}", preview);
+        assert!((right_margin - 10.0).abs() < 0.01, "{:?}", layout.list);
+        // Frame-level hit testing returns the preview pane on the left.
+        let centre = (preview.x + preview.w * 0.5, preview.y + preview.h * 0.5);
+        assert_eq!(hit_test(&layout, centre.0, centre.1), Hit::Preview);
+        let cell = layout.row_rect(0).expect("first cell");
+        let list_centre = (cell.x + cell.w * 0.5, cell.y + cell.h * 0.5);
+        assert_eq!(hit_test(&layout, list_centre.0, list_centre.1), Hit::Row(0));
+        // No split list/grid: list uses the full content width.
+        let mut plain = grid_params(Preset::Grid);
+        plain.rtl = true;
+        let plain_layout = FrameLayout::build(plain);
+        assert!(plain_layout.preview.is_none());
     }
 }

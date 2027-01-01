@@ -23,7 +23,7 @@ use foto::media::decode;
 use foto::media::scheduler::{ThumbResult, ThumbScheduler};
 use foto::media::session::MediaSession;
 use foto::shm;
-use foto::text::load_font;
+use foto::text::load_font_set;
 use foto::ui::{compute_geometry, ImageLayout, Renderer};
 use std::fs::File;
 use std::io::Read;
@@ -337,7 +337,7 @@ struct FilterMetrics {
 fn filter_render_bench() -> Result<FilterMetrics, String> {
     let layout = Layout::default();
     let colors = Colors::default();
-    let font = load_font(&layout.font)?;
+    let font = load_font_set(&layout.font, &layout.font_fallback)?;
     let geo = compute_geometry(&layout, 1920.0, 1080.0);
     let mut renderer = Renderer::new(
         font,
@@ -608,7 +608,7 @@ fn render_path_bench(json: &mut JsonSummary) -> Result<(), String> {
         ..Layout::default()
     };
     let colors = Colors::default();
-    let font = load_font(&layout.font)?;
+    let font = load_font_set(&layout.font, &layout.font_fallback)?;
     let geo = compute_geometry(&layout, 1920.0, 1080.0);
     let image_layout = ImageLayout {
         columns: images_config.columns,

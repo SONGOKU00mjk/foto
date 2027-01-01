@@ -5,7 +5,7 @@ use crate::app::App;
 use crate::config::{Colors, Preset};
 use crate::entry::Entry;
 use crate::hit::{self, FrameLayout};
-use crate::text::TextRenderer;
+use crate::text::{TextAlign, TextRenderer};
 use crate::ui::{
     fill_pixel_rect, fill_round_rect, rounded_rect_path, sk_color, solid_paint, MediaView, Renderer,
 };
@@ -71,6 +71,8 @@ impl Renderer {
         let scale = self.scale;
         let row_height = self.row_height;
         let colors = self.colors;
+        let align = self.resolved_align();
+        let rtl = self.rtl;
 
         if app.inspect_active() {
             self.inspect_fit = inspect_fit_for(view, layout);
@@ -90,6 +92,7 @@ impl Renderer {
                 app,
                 view,
                 layout,
+                align,
             );
             return true;
         }
@@ -114,6 +117,7 @@ impl Renderer {
                     scale,
                     list,
                     layout,
+                    align,
                 );
             }
             Preset::ListSplit => {
@@ -126,6 +130,8 @@ impl Renderer {
                     row_height,
                     list,
                     view,
+                    align,
+                    rtl,
                 );
             }
             _ => return false,
@@ -135,7 +141,16 @@ impl Renderer {
             .preview
             .and_then(|preview| Rect::from_xywh(preview.x, preview.y, preview.w, preview.h))
         {
-            draw_preview_pane(&mut self.text, &mut pm, &colors, scale, preview, app, view);
+            draw_preview_pane(
+                &mut self.text,
+                &mut pm,
+                &colors,
+                scale,
+                preview,
+                app,
+                view,
+                align,
+            );
         }
         true
     }
@@ -322,6 +337,7 @@ fn selected_entry(app: &App) -> Option<&Entry> {
     app.selected_entry()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_preview_pane(
     text: &mut TextRenderer,
     pm: &mut PixmapMut,
@@ -330,6 +346,7 @@ fn draw_preview_pane(
     rect: Rect,
     app: &App,
     view: &MediaView,
+    align: TextAlign,
 ) {
     fill_round_rect(
         pm,
@@ -391,17 +408,17 @@ fn draw_preview_pane(
     if !message.is_empty() && view.preview.is_none() {
         let font_px = text.px();
         let baseline = image_y + image_h / 2.0 + (text.ascent() - text.descent()) / 2.0;
-        let width = text.text_width(message);
-        let x = image_x + (image_w - width).max(0.0) / 2.0;
-        text.draw_text(
+        text.draw_text_styled(
             pm,
-            x,
+            image_x,
             baseline,
             message,
             colors.foreground.with_opacity(0.7),
             colors.highlight,
             &[],
             image_w.max(font_px),
+            crate::text::TextDirection::Auto,
+            TextAlign::Center,
         );
     }
     // Metadata strip.
@@ -419,7 +436,7 @@ fn draw_preview_pane(
         let line = info_line(entry, view, app);
         let baseline =
             strip_y + (metadata_h - (text.ascent() - text.descent())) / 2.0 + text.ascent();
-        text.draw_text(
+        text.draw_text_styled(
             pm,
             rect.x() + margin,
             baseline,
@@ -428,6 +445,8 @@ fn draw_preview_pane(
             colors.highlight,
             &[],
             (rect.width() - margin * 2.0).max(0.0),
+            crate::text::TextDirection::Auto,
+            align,
         );
     }
 }
@@ -442,6 +461,8 @@ fn draw_list_pane(
     row_height: f32,
     rect: Rect,
     view: &MediaView,
+    align: TextAlign,
+    rtl: bool,
 ) {
     let (start, end) = app.window();
     let line_box = text.ascent() - text.descent();
@@ -470,13 +491,24 @@ fn draw_list_pane(
             );
         }
         let baseline = row_top + (row_height - line_box) / 2.0 + text.ascent();
-        let mut content_x = rect.x() + 4.0 * scale;
+        let adv = 4.0 * scale;
+        let mut content_x = rect.x() + adv;
+        let mut content_edge = rect.x() + rect.width() - adv;
         if let Some(icon_name) = &entry.icon {
             if let Some(icon) = view.icons.get(icon_name) {
                 let icon_size = (row_height * 0.72).max(1.0);
                 let inset = ((row_height - icon_size) / 2.0).max(0.0);
-                draw_fitted(pm, icon, content_x, row_top + inset, icon_size, icon_size);
-                content_x += icon_size + 4.0 * scale;
+                let icon_x = if rtl {
+                    content_edge - icon_size
+                } else {
+                    content_x
+                };
+                draw_fitted(pm, icon, icon_x, row_top + inset, icon_size, icon_size);
+                if rtl {
+                    content_edge -= icon_size + adv;
+                } else {
+                    content_x += icon_size + adv;
+                }
             }
         }
         let color = if selected {
@@ -484,15 +516,25 @@ fn draw_list_pane(
         } else {
             colors.foreground
         };
-        text.draw_text(
+        let (text_x, max_width) = if rtl {
+            (rect.x() + adv, (content_edge - (rect.x() + adv)).max(0.0))
+        } else {
+            (
+                content_x,
+                (rect.x() + rect.width() - adv - content_x).max(0.0),
+            )
+        };
+        text.draw_text_styled(
             pm,
-            content_x,
+            text_x,
             baseline,
             &entry.text,
             color,
             colors.highlight,
             &row.positions,
-            (rect.x() + rect.width() - 4.0 * scale - content_x).max(0.0),
+            max_width,
+            crate::text::TextDirection::Auto,
+            align,
         );
     }
 }
@@ -507,6 +549,7 @@ fn draw_grid(
     scale: f32,
     rect: Rect,
     layout: &FrameLayout,
+    align: TextAlign,
 ) {
     let Some(metrics) = layout.cells else {
         return;
@@ -525,7 +568,7 @@ fn draw_grid(
         let Some(entry) = app.entries.get(row.entry) else {
             continue;
         };
-        let col = offset % columns;
+        let col = hit::grid_visual_column(columns, offset % columns, layout.rtl);
         let grid_row = offset / columns;
         let (cell_x, cell_y) = match layout.row_rect(row_index) {
             Some(cell) => (cell.x, cell.y),
@@ -611,11 +654,17 @@ fn draw_grid(
             }
         }
         if app.is_marked(row.entry) {
+            let badge_w = 22.0 * scale;
+            let badge_x = if layout.rtl {
+                x + cell_w - 4.0 * scale - badge_w
+            } else {
+                x + 4.0 * scale
+            };
             fill_round_rect(
                 pm,
-                x + 4.0 * scale,
+                badge_x,
                 y + 4.0 * scale,
-                22.0 * scale,
+                badge_w,
                 18.0 * scale,
                 4.0 * scale,
                 sk_color(colors.highlight.with_opacity(0.9)),
@@ -628,7 +677,7 @@ fn draw_grid(
             } else {
                 colors.foreground
             };
-            text.draw_text(
+            text.draw_text_styled(
                 pm,
                 x + 2.0 * scale,
                 baseline,
@@ -637,6 +686,8 @@ fn draw_grid(
                 colors.highlight,
                 &row.positions,
                 (cell_w - 4.0 * scale).max(0.0),
+                crate::text::TextDirection::Auto,
+                align,
             );
         }
     }
@@ -664,6 +715,7 @@ fn draw_inspect(
     app: &App,
     view: &MediaView,
     layout: &FrameLayout,
+    align: TextAlign,
 ) {
     fill_pixel_rect(
         pm,
@@ -704,17 +756,17 @@ fn draw_inspect(
     }
     if view.preview.is_none() {
         let baseline = image_y + image_h / 2.0 + (text.ascent() - text.descent()) / 2.0;
-        let width = text.text_width(message);
-        let x = image_x + (image_w - width).max(0.0) / 2.0;
-        text.draw_text(
+        text.draw_text_styled(
             pm,
-            x,
+            image_x,
             baseline,
             message,
             colors.foreground,
             colors.highlight,
             &[],
             image_w.max(1.0),
+            crate::text::TextDirection::Auto,
+            TextAlign::Center,
         );
     }
     if let Some(hud) = layout.inspect_hud {
@@ -730,7 +782,7 @@ fn draw_inspect(
         if let Some(entry) = entry {
             let line = inspect_hud_line(info_line(entry, view, app), app.inspect_zoom());
             let baseline = hud.y + (hud.h - (text.ascent() - text.descent())) / 2.0 + text.ascent();
-            text.draw_text(
+            text.draw_text_styled(
                 pm,
                 hud.x + 10.0 * scale,
                 baseline,
@@ -739,11 +791,13 @@ fn draw_inspect(
                 colors.highlight,
                 &[],
                 (hud.w - 20.0 * scale).max(0.0),
+                crate::text::TextDirection::Auto,
+                align,
             );
         }
     }
     // Menu overlay is drawn last so it stays above the HUD and image.
-    draw_inspect_menu(text, pm, colors, scale, app, layout);
+    draw_inspect_menu(text, pm, colors, scale, app, layout, align);
 }
 
 /// Draw the in-surface inspect context menu (when open) using the shared
@@ -755,6 +809,7 @@ fn draw_inspect_menu(
     scale: f32,
     app: &App,
     layout: &FrameLayout,
+    align: TextAlign,
 ) {
     let Some(menu) = &layout.menu else {
         return;
@@ -814,7 +869,7 @@ fn draw_inspect_menu(
             colors.foreground
         };
         let baseline = item.y + item.h / 2.0 - baseline_offset + text.ascent();
-        text.draw_text(
+        text.draw_text_styled(
             pm,
             item.x + text_pad,
             baseline,
@@ -823,6 +878,8 @@ fn draw_inspect_menu(
             colors.highlight,
             &[],
             (item.w - 2.0 * text_pad).max(0.0),
+            crate::text::TextDirection::Auto,
+            align,
         );
     }
 }
@@ -860,16 +917,30 @@ mod tests {
         let m = metrics(false);
         let stride = m.cell_w + m.cell_gap;
         assert_eq!(
-            grid_hit_test(rect(), &m, (10.0 + 10.0, 20.0 + 10.0), 0, 11),
+            grid_hit_test(rect(), &m, (10.0 + 10.0, 20.0 + 10.0), 0, 11, false),
             Some(0)
         );
         assert_eq!(
-            grid_hit_test(rect(), &m, (10.0 + 2.0 * stride + 5.0, 20.0 + 5.0), 0, 11),
+            grid_hit_test(
+                rect(),
+                &m,
+                (10.0 + 2.0 * stride + 5.0, 20.0 + 5.0),
+                0,
+                11,
+                false
+            ),
             Some(2)
         );
         let row1 = m.row_stride;
         assert_eq!(
-            grid_hit_test(rect(), &m, (10.0 + stride + 5.0, 20.0 + row1 + 5.0), 0, 11),
+            grid_hit_test(
+                rect(),
+                &m,
+                (10.0 + stride + 5.0, 20.0 + row1 + 5.0),
+                0,
+                11,
+                false
+            ),
             Some(4)
         );
     }
@@ -882,12 +953,12 @@ mod tests {
         let second_row_second_col = (10.0 + stride + 5.0, 20.0 + row1 + 5.0);
         // Visible row 1 with scroll=6 maps to entry 6 + 3 + 1 = 10.
         assert_eq!(
-            grid_hit_test(rect(), &m, second_row_second_col, 6, 11),
+            grid_hit_test(rect(), &m, second_row_second_col, 6, 11, false),
             Some(10)
         );
         // Tail rows beyond the filtered list select nothing.
         assert_eq!(
-            grid_hit_test(rect(), &m, second_row_second_col, 6, 10),
+            grid_hit_test(rect(), &m, second_row_second_col, 6, 10, false),
             None
         );
     }
@@ -898,34 +969,55 @@ mod tests {
         let stride = m.cell_w + m.cell_gap;
         // Horizontal gap between columns 0 and 1.
         assert_eq!(
-            grid_hit_test(rect(), &m, (10.0 + m.cell_w + 1.0, 20.0 + 5.0), 0, 11),
+            grid_hit_test(
+                rect(),
+                &m,
+                (10.0 + m.cell_w + 1.0, 20.0 + 5.0),
+                0,
+                11,
+                false
+            ),
             None
         );
         // Vertical gap between rows 0 and 1.
         assert_eq!(
-            grid_hit_test(rect(), &m, (10.0 + 5.0, 20.0 + m.cell_h + 1.0), 0, 11),
+            grid_hit_test(
+                rect(),
+                &m,
+                (10.0 + 5.0, 20.0 + m.cell_h + 1.0),
+                0,
+                11,
+                false
+            ),
             None
         );
         // Preview pane / outside the list rectangle.
         assert_eq!(
-            grid_hit_test(rect(), &m, (10.0 + 300.0 + 5.0, 20.0 + 5.0), 0, 11),
+            grid_hit_test(rect(), &m, (10.0 + 300.0 + 5.0, 20.0 + 5.0), 0, 11, false),
             None
         );
         // Header area above the list.
         assert_eq!(
-            grid_hit_test(rect(), &m, (10.0 + 5.0, 20.0 - 5.0), 0, 11),
+            grid_hit_test(rect(), &m, (10.0 + 5.0, 20.0 - 5.0), 0, 11, false),
             None
         );
         // A row whose thumbnail would be clipped by the bottom edge.
         let row2 = 2.0 * m.row_stride;
         assert!(20.0 + row2 + m.cell_h > 20.0 + 220.0);
         assert_eq!(
-            grid_hit_test(rect(), &m, (10.0 + 5.0, 20.0 + row2 + 5.0), 0, 11),
+            grid_hit_test(rect(), &m, (10.0 + 5.0, 20.0 + row2 + 5.0), 0, 11, false),
             None
         );
         // A fourth column would start past the list width.
         assert_eq!(
-            grid_hit_test(rect(), &m, (10.0 + 3.0 * stride + 1.0, 20.0 + 5.0), 0, 11),
+            grid_hit_test(
+                rect(),
+                &m,
+                (10.0 + 3.0 * stride + 1.0, 20.0 + 5.0),
+                0,
+                11,
+                false
+            ),
             None
         );
     }
@@ -936,12 +1028,12 @@ mod tests {
         let x = 10.0 + 5.0;
         // Caption strip sits just below the thumbnail and selects its entry.
         assert_eq!(
-            grid_hit_test(rect(), &m, (x, 20.0 + m.cell_h + 1.0), 0, 11),
+            grid_hit_test(rect(), &m, (x, 20.0 + m.cell_h + 1.0), 0, 11, false),
             Some(0)
         );
         // The gap below the caption selects nothing.
         assert_eq!(
-            grid_hit_test(rect(), &m, (x, 20.0 + m.row_extent + 1.0), 0, 11),
+            grid_hit_test(rect(), &m, (x, 20.0 + m.row_extent + 1.0), 0, 11, false),
             None
         );
     }

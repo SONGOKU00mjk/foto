@@ -2,7 +2,7 @@
 
 use foto::app::{App, DmenuItem, Selection, Settings};
 use foto::cli::{self, Cli};
-use foto::config::{Config, Layout};
+use foto::config::{self, Config, Layout};
 use foto::dmenu::{self, DmenuBatch};
 use foto::drun;
 use foto::entry::{Entry, ModeId, SortMode};
@@ -107,6 +107,7 @@ fn resolve_mode(requested: Option<&str>, default_mode: ModeId) -> Result<ModeId,
 fn prepare_layout(config: &Config, mode: &str, cli: &Cli) -> Result<Layout, String> {
     let mut layout = config.layout_for(mode)?;
     layout.apply_cli(cli)?;
+    config::ensure_chrome_direction_supported(&layout, config::locale_from_env().as_deref())?;
     Ok(layout)
 }
 
@@ -256,6 +257,7 @@ fn build_mode_instance(
     };
     let settings = build_settings(config, cli, &layout, prompt);
     let mut app = App::new(mode, entries, settings);
+    app.set_chrome_rtl(layout.chrome_direction().is_rtl());
     if mode.is_browser() {
         app.set_sort(Some(sort_mode(cli, config)));
     }
@@ -487,7 +489,8 @@ fn run_dmenu(cli: &Cli, config: Config) -> Result<ExitCode, String> {
         .clone()
         .unwrap_or_else(|| ModeId::Dmenu.default_prompt().to_string());
     let settings = build_settings(&config, cli, &layout, prompt);
-    let app = App::new(ModeId::Dmenu, Vec::new(), settings);
+    let mut app = App::new(ModeId::Dmenu, Vec::new(), settings);
+    app.set_chrome_rtl(layout.chrome_direction().is_rtl());
 
     let (sender, channel) = calloop::channel::channel::<DmenuBatch>();
     let _reader = dmenu::spawn_stdin_reader(move |batch| {

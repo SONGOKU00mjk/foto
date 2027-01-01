@@ -89,12 +89,15 @@ Rofi rules are matched by selector name. The left column lists the selector prec
 | Window width / height | `window`, `*` | `width`, `height` (pixels or `%`) |
 | Visible list lines | `window`, `listview`, `*` | `lines` |
 | Row height (derived) | `element`, `*` for padding; `listview`, `element`, `window`, `*` for spacing | `padding` on `element`, `spacing` |
+| Chrome direction | `window`, `*` | `direction` (`ltr`, `rtl`, `auto`) |
+| Text alignment | `window`, `*` | `text-align` (`left`, `right`, `center`, `auto`) |
 
 Details:
 
 - **Font**: `font: "Family 14"` sets the family and, when the last token is a number, the size. A trailing size is optional; `font-size` is parsed separately. The result is applied when the size is 4–200 px.
 - **Row height**: when the theme defines `element` padding or `spacing`, the row height becomes `font_size * 1.35 + element_padding * 2 + spacing`, with a floor of `font_size * 1.2` and a cap of 200 px. Otherwise rows use `foto`'s normal `font_size * 1.55`. `element` padding and `spacing` are not applied anywhere else.
 - **Ranges**: `padding` 0–200, `element` padding 0–100, `spacing` 0–100, `lines` 1–100, `border` width 0–100, `border-radius` 0–200. Out-of-range values are ignored.
+- **Direction**: `direction` and `text-align` accept the same values as the config keys; an unknown value warns and leaves the config value unchanged. RTL still requires a build with the `rtl` feature.
 - **Colors** accept the same forms as the config: `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`; `@define-color` names may be used anywhere a color is expected. A malformed color warns and does not override the config value.
 - **Dimensions** (`width`, `height`) accept numbers, `Npx`, or `N%`; `%` is relative to the output (same as the config).
 - **Widget blocks**: blocks for `window`, `mainbox`, `inputbar`, `prompt`, `entry`, `listview`, `element`, `element-text`, `mode-switcher`, `textbox`, `icon-current-entry`, and other Rofi widgets are accepted; only the mappings above affect `foto`. Comma-separated selectors and whitespace variations are normalized; a leading dot and a trailing `normal` are treated as equivalent forms (for example `element.selected` and `element selected`).

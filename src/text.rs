@@ -730,12 +730,22 @@ impl TextRenderer {
     /// box of `max_width`: the full advance width, or the truncated width
     /// including the trailing ellipsis when the text does not fit.
     pub fn drawn_width(&self, text: &str, max_width: f32) -> f32 {
+        self.drawn_width_directional(text, TextDirection::Ltr, max_width)
+    }
+
+    /// Width that `draw_text_styled` uses for `text` in a box of `max_width`
+    /// with an explicit paragraph direction.
+    pub fn drawn_width_directional(
+        &self,
+        text: &str,
+        direction: TextDirection,
+        max_width: f32,
+    ) -> f32 {
         if text.is_empty() || max_width <= 0.0 {
             return 0.0;
         }
         #[cfg(feature = "rtl")]
         {
-            let direction = TextDirection::Ltr;
             let bidi = ParagraphBidiInfo::new(text, direction.bidi_level());
             if bidi.is_pure_ltr && !bidi.paragraph_level.is_rtl() && self.primary_covers_all(text) {
                 self.drawn_width_plain(text, max_width)
@@ -745,6 +755,7 @@ impl TextRenderer {
         }
         #[cfg(not(feature = "rtl"))]
         {
+            let _ = direction;
             self.drawn_width_plain(text, max_width)
         }
     }
@@ -1077,6 +1088,63 @@ impl TextRenderer {
             TextDirection::Ltr,
             TextAlign::Start,
         )
+    }
+
+    /// Whether the paragraph's base direction is right-to-left. Always false
+    /// in the core build where bidi stays dormant.
+    pub fn paragraph_is_rtl(&self, text: &str, direction: TextDirection) -> bool {
+        #[cfg(feature = "rtl")]
+        {
+            ParagraphBidiInfo::new(text, direction.bidi_level())
+                .paragraph_level
+                .is_rtl()
+        }
+        #[cfg(not(feature = "rtl"))]
+        {
+            let _ = (text, direction);
+            false
+        }
+    }
+
+    /// Caret position (x, buffer px) at the logical end of `text` in a box
+    /// `[box_x, box_right]` aligned with `align`. Under `rtl` the paragraph's
+    /// base direction decides which edge is the logical end, so an ASCII
+    /// string in RTL chrome gets the caret at the box's right edge while an
+    /// Arabic paragraph gets it at the left edge of its run.
+    pub fn caret_x(
+        &self,
+        text: &str,
+        direction: TextDirection,
+        align: TextAlign,
+        box_x: f32,
+        box_right: f32,
+    ) -> f32 {
+        let width = self.text_width_directional(text, direction);
+        let para_rtl = self.paragraph_is_rtl(text, direction);
+        match align {
+            TextAlign::Start => {
+                if para_rtl {
+                    box_x
+                } else {
+                    box_x + width
+                }
+            }
+            TextAlign::End => {
+                if para_rtl {
+                    box_right - width
+                } else {
+                    box_right
+                }
+            }
+            TextAlign::Center => {
+                let left = box_x + ((box_right - box_x) - width).max(0.0) / 2.0;
+                if para_rtl {
+                    left
+                } else {
+                    left + width
+                }
+            }
+        }
     }
 }
 
@@ -2030,5 +2098,81 @@ mod tests {
         );
         assert!(used > 0.0);
         assert!(painted(&pixmap));
+    }
+
+    #[test]
+    fn caret_x_follows_alignment_box_and_paragraph_direction() {
+        let font = load_font("JetBrainsMono Nerd Font").expect("embedded");
+        let renderer = TextRenderer::new(font, 20.0);
+        let width = renderer.text_width_directional("Hi", TextDirection::Auto);
+        assert!(width > 0.0);
+        let (box_x, box_right) = (10.0, 210.0);
+        // ASCII paragraph: logical end is the right edge of the run in Start.
+        assert_eq!(
+            renderer.caret_x(
+                "Hi",
+                TextDirection::Auto,
+                TextAlign::Start,
+                box_x,
+                box_right
+            ),
+            box_x + width
+        );
+        assert_eq!(
+            renderer.caret_x("Hi", TextDirection::Auto, TextAlign::End, box_x, box_right),
+            box_right
+        );
+        assert!(
+            (renderer.caret_x(
+                "Hi",
+                TextDirection::Auto,
+                TextAlign::Center,
+                box_x,
+                box_right
+            ) - (box_x + ((box_right - box_x) - width) / 2.0 + width))
+                .abs()
+                < 0.01
+        );
+        // Empty text aligns at the box edge chosen by alignment.
+        assert_eq!(
+            renderer.caret_x("", TextDirection::Auto, TextAlign::Start, box_x, box_right),
+            box_x
+        );
+        assert_eq!(
+            renderer.caret_x("", TextDirection::Auto, TextAlign::End, box_x, box_right),
+            box_right
+        );
+        assert_eq!(
+            renderer.caret_x("", TextDirection::Auto, TextAlign::Center, box_x, box_right),
+            110.0
+        );
+    }
+
+    #[cfg(feature = "rtl")]
+    #[test]
+    fn caret_x_uses_paragraph_base_direction_for_rtl_text() {
+        if !fixture_available() {
+            return;
+        }
+        let fonts = FontSet::load("JetBrainsMono Nerd Font", &[fixture_font_path()]).expect("load");
+        let renderer = TextRenderer::new_with_fonts(fonts, 20.0);
+        let text = "مرحبا";
+        assert!(renderer.paragraph_is_rtl(text, TextDirection::Auto));
+        assert!(!renderer.paragraph_is_rtl("ascii only", TextDirection::Auto));
+        let width = renderer.text_width_directional(text, TextDirection::Auto);
+        let (box_x, box_right) = (10.0, 210.0);
+        // RTL paragraph in an RTL-aligned (End) box: logical end is the
+        // left edge of the run, which End puts at box_right - width.
+        let end = renderer.caret_x(text, TextDirection::Auto, TextAlign::End, box_x, box_right);
+        assert!((end - (box_right - width)).abs() < 0.01, "end {end}");
+        // Start alignment: run begins at box_x, logical end stays box_x.
+        let start = renderer.caret_x(
+            text,
+            TextDirection::Auto,
+            TextAlign::Start,
+            box_x,
+            box_right,
+        );
+        assert!((start - box_x).abs() < 0.01, "start {start}");
     }
 }

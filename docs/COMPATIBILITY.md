@@ -193,6 +193,7 @@ Supported mappings (full table and selector order in [Themes](themes.md#supporte
 
 - Colors: window background, text/foreground (element-text/element/window), selected-row background/text, window border color, prompt/highlight, `@define-color` variables.
 - Style: font family/size, window padding, element padding + list spacing (derived row height), border width (numeric `border`), border radius, `lines`, `width`, `height`.
+- Direction: `direction` and `text-align` on `window`/`*` map to the layout direction and text alignment keys (same values as the config).
 - Selectors: `window`, `mainbox`, `inputbar`, `prompt`, `entry`, `listview`, `element`, `element-text`, `element selected`, `mode-switcher`, `textbox`, `icon-current-entry`, comma lists, and variants with `.`/trailing `normal`.
 
 Precedence:
@@ -206,6 +207,12 @@ The compiled cache lives at `$XDG_CACHE_HOME/foto/themes/<sha256>.bin` and is in
 Non-ASCII: comment parsing is UTF-8-safe; non-ASCII text in comments, font names, and `@import` paths is preserved. `//` and `/* */` markers inside quoted strings are not treated as comments.
 
 Unsupported properties (for example `background-image`, `modi`, `show-icons`, `columns`, `orientation`, `children`) are ignored with one warning per property; unsupported `@`-rules warn once and are skipped. `margin` and `cursor` are accepted without effect. `.rasi` support is a style-mapping subset, not a complete Rofi layout engine; see [Themes](themes.md#limitations).
+
+## Layout direction (RTL)
+
+The `[layout]` keys `direction = "auto"|"ltr"|"rtl"` and `text_align = "auto"|"left"|"right"|"center"` (or the KDL equivalents) control the chrome layout direction and per-string alignment. `auto` resolves to RTL when the locale language is RTL. The chrome is mirrored for RTL: header prompt/input, tabs, list rows, grid columns, preview panes, scrollbars, and menus; image content is never mirrored. Text uses per-string first-strong bidi with the resolved alignment, and grid arrow navigation follows visual left/right.
+
+There are no CLI flags for these settings. RTL shaping requires a build with the `rtl` feature (included in `full`). In a core build, startup fails with a clear error when the resolved direction is RTL, naming `layout.direction` and the `rtl` feature; set `direction = "ltr"` or rebuild with `--features rtl`. An explicit `text_align` is allowed with LTR chrome.
 
 ## Wallpaper backends
 

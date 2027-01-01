@@ -123,7 +123,10 @@ Mode switching is also disabled when `foto` is opened through `--dmenu`, `--imag
 | `anchor` | name or `0`–`8` | `"center"` | Placement on the output. See [Anchor values](#anchor-values). |
 | `margins` | table `{top,right,bottom,left}` | all `0` | Logical pixels from the output edges. Only edges that the anchor pins use their margin; axes without an anchor are centered by the compositor. |
 | `font` | string | `"JetBrainsMono Nerd Font"` | Font family. The default is an embedded JetBrains Mono Nerd Font subset (Latin text, punctuation, symbols, box drawing); other families load from system fonts with a generic monospace/sans-serif fallback. |
+| `font_fallback` | list of strings | `[]` | Extra fallback faces tried in order (family name, generic family, or font file path) for glyphs the primary font does not cover. Entries are trimmed; an empty entry is a configuration error. |
 | `font_size` | number (> 0) | `16` | Logical pixels. Rows are `font_size * 1.55` tall unless `row_height` is set. |
+| `direction` | `auto`, `ltr`, `rtl` | `auto` | Chrome layout direction. `auto` picks `rtl` when the locale language is right-to-left (read from `LC_ALL`, `LC_CTYPE`, `LC_MESSAGES`, then `LANG`; languages `ar`, `he`, `iw`, `fa`, `ur`, `ps`, `sd`, `ug`, `yi`, `dv`, `ckb`, `nqo`, `syr`). RTL requires a binary built with the `rtl` feature; in a core build, starting with RTL fails with an error naming the setting and feature. Images are never mirrored. |
+| `text_align` | `auto`, `left`, `right`, `center` | `auto` | Alignment of each text string inside its box. `auto` = start edge (left in LTR, right in RTL); `left`/`right` are geometric edges and are allowed with either direction. |
 | `row_height` | number (> 0) | unset | Row height in logical pixels; also used as the header height. |
 | `padding` | number ≥ 0 | `12` | Inner padding in logical pixels. |
 | `border_width` | number ≥ 0 | `1` | Window border width in logical pixels; `0` removes the border. |

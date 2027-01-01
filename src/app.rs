@@ -211,6 +211,9 @@ pub struct App {
     /// by keyboard zoom/pan actions (which carry no geometry).
     last_inspect_canvas: Rect,
     last_inspect_fit: (f32, f32),
+    /// Whether the chrome is mirrored right-to-left; drives visual grid
+    /// navigation.
+    chrome_rtl: bool,
 }
 
 fn name_cmp(entries: &[Entry], a: usize, b: usize) -> Ordering {
@@ -356,6 +359,7 @@ impl App {
             wallpaper_config: None,
             last_inspect_canvas: Rect::default(),
             last_inspect_fit: (0.0, 0.0),
+            chrome_rtl: false,
         };
         app.lowercase_keys = app.entries.iter().map(|e| e.text.to_lowercase()).collect();
         app.recompute();
@@ -752,6 +756,18 @@ impl App {
             self.grid_columns = columns;
             self.ensure_visible();
         }
+    }
+
+    /// Record the chrome direction resolved at startup. Drives visual
+    /// left/right movement in grid presets only; list and inspect navigation
+    /// are unaffected.
+    pub fn set_chrome_rtl(&mut self, rtl: bool) {
+        self.chrome_rtl = rtl;
+    }
+
+    /// Whether the chrome is mirrored right-to-left.
+    pub fn chrome_rtl(&self) -> bool {
+        self.chrome_rtl
     }
 
     pub fn selected_row(&self) -> Option<&Row> {
@@ -1316,15 +1332,11 @@ impl App {
             self.move_up();
             return;
         }
-        let Some(current) = self.selected else {
-            self.select_first();
-            return;
-        };
-        if current > 0 {
-            if let Some(pos) = self.first_selectable_row(current - 1, false) {
-                self.selected = Some(pos);
-                self.ensure_visible();
-            }
+        // In an RTL grid the next logical item is visually to the left.
+        if self.chrome_rtl {
+            self.move_grid_forward();
+        } else {
+            self.move_grid_backward();
         }
     }
 
@@ -1335,12 +1347,38 @@ impl App {
             self.move_down();
             return;
         }
+        // In an RTL grid the previous logical item is visually to the right.
+        if self.chrome_rtl {
+            self.move_grid_backward();
+        } else {
+            self.move_grid_forward();
+        }
+    }
+
+    /// Visual forward step in a grid: next selectable row in reading order,
+    /// skipping unselectable rows.
+    fn move_grid_forward(&mut self) {
         let Some(current) = self.selected else {
             self.select_first();
             return;
         };
         if current + 1 < self.rows.len() {
             if let Some(pos) = self.first_selectable_row(current + 1, true) {
+                self.selected = Some(pos);
+                self.ensure_visible();
+            }
+        }
+    }
+
+    /// Visual backward step in a grid: previous selectable row in reading
+    /// order, skipping unselectable rows.
+    fn move_grid_backward(&mut self) {
+        let Some(current) = self.selected else {
+            self.select_first();
+            return;
+        };
+        if current > 0 {
+            if let Some(pos) = self.first_selectable_row(current - 1, false) {
                 self.selected = Some(pos);
                 self.ensure_visible();
             }
@@ -3035,5 +3073,100 @@ mod tests {
         app.menu_dismiss();
         app.handle_action(KeyAction::InspectUp);
         assert_eq!(app.selected_entry().unwrap().text, "a.png");
+    }
+
+    #[test]
+    fn rtl_grid_visual_movement_flips_horizontal_axis_and_skips_unselectable() {
+        let mut entries: Vec<Entry> = (0..8)
+            .map(|i| media_entry(&format!("img{i:02}"), 1, None, false))
+            .collect();
+        entries[2].selectable = false;
+        let mut app = App::new(ModeId::Images, entries, Settings::default());
+        app.set_sort(Some(SortMode::Name));
+        app.set_grid_columns(3);
+        app.set_viewport_rows(6);
+        app.set_chrome_rtl(true);
+        assert_eq!(app.selected, Some(0));
+
+        // Visual left is the NEXT logical item in an RTL grid; row 2 is
+        // unselectable so the first move skips over it.
+        app.handle_action(KeyAction::Left);
+        assert_eq!(app.selected, Some(1));
+        app.handle_action(KeyAction::Left);
+        assert_eq!(
+            app.selected,
+            Some(3),
+            "visual left skips unselectable row 2"
+        );
+        app.handle_action(KeyAction::Left);
+        assert_eq!(app.selected, Some(4));
+        // Visual right is the PREVIOUS logical item (skipping row 2 again).
+        app.handle_action(KeyAction::Right);
+        assert_eq!(app.selected, Some(3));
+        app.handle_action(KeyAction::Right);
+        assert_eq!(
+            app.selected,
+            Some(1),
+            "visual right skips unselectable row 2"
+        );
+        // Vertical movement is unchanged (Down is next grid row).
+        app.handle_action(KeyAction::Down);
+        assert_eq!(app.selected, Some(4));
+        app.handle_action(KeyAction::Up);
+        assert_eq!(app.selected, Some(1));
+
+        // Home/End remain logical first/last row.
+        app.handle_action(KeyAction::Home);
+        assert_eq!(app.selected, Some(0));
+        app.handle_action(KeyAction::End);
+        assert_eq!(app.selected, Some(7));
+        app.handle_action(KeyAction::Home);
+        assert_eq!(app.selected, Some(0));
+    }
+
+    #[test]
+    fn rtl_chrome_leaves_list_and_inspect_pan_navigation_unchanged() {
+        // List presets: Left/Up previous, Right/Down next regardless of RTL.
+        let mut list = dmenu_app(&["a", "b", "c"]);
+        list.set_chrome_rtl(true);
+        assert_eq!(list.selected, Some(0));
+        list.handle_action(KeyAction::Right);
+        assert_eq!(list.selected, Some(1));
+        list.handle_action(KeyAction::Down);
+        assert_eq!(list.selected, Some(2));
+        list.handle_action(KeyAction::Left);
+        assert_eq!(list.selected, Some(1));
+        list.handle_action(KeyAction::Up);
+        assert_eq!(list.selected, Some(0));
+
+        // Inspect pan keys keep their screen-visual meaning under RTL chrome:
+        // InspectPanRight moves the image right (positive pan x) as in LTR.
+        let entries = vec![
+            media_entry("a.png", 10, Some(1), false),
+            media_entry("b.png", 20, Some(2), false),
+        ];
+        let mut app = menu_app_from(entries);
+        app.set_chrome_rtl(true);
+        app.handle_action(KeyAction::Inspect);
+        let canvas = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        let fit = (400.0, 300.0);
+        app.set_inspect_geometry(canvas, fit);
+        app.inspect_wheel(4.0, (400.0, 300.0), canvas, fit);
+        let before = app.inspect_pan();
+        app.handle_action(KeyAction::InspectPanRight);
+        let after = app.inspect_pan();
+        assert!(
+            after.0 > before.0,
+            "pan-right must move the image right in RTL chrome too"
+        );
+        let before_y = app.inspect_pan().1;
+        app.handle_action(KeyAction::InspectPanDown);
+        assert!(app.inspect_pan().1 > before_y);
+    }
+
+    fn menu_app_from(entries: Vec<Entry>) -> App {
+        let mut app = App::new(ModeId::Images, entries, Settings::default());
+        app.set_sort(Some(SortMode::Name));
+        app
     }
 }

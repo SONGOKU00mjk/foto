@@ -29,7 +29,15 @@ layout {
     anchor "center"
     preset "list"
     font "JetBrainsMono Nerd Font"
+    // Extra fallback faces tried in order for glyphs the primary font lacks.
+    // Each entry is a family name, generic family, or font file path.
+    font_fallback []
     font_size 16.0
+    // "auto" (RTL when the locale language is RTL), "ltr", or "rtl".
+    // RTL requires a build with the "rtl" feature.
+    direction "auto"
+    // "auto" (start edge; end in RTL), "left", "right", or "center".
+    text_align "auto"
     padding 12.0
     border_width 1.0
     border_radius 8.0

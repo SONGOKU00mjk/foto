@@ -1,7 +1,7 @@
 //! Rofi `.rasi` theme parsing and compiled binary cache (M4).
 
 use crate::binio::{Decoder, Encoder};
-use crate::config::{Color, Dimension};
+use crate::config::{Color, Dimension, DirectionMode, TextAlignMode};
 use crate::util::{self, MAX_TEXT_BYTES};
 use crate::xdg;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-const CACHE_MAGIC: &[u8] = b"FOTORASI1";
+const CACHE_MAGIC: &[u8] = b"FOTORASI2";
 const MAX_IMPORT_DEPTH: usize = 8;
 /// Maximum number of `@import` / `@theme` files pulled into one theme load.
 const MAX_IMPORTS: usize = 32;
@@ -38,6 +38,8 @@ pub struct RasiTheme {
     pub row_height: Option<f32>,
     pub spacing: Option<f32>,
     pub element_padding: Option<f32>,
+    pub direction: Option<DirectionMode>,
+    pub text_align: Option<TextAlignMode>,
 }
 
 #[derive(Debug, Clone)]
@@ -899,6 +901,18 @@ fn parse_theme(content: &str, warnings: &mut Vec<String>) -> RasiTheme {
             theme.height = Some(height);
         }
     }
+    if let Some(value) = prop_for(&rules, &["window", "*"], &["direction"]) {
+        match DirectionMode::parse(&resolve_vars(&value, &vars)) {
+            Ok(direction) => theme.direction = Some(direction),
+            Err(err) => warnings.push(format!("theme direction '{value}': {err}")),
+        }
+    }
+    if let Some(value) = prop_for(&rules, &["window", "*"], &["text-align"]) {
+        match TextAlignMode::parse(&resolve_vars(&value, &vars)) {
+            Ok(align) => theme.text_align = Some(align),
+            Err(err) => warnings.push(format!("theme text-align '{value}': {err}")),
+        }
+    }
 
     // Row height from element padding + list spacing when the theme sets them.
     if theme.element_padding.is_some() || theme.spacing.is_some() {
@@ -930,6 +944,8 @@ fn parse_theme(content: &str, warnings: &mut Vec<String>) -> RasiTheme {
         "lines",
         "highlight",
         "cursor",
+        "direction",
+        "text-align",
     ];
     let mut warned: BTreeSet<String> = BTreeSet::new();
     for rule in &rules {
@@ -1083,6 +1099,46 @@ fn decode_opt_dimension(dec: &mut Decoder) -> Result<Option<Dimension>, &'static
     }
 }
 
+fn encode_opt_direction(enc: &mut Encoder, value: Option<DirectionMode>) {
+    enc.u8(match value {
+        None => 0,
+        Some(DirectionMode::Auto) => 1,
+        Some(DirectionMode::Ltr) => 2,
+        Some(DirectionMode::Rtl) => 3,
+    });
+}
+
+fn decode_opt_direction(dec: &mut Decoder) -> Result<Option<DirectionMode>, &'static str> {
+    match dec.u8()? {
+        0 => Ok(None),
+        1 => Ok(Some(DirectionMode::Auto)),
+        2 => Ok(Some(DirectionMode::Ltr)),
+        3 => Ok(Some(DirectionMode::Rtl)),
+        _ => Err("invalid optional direction"),
+    }
+}
+
+fn encode_opt_text_align(enc: &mut Encoder, value: Option<TextAlignMode>) {
+    enc.u8(match value {
+        None => 0,
+        Some(TextAlignMode::Auto) => 1,
+        Some(TextAlignMode::Left) => 2,
+        Some(TextAlignMode::Right) => 3,
+        Some(TextAlignMode::Center) => 4,
+    });
+}
+
+fn decode_opt_text_align(dec: &mut Decoder) -> Result<Option<TextAlignMode>, &'static str> {
+    match dec.u8()? {
+        0 => Ok(None),
+        1 => Ok(Some(TextAlignMode::Auto)),
+        2 => Ok(Some(TextAlignMode::Left)),
+        3 => Ok(Some(TextAlignMode::Right)),
+        4 => Ok(Some(TextAlignMode::Center)),
+        _ => Err("invalid optional text-align"),
+    }
+}
+
 fn encode_cache(path: &Path, sources: &[SourceFp], theme: &RasiTheme) -> Vec<u8> {
     let mut enc = Encoder::new();
     enc.bytes(CACHE_MAGIC);
@@ -1125,6 +1181,8 @@ fn encode_cache(path: &Path, sources: &[SourceFp], theme: &RasiTheme) -> Vec<u8>
     encode_opt_f32(&mut enc, theme.row_height);
     encode_opt_f32(&mut enc, theme.spacing);
     encode_opt_f32(&mut enc, theme.element_padding);
+    encode_opt_direction(&mut enc, theme.direction);
+    encode_opt_text_align(&mut enc, theme.text_align);
     enc.into_vec()
 }
 
@@ -1187,6 +1245,8 @@ fn decode_cache(data: &[u8]) -> Result<(PathBuf, Vec<SourceFp>, RasiTheme), &'st
         row_height: decode_opt_f32(&mut dec)?,
         spacing: decode_opt_f32(&mut dec)?,
         element_padding: decode_opt_f32(&mut dec)?,
+        direction: decode_opt_direction(&mut dec)?,
+        text_align: decode_opt_text_align(&mut dec)?,
     };
     Ok((path, sources, theme))
 }
@@ -1805,6 +1865,81 @@ mod tests {
             Some(Color::parse("#0a0b0c").unwrap())
         );
         let _ = fs::remove_file(&outside);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rasi_direction_and_text_align_map_and_cache() {
+        let dir = temp_dir("direction");
+        let path = dir.join("rtl.rasi");
+        fs::write(
+            &path,
+            "window { direction: rtl; text-align: right; background-color: #101010; }\n",
+        )
+        .unwrap();
+        let cache = dir.join("cache");
+        let loaded = load_theme_with_cache_dir(&path, &cache).unwrap();
+        assert!(loaded.parsed && !loaded.cache_hit);
+        assert_eq!(
+            loaded.theme.direction,
+            Some(crate::config::DirectionMode::Rtl)
+        );
+        assert_eq!(
+            loaded.theme.text_align,
+            Some(crate::config::TextAlignMode::Right)
+        );
+        assert!(
+            loaded.theme.warnings.is_empty(),
+            "{:?}",
+            loaded.theme.warnings
+        );
+
+        // Cached round trip preserves both values.
+        let second = load_theme_with_cache_dir(&path, &cache).unwrap();
+        assert!(second.cache_hit && !second.parsed);
+        assert_eq!(
+            second.theme.direction,
+            Some(crate::config::DirectionMode::Rtl)
+        );
+        assert_eq!(
+            second.theme.text_align,
+            Some(crate::config::TextAlignMode::Right)
+        );
+
+        // apply_rasi_theme writes both into the base layout.
+        let mut cfg = crate::config::Config::defaults();
+        cfg.apply_rasi_theme(&loaded.theme).unwrap();
+        let layout = cfg.layout_for("dmenu").unwrap();
+        assert_eq!(layout.direction, crate::config::DirectionMode::Rtl);
+        assert_eq!(layout.text_align, crate::config::TextAlignMode::Right);
+
+        // Invalid values warn and leave the fields unset (no panic).
+        let bad = dir.join("bad.rasi");
+        fs::write(
+            &bad,
+            "window { direction: sideways; text-align: justify; }\n",
+        )
+        .unwrap();
+        let bad_loaded = load_theme_with_cache_dir(&bad, &cache).unwrap();
+        assert_eq!(bad_loaded.theme.direction, None);
+        assert_eq!(bad_loaded.theme.text_align, None);
+        assert!(bad_loaded
+            .theme
+            .warnings
+            .iter()
+            .any(|w| w.contains("direction")));
+        assert!(bad_loaded
+            .theme
+            .warnings
+            .iter()
+            .any(|w| w.contains("text-align")));
+
+        // The old cache magic is rejected so stale entries are reparsed.
+        let mut stale = encode_cache(&path, &[], &loaded.theme);
+        stale[..CACHE_MAGIC.len()].copy_from_slice(b"FOTORASI1");
+        assert!(decode_cache(&stale).is_err());
+        let good = encode_cache(&path, &[], &loaded.theme);
+        assert!(decode_cache(&good).unwrap().2.direction.is_some());
         let _ = fs::remove_dir_all(&dir);
     }
 }
