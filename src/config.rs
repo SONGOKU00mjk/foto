@@ -654,6 +654,36 @@ impl Default for MouseConfig {
     }
 }
 
+/// Raw `[history]` section from the config file.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct HistoryFile {
+    pub enabled: Option<bool>,
+    pub recents: Option<bool>,
+    pub max_entries: Option<u32>,
+}
+
+/// Resolved input history settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HistoryConfig {
+    /// Enable input history recording and the `history` mode.
+    pub enabled: bool,
+    /// Show matching recent entries pinned in non-dmenu modes on an empty query.
+    pub recents: bool,
+    /// Maximum number of stored entries (clamped to 10..=1000).
+    pub max_entries: usize,
+}
+
+impl Default for HistoryConfig {
+    fn default() -> Self {
+        HistoryConfig {
+            enabled: true,
+            recents: false,
+            max_entries: 100,
+        }
+    }
+}
+
 /// Resolved image-browser settings.
 #[derive(Debug, Clone)]
 pub struct ImagesConfig {
@@ -756,6 +786,7 @@ pub struct ConfigFile {
     pub matching: MatchingFile,
     pub images: ImagesFile,
     pub mouse: MouseFile,
+    pub history: HistoryFile,
     pub wallpaper: WallpaperFile,
     pub combi: CombiFile,
     pub script: ScriptFile,
@@ -1030,6 +1061,7 @@ pub struct Config {
     pub colors: Colors,
     pub images: ImagesConfig,
     pub mouse: MouseConfig,
+    pub history: HistoryConfig,
     pub wallpaper: WallpaperConfig,
     /// Configured mode order for Tab/Shift+Tab switching.
     pub mode_order: Vec<ModeId>,
@@ -1081,6 +1113,7 @@ impl Config {
         let case_mode = file.matching.case.unwrap_or_default();
         let images = Self::resolve_images(&file.images)?;
         let mouse = Self::resolve_mouse(&file.mouse);
+        let history = Self::resolve_history(&file.history);
         let wallpaper = Self::resolve_wallpaper(&file.wallpaper)?;
         let combi = Self::resolve_combi(&file.combi)?;
         let script = Self::resolve_script(&file.script)?;
@@ -1097,6 +1130,9 @@ impl Config {
                 ModeId::Combi,
             ],
         };
+        if file.general.modes.is_none() && history.enabled {
+            mode_order.push(ModeId::History);
+        }
         if file.general.modes.is_none() && script.command.is_some() {
             mode_order.push(ModeId::Script);
         }
@@ -1145,6 +1181,7 @@ impl Config {
             colors,
             images,
             mouse,
+            history,
             wallpaper,
             mode_order,
             mode_switcher,
@@ -1238,6 +1275,25 @@ impl Config {
                 .wheel_grid_rows
                 .unwrap_or(defaults.wheel_grid_rows)
                 .clamp(1, 50),
+        }
+    }
+
+    /// Resolve `[history]` settings. `max_entries` is clamped to 10..=1000;
+    /// zero and absent both mean the package default of 100.
+    fn resolve_history(file: &HistoryFile) -> HistoryConfig {
+        let defaults = HistoryConfig::default();
+        let max_entries = match file.max_entries {
+            Some(0) => defaults.max_entries,
+            Some(value) => (value as usize).clamp(
+                crate::history::MIN_MAX_ENTRIES,
+                crate::history::MAX_MAX_ENTRIES,
+            ),
+            None => defaults.max_entries,
+        };
+        HistoryConfig {
+            enabled: file.enabled.unwrap_or(defaults.enabled),
+            recents: file.recents.unwrap_or(defaults.recents),
+            max_entries,
         }
     }
 
@@ -1424,7 +1480,7 @@ impl Config {
         }
         ModeId::parse(&cleaned.to_ascii_lowercase()).ok_or_else(|| {
             format!(
-                "{field}: unknown mode '{cleaned}' (expected drun, run, dmenu, images, filebrowser, wallpaper, window, ssh, combi, script)"
+                "{field}: unknown mode '{cleaned}' (expected drun, run, dmenu, images, filebrowser, wallpaper, window, ssh, combi, script, history)"
             )
         })
     }
@@ -1454,7 +1510,11 @@ impl Config {
             for mode in &parsed {
                 if matches!(
                     mode,
-                    ModeId::Combi | ModeId::Dmenu | ModeId::Script | ModeId::Window
+                    ModeId::Combi
+                        | ModeId::Dmenu
+                        | ModeId::Script
+                        | ModeId::Window
+                        | ModeId::History
                 ) {
                     return Err(format!("combi.modes cannot include '{}'", mode.as_str()));
                 }
@@ -2308,5 +2368,83 @@ mod tests {
         // Mode override validation names the mode.
         let err = Config::from_file_str("[modes.drun]\nfont_fallback = [\"\"]").unwrap_err();
         assert!(err.contains("modes.drun"), "{err}");
+    }
+
+    #[test]
+    fn history_section_parses_clamps_and_controls_mode_order() {
+        // Defaults hold when the section is absent.
+        let cfg = Config::defaults();
+        assert_eq!(cfg.history, HistoryConfig::default());
+        assert!(cfg.history.enabled);
+        assert!(!cfg.history.recents);
+        assert_eq!(cfg.history.max_entries, 100);
+        // Default Tab cycle appends History before Script once configured.
+        let cfg = Config::from_file_str("[script]\ncommand = \"echo hi\"\n").unwrap();
+        assert_eq!(
+            cfg.mode_order,
+            vec![
+                ModeId::Drun,
+                ModeId::Run,
+                ModeId::Images,
+                ModeId::Filebrowser,
+                ModeId::Window,
+                ModeId::Ssh,
+                ModeId::Combi,
+                ModeId::History,
+                ModeId::Script,
+            ]
+        );
+        // Disabling history removes it from the default cycle.
+        let cfg = Config::from_file_str("[history]\nenabled = false\n").unwrap();
+        assert!(!cfg.history.enabled);
+        assert!(!cfg.mode_order.contains(&ModeId::History));
+
+        let cfg = Config::from_file_str(
+            "[general]\nmodes = [\"history\", \"drun\"]\n[history]\nrecents = true\nmax_entries = 250\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.mode_order, vec![ModeId::History, ModeId::Drun]);
+        assert_eq!(
+            cfg.history,
+            HistoryConfig {
+                enabled: true,
+                recents: true,
+                max_entries: 250,
+            }
+        );
+        // Clamp low and high; 0 falls back to the default.
+        let low = Config::from_file_str("[history]\nmax_entries = 1\n").unwrap();
+        assert_eq!(low.history.max_entries, 10);
+        let high = Config::from_file_str("[history]\nmax_entries = 5000\n").unwrap();
+        assert_eq!(high.history.max_entries, 1000);
+        let zero = Config::from_file_str("[history]\nmax_entries = 0\n").unwrap();
+        assert_eq!(zero.history.max_entries, 100);
+
+        assert_eq!(
+            Config::from_file_str("[general]\ndefault_mode = \"history\"")
+                .unwrap()
+                .default_mode,
+            ModeId::History
+        );
+        let err = Config::from_file_str("[combi]\nmodes = [\"history\"]").unwrap_err();
+        assert_eq!(err, "combi.modes cannot include 'history'");
+        // The copy action is bindable and replaces the ctrl+c default.
+        let cfg = Config::from_file_str("[keybindings]\ncopy = [\"ctrl+shift+c\"]\n").unwrap();
+        assert_eq!(
+            cfg.keymap
+                .action_for(&Chord::parse("ctrl+shift+c").unwrap()),
+            Some(Action::Copy)
+        );
+        assert_eq!(
+            cfg.keymap.action_for(&Chord::parse("ctrl+c").unwrap()),
+            None
+        );
+    }
+
+    #[test]
+    fn history_section_rejects_bad_types() {
+        assert!(Config::from_file_str("[history]\nenabled = \"yes\"").is_err());
+        assert!(Config::from_file_str("[history]\nrecents = 1").is_err());
+        assert!(Config::from_file_str("[history]\nmax_entries = -5").is_err());
     }
 }

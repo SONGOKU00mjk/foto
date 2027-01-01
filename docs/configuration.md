@@ -15,7 +15,7 @@ Without `--config`, `foto` looks in `$XDG_CONFIG_HOME/foto` (usually `~/.config/
 Config values are validated while loading. Invalid values are reported with the section/key name, for example:
 
 ```text
-foto: /home/me/.config/foto/config.toml: general.default_mode: unknown mode 'launcher' (expected drun, run, dmenu, images, filebrowser, wallpaper, window, ssh, combi, script)
+foto: /home/me/.config/foto/config.toml: general.default_mode: unknown mode 'launcher' (expected drun, run, dmenu, images, filebrowser, wallpaper, window, ssh, combi, script, history)
 ```
 
 Unrecognized keys are ignored. `--version` and `--help` do not load the config.
@@ -104,9 +104,9 @@ Other modes keep the `[layout]` defaults (`list`, `50%`, height derived from `li
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `default_mode` | mode name | `"drun"` | Mode opened when no mode is requested. Accepts `drun`, `run`, `dmenu`, `images`, `filebrowser`, `wallpaper`, `window`, `ssh`, `combi`, `script`. `"wallpaper"` is an alias for `"images"` (entries apply wallpapers). This does **not** make a single file apply directly; it only selects the mode. |
+| `default_mode` | mode name | `"drun"` | Mode opened when no mode is requested. Accepts `drun`, `run`, `dmenu`, `images`, `filebrowser`, `wallpaper`, `window`, `ssh`, `combi`, `script`, `history`. `"wallpaper"` is an alias for `"images"` (entries apply wallpapers). This does **not** make a single file apply directly; it only selects the mode. |
 | `terminal` | string | `$TERMINAL`, else `"foot"` | Terminal command used for terminal launches (desktop entries with `Terminal=true`, SSH hosts, and `accept-terminal`). Split like a command line, so `terminal = "foot --hold"` is valid. Launches use `TERMINAL -e program args`. |
-| `modes` | list of mode names | `drun, run, images, filebrowser, window, ssh, combi` (`script` added when configured) | Order for `Tab` / `Shift+Tab`. `[]` disables mode switching. `dmenu` never participates in the cycle. If the initial mode is not listed, it is inserted. |
+| `modes` | list of mode names | `drun, run, images, filebrowser, window, ssh, combi, history` (`script` added when configured; `history` only while enabled) | Order for `Tab` / `Shift+Tab`. `[]` disables mode switching. `dmenu` never participates in the cycle. If the initial mode is not listed, it is inserted. |
 | `mode_switcher` | bool | `false` | Draw the optional mode-switcher strip in the header when more than one mode is available. |
 | `theme_rasi` | path | unset | Rofi `.rasi` file or Rofi `config.rasi`; `~` is expanded. Requires a `rasi` build (included in `full`). `--theme` overrides it. See [Themes](themes.md). |
 
@@ -243,7 +243,7 @@ Placeholders for `command` and `[custom]` commands: `{path}` (canonical path; sh
 
 | Key | Type | Default | Description |
 | --- | --- | --- | --- |
-| `modes` | list of mode names | `["drun", "run", "images"]` | Modes searched together. Cannot include `combi`, `dmenu`, `script`, or `window`; must not be empty. `wallpaper` is accepted as an alias for `images`. |
+| `modes` | list of mode names | `["drun", "run", "images"]` | Modes searched together. Cannot include `combi`, `dmenu`, `script`, `window`, or `history`; must not be empty. `wallpaper` is accepted as an alias for `images`. |
 | `badges` | bool | `true` | Prefix each result with its source mode badge. |
 
 Each combi entry keeps its original action: a run entry launches in a terminal on `accept-terminal`, an image applies a wallpaper, a directory from a filebrowser combi entry switches to `filebrowser` at that directory. Tab switching caches each mode's state.
@@ -267,9 +267,41 @@ Keys `custom-1` through `custom-19` map action slots to command templates (strin
 
 See [Custom actions](scripting.md#custom-actions).
 
+## `[history]`
+
+Input history records the text you accepted so it can be reused. Every successful accept
+records the same text that the `copy` action puts on the clipboard, one entry per output
+line, most recent first, deduplicated by exact text. Empty lines and password input
+(`--password`) are never recorded. Entries store the text, the mode that produced them,
+the last-used time, and a use count.
+
+| Key | Type | Default | Description |
+| --- | --- | --- | --- |
+| `enabled` | bool | `true` | Record history and expose the `history` mode. `false` stops recording and removes `history` from the Tab cycle; `--show history` / `default_mode = "history"` then fail with a clear error. |
+| `recents` | bool | `false` | Show matching recent entries pinned at the top of the list when a non-dmenu mode opens with an empty query. Only entries recorded from the same mode match; typing searches the full list normally. |
+| `max_entries` | integer | `100` | Maximum stored entries, clamped to 10–1000; `0` restores the default. |
+
+`history` is a regular mode: select it with `--show history`, `default_mode = "history"`, or
+`Tab`. It lists stored entries most recent first and `Enter` prints the selected text (with
+the same `--index` / `--accept-nth` behavior as `dmenu`). `--dmenu` and `history` cannot be
+combined, and `history` cannot be listed in `[combi] modes`. `[history] recents` applies to
+`drun`, `run`, `ssh`, `images`, `filebrowser`, `combi`, and `window`; it does not apply to
+`dmenu`, `history` itself, or `script`.
+
+History is stored at `$XDG_STATE_HOME/foto/history.bin` (default
+`~/.local/state/foto/history.bin`). Writes are atomic and private to the user; a corrupt,
+truncated, or oversized file is ignored safely and treated as empty.
+
+```toml
+[history]
+enabled = true
+recents = true
+max_entries = 200
+```
+
 ## `[modes.<name>]`
 
-Each profile accepts the same keys as `[layout]`. Per-mode overrides are layered on top of the global layout and a loaded Rofi theme. Mode names are `drun`, `run`, `dmenu`, `images`, `filebrowser`, `window`, `ssh`, `combi`, and `script`. Because `wallpaper` is an alias that resolves to the `images` mode, configure the image browser with `[modes.images]`; a `[modes.wallpaper]` block would not be selected.
+Each profile accepts the same keys as `[layout]`. Per-mode overrides are layered on top of the global layout and a loaded Rofi theme. Mode names are `drun`, `run`, `dmenu`, `images`, `filebrowser`, `window`, `ssh`, `combi`, `script`, and `history`. Because `wallpaper` is an alias that resolves to the `images` mode, configure the image browser with `[modes.images]`; a `[modes.wallpaper]` block would not be selected.
 
 ```toml
 [modes.images]
@@ -323,6 +355,7 @@ Chords are case-insensitive. Modifiers: `ctrl` (also `control`, `ctl`), `shift`,
 | Accept | `accept` (`confirm`) | `Enter` | Launch an application/executable, open a directory, apply a wallpaper, activate a window, or print the selected dmenu/script row. |
 | Cancel | `cancel` (`close`) | `Escape` | Leave inspect if open; otherwise close. A cancelled dmenu exits with status 1; other modes exit 0. |
 | Accept terminal | `accept-terminal` | `shift+Enter` | In multi-select, toggle a mark and advance. For `run` entries and run entries in `combi`, launch in `$TERMINAL`. In `script` mode, act like Accept (including the custom-input callback). Otherwise act like Accept. |
+| Copy | `copy` | `ctrl+c` | Copy the current selection payload to the Wayland clipboard and show a short status toast in the header; the window stays open. Works in list, grid, and inspect. Payload: the formatted selection (`dmenu`/`history`/`script` rows, including `--index` and `--accept-nth`), the command line for `drun`/`run`/`combi` command entries, the host for `ssh`, the bare path for browsers (multi-select: one path per line), or the window title for `window`. On a compositor without data-control protocols the toast reports `clipboard not supported by compositor`. |
 | Mode next | `mode-next` | `Tab`, `ctrl+Tab` | Switch to the next configured mode (when switching is available). |
 | Mode previous | `mode-prev` | `shift+Tab`, `ctrl+shift+Tab` | Switch to the previous configured mode. |
 | Inspect | `inspect` | `Space` | Toggle fullscreen inspect for an image in `images`/`filebrowser`. Outside browser modes, Space types a space. |
@@ -356,6 +389,7 @@ Favorites only jump in the two browser modes. In `drun`, `run`, `ssh`, `window`,
 | `$XDG_CACHE_HOME/foto/thumbs/` | Persistent thumbnail cache (LRU eviction and TTL pruning). |
 | `$XDG_CACHE_HOME/foto/themes/` | Compiled Rofi theme cache (`<sha256>.bin`). |
 | `$XDG_STATE_HOME/foto/frecency.bin` | Launch counts and recency used to rank `drun` entries. |
+| `$XDG_STATE_HOME/foto/history.bin` | Input history: accepted text per mode, MRU first (see `[history]`). Corrupt files are ignored safely. |
 | `$XDG_STATE_HOME/foto/hyprpaper-wallpaper` | Last wallpaper applied through `hyprpaper` `compat` mode, used to unload the previous image. |
 | `~/.ssh/config`, `~/.ssh/known_hosts` | Host list for `ssh` mode. |
 | `$XDG_DATA_HOME/applications`, `$XDG_DATA_DIRS/applications` | Application directories scanned by `drun` (higher-priority directories shadow lower ones by desktop ID). |
@@ -442,7 +476,8 @@ Then `foto` opens the image browser, while `foto wallpaper /path/to/file.png` st
 
 - Unknown action names in `[keybindings]` and invalid chords fail at load time with the key name.
 - Unknown modes in `default_mode`, `general.modes`, and `combi.modes` fail with the accepted list.
-- `combi.modes` cannot contain `combi`, `dmenu`, `script`, or `window`.
+- `combi.modes` cannot contain `combi`, `dmenu`, `script`, `window`, or `history`. Selecting `history` while `[history] enabled = false` fails with a clear error.
+- `[history] max_entries` is clamped to 10–1000 (0 restores 100); `enabled` and `recents` must be booleans.
 - `images.columns` must be 1–16, `max_depth` ≤ 64, `cache_ttl_days` ≥ 1, `bucket` 64–4096, `preview_bucket` 64–8192.
 - `wallpaper.color` must be 6 or 8 hex digits; `wallpaper.mode` must be `fill`, `fit`, `stretch`, `center`, or `tile`; `wait_ms` ≤ 5000; `transition_fps` 1–240; `transition_step` ≤ 255; `transition_duration` in (0, 60].
 - `background_opacity` must be between 0 and 1; dimensions must be positive; `lines` at least 1.

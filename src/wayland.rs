@@ -190,6 +190,21 @@ pub struct Runtime {
     /// Opaque state from the script's `data` header, exported to every
     /// subsequent invocation as ROFI_DATA/FOTO_DATA.
     script_data: Option<String>,
+    /// Clipboard selection-owner helper process (latest copy wins).
+    clipboard: crate::clipboard::Clipboard,
+    /// Optimistic toast correction window while the helper starts up.
+    clipboard_grace: Option<ClipboardGrace>,
+    /// Deadline after which the transient status toast expires.
+    status_until: Option<Instant>,
+    /// Registry flags: the compositor advertises a data-control manager.
+    ext_data_control: bool,
+    wlr_data_control: bool,
+}
+
+/// Pending fast-failure check for a freshly spawned clipboard helper.
+#[derive(Debug, Clone, Copy)]
+struct ClipboardGrace {
+    deadline: Instant,
 }
 
 impl Runtime {
@@ -272,6 +287,11 @@ impl Runtime {
             script_kind: None,
             script_last_info: None,
             script_data: None,
+            clipboard: crate::clipboard::Clipboard::new(),
+            clipboard_grace: None,
+            status_until: None,
+            ext_data_control: false,
+            wlr_data_control: false,
         })
     }
 
@@ -345,6 +365,10 @@ impl Runtime {
                     registry.bind(name, version.min(1), qh, ());
                 self.ext_toplevel_list = Some(list);
             }
+            // Clipboard helpers are spawned per copy (--clipboard-owner); the
+            // window only needs to know whether a data-control protocol exists.
+            "ext_data_control_manager_v1" => self.ext_data_control = true,
+            "zwlr_data_control_manager_v1" => self.wlr_data_control = true,
             _ => {}
         }
     }
@@ -713,6 +737,7 @@ impl Runtime {
     }
 
     fn apply_input(&mut self, input: &KeyInput) -> bool {
+        self.app.clear_status();
         if let Some(chord) = input.chord {
             if let Some(action) = self.app.keymap.action_for(&chord) {
                 // While the inspect context menu is open every bound action
@@ -724,6 +749,12 @@ impl Runtime {
                     return true;
                 }
                 match action {
+                    // Copy never closes the window and works in every mode and
+                    // in inspect, including while the context menu is open.
+                    KeyAction::Copy => {
+                        self.copy_current();
+                        return true;
+                    }
                     // Inspect-only actions (h/j/k/l/t by default) fall through
                     // to ordinary text input when the inspect view is inactive.
                     action if action.is_inspect_only() && !self.app.inspect_active() => {}
@@ -1205,9 +1236,7 @@ impl Runtime {
     fn execute_in_place(&mut self, action: InPlaceAction) {
         match action {
             InPlaceAction::CopyPath(path) => {
-                if let Err(err) = self.app.copy_text(&path.to_string_lossy()) {
-                    eprintln!("foto: {err}");
-                }
+                self.copy_text_to_clipboard(&path.to_string_lossy(), "Copied path");
             }
             InPlaceAction::Open(path) => {
                 let tokens = ["xdg-open".to_string(), path.to_string_lossy().to_string()];
@@ -1264,6 +1293,88 @@ impl Runtime {
         };
         device.set_shape(serial, shape);
         let _ = self.conn.flush();
+    }
+
+    /// Whether the compositor advertised a data-control manager (detected
+    /// cheaply from registry globals; the helper re-checks at bind time).
+    fn clipboard_supported(&self) -> bool {
+        self.ext_data_control || self.wlr_data_control
+    }
+
+    /// Show `text` as the header toast for STATUS_TOAST_MS and request a redraw.
+    fn set_status_toast(&mut self, text: impl Into<String>) {
+        self.app.set_status(text);
+        self.status_until =
+            Some(Instant::now() + Duration::from_millis(crate::clipboard::STATUS_TOAST_MS));
+        self.dirty = true;
+    }
+
+    /// Spawn the clipboard helper with `text` and show `toast` optimistically;
+    /// a nonzero helper exit is reported within GRACE_MS by `tick`.
+    fn start_clipboard_copy(&mut self, text: &str, toast: &str) -> Result<(), String> {
+        self.clipboard.copy(text)?;
+        self.set_status_toast(toast);
+        self.clipboard_grace = Some(ClipboardGrace {
+            deadline: Instant::now() + Duration::from_millis(crate::clipboard::GRACE_MS),
+        });
+        Ok(())
+    }
+
+    /// Copy the current selection (Ctrl+C). Never closes the window or changes
+    /// the selection; sets the header toast and leaves the helper owning the
+    /// selection after foto exits.
+    fn copy_current(&mut self) {
+        let title = self.selected_window_title();
+        match crate::clipboard::payload_for(&self.app, title.as_deref()) {
+            Err(crate::clipboard::CopyProblem::NothingToCopy) => {
+                self.set_status_toast("Nothing to copy");
+            }
+            Err(crate::clipboard::CopyProblem::TooLarge) => {
+                self.set_status_toast("clipboard payload too large");
+            }
+            Ok(payload) => {
+                if !self.clipboard_supported() {
+                    self.set_status_toast("clipboard not supported by compositor");
+                    return;
+                }
+                let toast = crate::clipboard::toast_success(payload.kind, payload.count);
+                if let Err(msg) = self.start_clipboard_copy(&payload.text, &toast) {
+                    self.set_status_toast(format!("clipboard failed: {msg}"));
+                }
+            }
+        }
+    }
+
+    /// Clipboard helper for in-place menu actions such as `Copy path`.
+    fn copy_text_to_clipboard(&mut self, text: &str, toast: &str) {
+        if !self.clipboard_supported() {
+            self.set_status_toast("clipboard not supported by compositor");
+            return;
+        }
+        if let Err(msg) = self.start_clipboard_copy(text, toast) {
+            self.set_status_toast(format!("clipboard failed: {msg}"));
+        }
+    }
+
+    /// Raw title of the selected window entry from the toplevel list, matching
+    /// the entry builder's fallback chain (title -> app_id -> "(untitled)").
+    fn selected_window_title(&self) -> Option<String> {
+        let key = match self.app.selected_entry().map(|entry| &entry.action) {
+            Some(Action::Window(key)) => key,
+            _ => return None,
+        };
+        let wlr = self
+            .wlr_toplevels
+            .iter()
+            .find(|toplevel| toplevel.key == *key);
+        if let Some(toplevel) = wlr {
+            return Some(window_title_fallback(&toplevel.title, &toplevel.app_id));
+        }
+        let ext = self
+            .ext_toplevels
+            .iter()
+            .find(|toplevel| toplevel.key == *key);
+        ext.map(|toplevel| window_title_fallback(&toplevel.title, &toplevel.app_id))
     }
 
     fn finish(&mut self, selection: Selection, exit_code: i32) {
@@ -1670,6 +1781,34 @@ impl Runtime {
         if !self.running {
             return;
         }
+        // Expire the transient status toast.
+        if self
+            .status_until
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.status_until = None;
+            if self.app.status.is_some() {
+                self.app.clear_status();
+                self.dirty = true;
+            }
+        }
+        // Fast-failure check for a just-spawned clipboard helper. Exit 0 means
+        // the helper took the selection (or it was later replaced) and the
+        // optimistic toast stands; a nonzero exit replaces the toast.
+        if self
+            .clipboard_grace
+            .is_some_and(|grace| Instant::now() >= grace.deadline)
+        {
+            self.clipboard_grace = None;
+        }
+        if self.clipboard_grace.is_some() {
+            if let Some(code) = self.clipboard.poll_exit() {
+                self.clipboard_grace = None;
+                if code != crate::clipboard::EXIT_OK {
+                    self.set_status_toast(crate::clipboard::exit_message(code));
+                }
+            }
+        }
         if let Some(next) = self.repeat_next {
             if Instant::now() >= next {
                 if let Some(input) = self.repeat_key.clone() {
@@ -1749,11 +1888,40 @@ impl Runtime {
             .filter(|media| media.has_pending_animation())
             .map(|_| Duration::from_millis(5));
         let script = self.script_rx.is_some().then(|| Duration::from_millis(5));
-        [repeat, icons, animation, animation_loading, script]
-            .into_iter()
-            .flatten()
-            .min()
+        let status = self
+            .status_until
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        let grace_deadline = self
+            .clipboard_grace
+            .map(|grace| grace.deadline.saturating_duration_since(Instant::now()));
+        let grace_poll = self
+            .clipboard_grace
+            .is_some()
+            .then(|| Duration::from_millis(5));
+        [
+            repeat,
+            icons,
+            animation,
+            animation_loading,
+            script,
+            status,
+            grace_deadline,
+            grace_poll,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
+}
+
+/// Raw window title fallback chain matching the window entry builder:
+/// first non-empty title, else non-empty app_id, else "(untitled)".
+fn window_title_fallback(title: &Option<String>, app_id: &Option<String>) -> String {
+    title
+        .clone()
+        .filter(|title| !title.is_empty())
+        .or_else(|| app_id.clone().filter(|app_id| !app_id.is_empty()))
+        .unwrap_or_else(|| "(untitled)".to_string())
 }
 
 /// Whether a custom-input script callback (`ROFI_RETV=2`) with no rows should

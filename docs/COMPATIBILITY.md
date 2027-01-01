@@ -16,8 +16,9 @@
 | `ssh` | Hosts from `~/.ssh/config` and `known_hosts`. |
 | `combi` | Combined search over configured modes. |
 | `script` | External Rofi `modi`-style script. `modi` is accepted as a mode-name alias. |
+| `history` | Input history recorded by previous accepts, most recent first. Default-on; disabled by `[history] enabled = false`. |
 
-Every mode can be selected with `--show <mode>` and as `default_mode`. `dmenu` is a one-shot stdin picker: `--dmenu`, `--show dmenu`, and `default_mode = "dmenu"` all run the stdin path, and `dmenu` is never in the Tab cycle. `general.modes` sets the Tab order; `script` is appended when configured and `general.modes` is unset. Mode switching is disabled for `--dmenu`, `--image-preview`, `dmenu`, and the `images`/`wallpaper` subcommands.
+Every mode can be selected with `--show <mode>` and as `default_mode`. `dmenu` is a one-shot stdin picker: `--dmenu`, `--show dmenu`, and `default_mode = "dmenu"` all run the stdin path, and `dmenu` is never in the Tab cycle. `general.modes` sets the Tab order; `history` is appended before `script` by default while enabled, and `script` is appended when configured and `general.modes` is unset. `history` is a regular mode (`--show history`, `default_mode = "history"`, `Tab`), cannot be combined with `--dmenu`, and cannot be listed in `combi.modes`; when `[history] enabled = false`, selecting it fails with a clear error and nothing is recorded. `[history] recents = true` pins matching recent entries at the top of empty-query lists in the non-dmenu, non-script modes. Mode switching is disabled for `--dmenu`, `--image-preview`, `dmenu`, and the `images`/`wallpaper` subcommands.
 
 ## Flags
 
@@ -46,6 +47,8 @@ Both Rofi-style single-dash and Fuzzel-style double-dash flags are accepted. Unk
 
 `--flag=value` / `-flag=value` forms are accepted for value options. `--` ends option parsing; remaining arguments are positional. `--lines 0`, `--accept-nth 0`, and unknown sort/anchor/format values are errors.
 
+`--clipboard-owner` is an internal, undocumented flag used by `foto` to re-exec itself as the clipboard selection owner; it is not part of the public CLI and rejects being combined with other arguments.
+
 Subcommands:
 
 ```sh
@@ -63,6 +66,12 @@ Intentional differences from Rofi/Fuzzel:
 - Rofi's `-show-icons`, `-markup-rows`, `-theme-str`, `-dump-theme`, and `-matching` flags are not accepted; icons come from row metadata/mode logic, and `.rasi` is a style subset.
 - Rofi `-normal-window` / X11 window modes do not exist; `foto` is Wayland layer-shell only.
 - Rofi `-location` 0–8 follows Rofi's numeric positions; centered axes ignore margins.
+
+Clipboard behavior:
+
+- `ctrl+c` (action `copy`, remappable) copies the current selection payload to the Wayland clipboard via `ext_data_control_manager_v1`, falling back to `zwlr_data_control_manager_v1` (wlr-data-control). It does not close the window and shows a short header toast (`Copied path`, `Copied command`, `Copied 3 lines`, ...).
+- Payloads: formatted selection for `dmenu`/`history`/`script` (honoring `--index` and `--accept-nth`), executable command line for `drun`/`run`/`combi` command entries (shell-quoted for `sh -c` templates; the configured terminal wrapper is not included), bare path(s) for `images`/`filebrowser`/wallpaper entries, host for `ssh`, raw title for `window`. Multi-select joins marked entries with newlines.
+- On compositors without either data-control protocol the toast reports `clipboard not supported by compositor`; the window stays open. No external `wl-copy`/`wl-clipboard` is required.
 
 ## Normalization
 

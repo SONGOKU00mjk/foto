@@ -83,6 +83,10 @@ pub fn frecency_path() -> PathBuf {
     state_home().join("foto").join("frecency.bin")
 }
 
+pub fn history_path() -> PathBuf {
+    state_home().join("foto").join("history.bin")
+}
+
 pub fn drun_cache_path() -> PathBuf {
     cache_home().join("foto").join("drun-index.bin")
 }

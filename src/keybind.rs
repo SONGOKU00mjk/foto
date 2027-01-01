@@ -174,6 +174,7 @@ pub enum Action {
     SortNext,
     ToggleHidden,
     ContextMenu,
+    Copy,
     InspectZoomIn,
     InspectZoomOut,
     InspectZoomReset,
@@ -208,6 +209,7 @@ impl Action {
             "sort-next" | "sort-cycle" => Ok(Action::SortNext),
             "toggle-hidden" | "hidden" => Ok(Action::ToggleHidden),
             "context-menu" | "contextmenu" | "menu" => Ok(Action::ContextMenu),
+            "copy" => Ok(Action::Copy),
             "inspect-zoom-in" | "zoom-in" => Ok(Action::InspectZoomIn),
             "inspect-zoom-out" | "zoom-out" => Ok(Action::InspectZoomOut),
             "inspect-zoom-reset" | "zoom-reset" => Ok(Action::InspectZoomReset),
@@ -287,6 +289,7 @@ impl KeyMap {
         map.bind_list(Action::SortNext, &["ctrl+s"]);
         map.bind_list(Action::ToggleHidden, &["ctrl+h"]);
         map.bind_list(Action::ContextMenu, &["Menu"]);
+        map.bind_list(Action::Copy, &["ctrl+c"]);
         map.bind_list(Action::InspectZoomIn, &["=", "+", "shift+plus"]);
         map.bind_list(Action::InspectZoomOut, &["-"]);
         map.bind_list(Action::InspectZoomReset, &["0"]);
@@ -548,6 +551,8 @@ mod tests {
 
     #[test]
     fn context_menu_action_and_menu_key() {
+        assert_eq!(Action::parse("copy").unwrap(), Action::Copy);
+        assert_eq!(Action::parse("Copy").unwrap(), Action::Copy);
         assert_eq!(Action::parse("context-menu").unwrap(), Action::ContextMenu);
         assert_eq!(Action::parse("contextmenu").unwrap(), Action::ContextMenu);
         assert_eq!(Action::parse("menu").unwrap(), Action::ContextMenu);
@@ -566,6 +571,17 @@ mod tests {
             key_from_event(xkbcommon::xkb::keysyms::KEY_Menu, ""),
             Some(Key::Menu)
         );
+    }
+
+    #[test]
+    fn copy_action_defaults_to_ctrl_c_and_is_not_inspect_only() {
+        let map = KeyMap::defaults();
+        assert_eq!(
+            map.action_for(&Chord::parse("ctrl+c").unwrap()),
+            Some(Action::Copy)
+        );
+        assert!(!Action::Copy.is_inspect_only());
+        assert_eq!(Chord::parse("ctrl+c").unwrap().describe(), "ctrl+c");
     }
 
     #[test]

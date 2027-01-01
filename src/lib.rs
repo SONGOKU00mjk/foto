@@ -12,6 +12,7 @@ pub(crate) fn test_root() -> std::path::PathBuf {
 pub mod app;
 pub mod binio;
 pub mod cli;
+pub mod clipboard;
 pub mod config;
 pub mod desktop;
 pub mod dmenu;
@@ -19,6 +20,7 @@ pub mod drun;
 pub mod entry;
 pub mod exec;
 pub mod frecency;
+pub mod history;
 pub mod hit;
 #[cfg(feature = "config-kdl")]
 pub mod kdl;

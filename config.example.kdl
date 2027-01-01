@@ -6,13 +6,15 @@
 
 general {
     // Modes accepted as default: drun, run, dmenu, images, filebrowser,
-    // wallpaper, window, ssh, combi, script. "wallpaper" aliases "images" and
-    // opens the picker; use "foto wallpaper PATH" to apply one file directly.
+    // wallpaper, window, ssh, combi, script, history. "wallpaper" aliases
+    // "images" and opens the picker; use "foto wallpaper PATH" to apply one
+    // file directly.
     default_mode "drun"
     // $TERMINAL is used when unset; fallback is "foot".
     terminal "foot"
     // Tab/Shift+Tab order; default: drun run images filebrowser window ssh combi
-    // (script is added automatically when configured). dmenu is never cycled.
+    // history (when [history] enabled is true), then script (when configured).
+    // dmenu is never cycled.
     // modes "drun" "run" "images" "filebrowser" "window" "ssh" "combi"
     // mode_switcher false
     // theme_rasi "~/.config/rofi/config.rasi"
@@ -111,7 +113,7 @@ wallpaper {
 
 combi {
     // drun, run, ssh, images, filebrowser (wallpaper aliases images);
-    // combi, dmenu, script, and window are not allowed here.
+    // combi, dmenu, script, window, and history are not allowed here.
     modes "drun" "run" "images"
     badges true
 }
@@ -139,6 +141,20 @@ combi {
 //     wheel_rows 3
 //     wheel_grid_rows 1
 // }
+
+history {
+    // Input history shared by all modes: every successful accept records the
+    // same text "copy" would put on the clipboard (one entry per output line,
+    // MRU first, deduplicated by exact text, max_entries kept). Passwords
+    // (--password) are never recorded. Stored in
+    // $XDG_STATE_HOME/foto/history.bin.
+    enabled true
+    // true pins matching recent entries (same mode) at the top of the list
+    // when a non-dmenu mode opens with an empty query.
+    recents false
+    // Maximum stored entries, clamped to 10..=1000 (0 restores 100).
+    max_entries 100
+}
 
 // custom {
 //     // Custom action slots custom-1..custom-19 with {path}, {raw_path},
@@ -177,6 +193,9 @@ keybindings {
     end "End"
     accept "Enter"
     cancel "Escape"
+    // Copy the current selection payload to the Wayland clipboard and keep
+    // the window open (toast feedback). Works in list, grid, and inspect.
+    copy "ctrl+c"
     // Right-click dispatches the same action as the Menu key.
     context-menu "Menu"
     // Shift+Enter: mark in multi-select, terminal launch for run/combi-run,

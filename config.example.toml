@@ -5,7 +5,7 @@
 
 [general]
 # Modes accepted as default: drun, run, dmenu, images, filebrowser,
-# wallpaper, window, ssh, combi, script.
+# wallpaper, window, ssh, combi, script, history.
 # "wallpaper" is an alias for "images": it opens the picker with entries bound
 # to the wallpaper action. It does not make a single file apply directly;
 # use "foto wallpaper PATH" for that.
@@ -15,7 +15,8 @@ default_mode = "drun"
 # $TERMINAL is used when unset; fallback is "foot".
 # terminal = "foot --hold"
 # Modes available to Tab/Shift+Tab. Default: drun, run, images, filebrowser,
-# window, ssh, combi (script is added automatically when configured).
+# window, ssh, combi, history (script is added automatically when configured;
+# history is only appended while [history] enabled is true).
 # dmenu is never part of the cycle. Set to [] to disable mode switching.
 # modes = ["drun", "run", "images", "filebrowser", "window", "ssh", "combi"]
 # Draw the optional mode-switcher strip in the header (when switching is on).
@@ -216,6 +217,18 @@ double_click_ms = 400
 wheel_rows = 3
 wheel_grid_rows = 1
 
+[history]
+# Input history shared by all modes: every successful accept records the same
+# text that "copy" would put on the clipboard (one entry per output line,
+# MRU first, deduplicated by exact text, at most max_entries kept). Passwords
+# (--password) are never recorded. Stored in $XDG_STATE_HOME/foto/history.bin.
+enabled = true
+# true pins matching recent entries (same mode) at the top of the list when a
+# non-dmenu mode opens with an empty query; typing still searches everything.
+recents = false
+# Maximum number of stored entries, clamped to 10..=1000 (0 restores 100).
+max_entries = 100
+
 [custom]
 # Custom action slots (custom-1..custom-19) for images/filebrowser. Bind keys
 # under [keybindings]. Commands run detached with {path}, {raw_path},
@@ -242,6 +255,9 @@ home = ["Home"]
 end = ["End"]
 accept = ["Enter"]
 cancel = ["Escape"]
+# Copy the current selection payload to the Wayland clipboard and keep the
+# window open (toast feedback). Works in list, grid, and inspect.
+copy = ["ctrl+c"]
 # Right-click dispatches the same action as the Menu key (inspect context
 # menu; a no-op elsewhere).
 context-menu = ["Menu"]

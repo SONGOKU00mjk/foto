@@ -4,8 +4,8 @@
 //! TOML so both formats produce equivalent behaviour.
 
 use crate::config::{
-    ChordList, Color, ColorsFile, CombiFile, CommandTemplate, ConfigFile, GeneralFile, ImagesFile,
-    LayoutFile, Margins, MatchingFile, MouseFile, ScriptFile, WallpaperFile,
+    ChordList, Color, ColorsFile, CombiFile, CommandTemplate, ConfigFile, GeneralFile, HistoryFile,
+    ImagesFile, LayoutFile, Margins, MatchingFile, MouseFile, ScriptFile, WallpaperFile,
 };
 use std::collections::BTreeMap;
 
@@ -578,6 +578,13 @@ pub fn parse_config(input: &str) -> Result<ConfigFile, String> {
                     wheel_rows: opt_number(node, "wheel_rows")?.map(|value| value as usize),
                     wheel_grid_rows: opt_number(node, "wheel_grid_rows")?
                         .map(|value| value as usize),
+                };
+            }
+            "history" => {
+                file.history = HistoryFile {
+                    enabled: opt_bool(node, "enabled")?,
+                    recents: opt_bool(node, "recents")?,
+                    max_entries: opt_number(node, "max_entries")?.map(|value| value as u32),
                 };
             }
             "custom" => {

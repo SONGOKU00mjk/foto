@@ -88,6 +88,13 @@ pub enum Outcome {
 /// Clipboard writer seam installed by the clipboard integration (P4-A).
 pub type ClipboardHook = Box<dyn Fn(&str) -> Result<(), String>>;
 
+/// Transient status toast text (e.g. "Copied path"), rendered in the header
+/// and cleared by the next input or action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatusMessage {
+    pub text: String,
+}
+
 /// One entry of the in-surface inspect context menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuItem {
@@ -214,6 +221,8 @@ pub struct App {
     /// Whether the chrome is mirrored right-to-left; drives visual grid
     /// navigation.
     chrome_rtl: bool,
+    /// Transient status toast shown in the header until the next input/action.
+    pub status: Option<StatusMessage>,
 }
 
 fn name_cmp(entries: &[Entry], a: usize, b: usize) -> Ordering {
@@ -360,6 +369,7 @@ impl App {
             last_inspect_canvas: Rect::default(),
             last_inspect_fit: (0.0, 0.0),
             chrome_rtl: false,
+            status: None,
         };
         app.lowercase_keys = app.entries.iter().map(|e| e.text.to_lowercase()).collect();
         app.recompute();
@@ -600,6 +610,7 @@ impl App {
 
     /// Replace the whole mode/entry set (used by mode switching).
     pub fn replace_mode(&mut self, mode: ModeId, entries: Vec<Entry>, prompt: String) {
+        self.clear_status();
         self.mode = mode;
         self.prompt = prompt;
         self.entries = entries;
@@ -618,6 +629,7 @@ impl App {
             changed = true;
         }
         if changed {
+            self.clear_status();
             self.recompute();
         }
         changed
@@ -625,6 +637,7 @@ impl App {
 
     pub fn backspace(&mut self) -> bool {
         if self.input.pop().is_some() {
+            self.clear_status();
             self.recompute();
             true
         } else {
@@ -637,6 +650,7 @@ impl App {
             false
         } else {
             self.input.clear();
+            self.clear_status();
             self.recompute();
             true
         }
@@ -652,6 +666,7 @@ impl App {
         if !selectable || self.selected == Some(row) {
             return false;
         }
+        self.clear_status();
         self.selected = Some(row);
         self.ensure_visible();
         true
@@ -711,7 +726,11 @@ impl App {
         let entries = delta_rows.saturating_mul(span as i32);
         let target = self.scroll as i64 + entries as i64;
         let target = target.clamp(0, self.max_scroll() as i64) as usize;
-        self.scroll_to(target)
+        let changed = self.scroll_to(target);
+        if changed {
+            self.clear_status();
+        }
+        changed
     }
 
     /// Keep the selection visible after scrolling: when the selected row left
@@ -840,6 +859,21 @@ impl App {
             Some(hook) => hook(text),
             None => Err("clipboard is not available".to_string()),
         }
+    }
+
+    /// Show a transient status toast in the header.
+    pub fn set_status(&mut self, text: impl Into<String>) {
+        self.status = Some(StatusMessage { text: text.into() });
+    }
+
+    /// Clear any transient status toast.
+    pub fn clear_status(&mut self) {
+        self.status = None;
+    }
+
+    /// Text of the current status toast, if any.
+    pub fn status_text(&self) -> Option<&str> {
+        self.status.as_ref().map(|message| message.text.as_str())
     }
 
     /// Provide the wallpaper configuration used by in-place menu actions.
@@ -1574,6 +1608,7 @@ impl App {
     }
 
     pub fn handle_action(&mut self, action: KeyAction) -> Outcome {
+        self.clear_status();
         if self.inspect {
             if self.menu.is_some() {
                 return match action {
@@ -3168,5 +3203,50 @@ mod tests {
         let mut app = App::new(ModeId::Images, entries, Settings::default());
         app.set_sort(Some(SortMode::Name));
         app
+    }
+
+    #[test]
+    fn status_toast_is_set_and_cleared_by_next_action_or_input() {
+        let mut app = dmenu_app(&["a", "b"]);
+        assert_eq!(app.status_text(), None);
+        app.set_status("Copied path");
+        assert_eq!(app.status_text(), Some("Copied path"));
+        // Typing any accepted text clears the toast.
+        assert!(app.insert_text("a"));
+        assert_eq!(app.status_text(), None);
+        // An unhandled control char is not input and leaves the toast alone.
+        app.set_status("Copied path");
+        assert!(!app.insert_text("\u{7}"));
+        assert_eq!(app.status_text(), Some("Copied path"));
+        // Backspace with a non-empty input clears it; on empty it does not.
+        assert!(app.backspace());
+        assert_eq!(app.status_text(), None);
+        app.set_status("Copied path");
+        assert!(!app.backspace());
+        assert_eq!(app.status_text(), Some("Copied path"));
+        // Selection change clears it.
+        app.handle_action(KeyAction::Down);
+        assert_eq!(app.status_text(), None);
+        app.set_status("Copied path");
+        // A no-op action (already at end) still counts as the next action.
+        app.handle_action(KeyAction::End);
+        assert_eq!(app.status_text(), None);
+        // clear_input and replace_mode also clear it.
+        app.insert_text("b");
+        app.set_status("Copied path");
+        assert!(app.clear_input());
+        assert_eq!(app.status_text(), None);
+        app.set_status("Copied path");
+        app.replace_mode(ModeId::Dmenu, dmenu_entries(&["c"]), String::new());
+        assert_eq!(app.status_text(), None);
+        // Scroll clears only when the scroll offset actually moves.
+        let many: Vec<String> = (0..40).map(|i| format!("item-{i}")).collect();
+        let refs: Vec<&str> = many.iter().map(String::as_str).collect();
+        let mut long = App::new(ModeId::Dmenu, dmenu_entries(&refs), Settings::default());
+        long.set_status("Copied path");
+        assert!(!long.scroll_by(0));
+        assert_eq!(long.status_text(), Some("Copied path"));
+        assert!(long.scroll_by(1));
+        assert_eq!(long.status_text(), None);
     }
 }

@@ -44,6 +44,8 @@ pub struct Cli {
     pub command: Command,
     pub help: bool,
     pub version: bool,
+    /// Internal: act as the clipboard selection-owner helper (hidden flag).
+    pub clipboard_owner: bool,
 }
 
 pub const HELP: &str = "\
@@ -57,7 +59,7 @@ USAGE:
 MODES:
     --show <mode>, -show <mode>    Open a specific mode: drun, run, dmenu,
                                  images, filebrowser, wallpaper, window, ssh,
-                                 combi, script
+                                 combi, script, history
     --dmenu, -dmenu               Run in stdin dmenu mode
 
     `foto wallpaper PATH` applies PATH directly as the wallpaper when it is the
@@ -231,6 +233,7 @@ impl Cli {
                 "--normalize-match" | "-normalize-match" => cli.normalize_match = true,
                 "--help" | "-h" => cli.help = true,
                 "--version" | "-v" => cli.version = true,
+                "--clipboard-owner" => cli.clipboard_owner = true,
                 _ => return Err(format!("unknown option '{flag}'")),
             }
             i += 1;
@@ -243,6 +246,35 @@ impl Cli {
             return Err(
                 "--image-preview cannot be combined with --show for a different mode".to_string(),
             );
+        }
+        if cli.clipboard_owner {
+            let other_args = cli.dmenu
+                || cli.show.is_some()
+                || cli.prompt.is_some()
+                || cli.config.is_some()
+                || cli.theme.is_some()
+                || cli.lines.is_some()
+                || cli.width.is_some()
+                || cli.anchor.is_some()
+                || cli.ignore_case
+                || cli.multi_select
+                || cli.index
+                || cli.password
+                || cli.only_match
+                || cli.normalize_match
+                || cli.accept_nth.is_some()
+                || cli.image_preview
+                || cli.sort.is_some()
+                || cli.help
+                || cli.version
+                || matches!(
+                    cli.command,
+                    Command::Images { .. } | Command::Wallpaper { .. }
+                )
+                || !positional.is_empty();
+            if other_args {
+                return Err("--clipboard-owner cannot be combined with other arguments".to_string());
+            }
         }
 
         if !positional.is_empty() {
@@ -601,10 +633,44 @@ mod tests {
             "ssh",
             "combi",
             "script",
+            "history",
         ] {
             assert!(HELP.contains(mode), "HELP is missing mode '{mode}'");
         }
         assert!(HELP.contains("foto wallpaper PATH"));
         assert!(HELP.contains("applies PATH directly"));
+    }
+
+    #[test]
+    fn clipboard_owner_is_hidden_and_strict() {
+        assert!(!HELP.contains("--clipboard-owner"));
+        let cli = Cli::parse_from(["--clipboard-owner"]).unwrap();
+        assert!(cli.clipboard_owner);
+        assert_eq!(cli.command, Command::Launcher);
+
+        for args in [
+            vec!["--clipboard-owner", "--dmenu"],
+            vec!["--clipboard-owner", "--show", "history"],
+            vec!["--clipboard-owner", "--password"],
+            vec!["--clipboard-owner", "images"],
+            vec!["--clipboard-owner", "--help"],
+            vec!["--clipboard-owner", "extra"],
+        ] {
+            let err = Cli::parse_from(args.clone()).unwrap_err();
+            assert_eq!(
+                err, "--clipboard-owner cannot be combined with other arguments",
+                "{args:?}"
+            );
+        }
+        let err = Cli::parse_from(["--clipboard-owner=1"]).unwrap_err();
+        assert_eq!(err, "option '--clipboard-owner' does not take a value");
+        // --show history combined with --dmenu keeps the existing error.
+        let err = Cli::parse_from(["--dmenu", "--show", "history"]).unwrap_err();
+        assert_eq!(
+            err,
+            "--dmenu cannot be combined with --show for a different mode"
+        );
+        let cli = Cli::parse_from(["--show", "history"]).unwrap();
+        assert_eq!(cli.mode(), Some("history"));
     }
 }

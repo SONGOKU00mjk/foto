@@ -633,7 +633,21 @@ impl Renderer {
         let cursor_width = (1.5 * scale).max(1.0);
         // Optional mode-switcher strip; positions come from the frame layout.
         let input_right = layout.input.right();
-        let input_available = (input_right - input_x - cursor_width).max(0.0);
+        // Transient status toast (e.g. "Copied path") is drawn right-aligned in
+        // the input/header area; the input tail clip reserves its width so the
+        // two never overlap. No status => identical layout and pixels as before.
+        let status = app.status_text();
+        let status_gap = (font_size * 0.6).max(4.0);
+        let status_width = status
+            .map(|text| Self::text_width_box(&self.text, text))
+            .unwrap_or(0.0)
+            .min((input_right - text_x).max(0.0));
+        let status_reserve = if status.is_some() {
+            status_width + status_gap
+        } else {
+            0.0
+        };
+        let input_available = (input_right - input_x - cursor_width - status_reserve).max(0.0);
         let display_input = if app.password {
             "•".repeat(app.input.chars().count())
         } else {
@@ -682,6 +696,21 @@ impl Renderer {
             input_right,
         );
         let cursor_x = caret.clamp(input_x, (input_right - cursor_width).max(input_x));
+        if let Some(status) = status {
+            let status_x = (input_right - status_width).max(text_x);
+            Self::draw_text_box(
+                &mut self.text,
+                &mut pm,
+                status_x,
+                header_baseline,
+                status,
+                colors.highlight,
+                colors.highlight,
+                &[],
+                status_width,
+                TextAlign::End,
+            );
+        }
         let cursor_height = (font_size * 1.15).min(header_height);
         let cursor_y = pad + (header_height - cursor_height) / 2.0;
         fill_pixel_rect(

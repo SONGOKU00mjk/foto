@@ -8,6 +8,7 @@ use foto::drun;
 use foto::entry::{Entry, ModeId, SortMode};
 use foto::exec;
 use foto::frecency::Frecency;
+use foto::history::{self, History, HistoryMode};
 use foto::matcher::CaseMode;
 use foto::media::cache::ThumbCache;
 use foto::media::scheduler::{ThumbResult, ThumbScheduler};
@@ -44,6 +45,9 @@ fn run() -> Result<ExitCode, String> {
     if cli.version {
         println!("foto {}", env!("CARGO_PKG_VERSION"));
         return Ok(ExitCode::SUCCESS);
+    }
+    if cli.clipboard_owner {
+        return foto::clipboard::run_owner();
     }
     #[cfg(feature = "rasi")]
     let mut config = Config::load(cli.config.as_deref())?;
@@ -85,6 +89,7 @@ fn run() -> Result<ExitCode, String> {
         return Ok(ExitCode::SUCCESS);
     }
     let mode = resolve_mode(cli.mode(), config.default_mode)?;
+    ensure_history_enabled(mode, &config)?;
     match mode {
         ModeId::Dmenu => run_dmenu(&cli, config),
         other => run_session(&cli, config, other),
@@ -97,11 +102,20 @@ fn resolve_mode(requested: Option<&str>, default_mode: ModeId) -> Result<ModeId,
     match requested {
         Some(name) => ModeId::parse(name).ok_or_else(|| {
             format!(
-                "unknown mode '{name}' (available: drun, run, dmenu, images, filebrowser, wallpaper, window, ssh, combi, script)"
+                "unknown mode '{name}' (available: drun, run, dmenu, images, filebrowser, wallpaper, window, ssh, combi, script, history)"
             )
         }),
         None => Ok(default_mode),
     }
+}
+
+/// History is a regular mode, but `[history] enabled = false` hides it with a
+/// clear error instead of "unknown mode".
+fn ensure_history_enabled(mode: ModeId, config: &Config) -> Result<(), String> {
+    if mode == ModeId::History && !config.history.enabled {
+        return Err("history mode is disabled ([history] enabled = false)".to_string());
+    }
+    Ok(())
 }
 
 fn prepare_layout(config: &Config, mode: &str, cli: &Cli) -> Result<Layout, String> {
@@ -204,6 +218,10 @@ fn load_mode_entries(
             }
             Ok((entries, None))
         }
+        ModeId::History => {
+            let history = History::load(xdg::history_path(), config.history.max_entries);
+            Ok((history::mode_entries(&history), None))
+        }
         other => Err(format!("mode '{}' is not implemented yet", other.as_str())),
     }
 }
@@ -214,10 +232,11 @@ fn build_mode_instance(
     config: &Config,
     seed: u64,
     frecency: &Frecency,
+    history: &History,
     start_dir: Option<PathBuf>,
 ) -> Result<ModeInstance, String> {
     let layout = prepare_layout(config, mode.as_str(), cli)?;
-    let (entries, current_dir, prompt) = match mode {
+    let (mut entries, current_dir, prompt) = match mode {
         ModeId::Filebrowser => {
             let (entries, dir) = match start_dir {
                 Some(dir) => {
@@ -255,6 +274,9 @@ fn build_mode_instance(
             (entries, dir, prompt)
         }
     };
+    if config.history.enabled && config.history.recents {
+        history::apply_recents(&mut entries, history, mode);
+    }
     let settings = build_settings(config, cli, &layout, prompt);
     let mut app = App::new(mode, entries, settings);
     app.set_chrome_rtl(layout.chrome_direction().is_rtl());
@@ -276,12 +298,20 @@ fn build_mode_instance(
     })
 }
 
+/// Everything an accept needs to run and record input history.
+struct AcceptContext<'a> {
+    cli: &'a Cli,
+    config: &'a Config,
+    history: &'a mut History,
+    app: &'a App,
+    accepted_mode: ModeId,
+}
+
 fn handle_session_selection(
     selection: Selection,
     exit_code: i32,
-    cli: &Cli,
-    config: &Config,
     frecency: &mut Frecency,
+    ctx: &mut AcceptContext<'_>,
 ) -> Result<ExitCode, String> {
     match selection {
         Selection::Launch { spec, frecency_key } => {
@@ -291,19 +321,56 @@ fn handle_session_selection(
                     eprintln!("foto: warning: cannot save frecency state: {err}");
                 }
             }
-            exec::launch(&spec, &config.terminal)
+            exec::launch(&spec, &ctx.config.terminal)
                 .map_err(|err| format!("failed to launch '{}': {err}", spec.program))?;
+            record_history(ctx.history, ctx.app, ctx.accepted_mode, ctx.cli, ctx.config);
             Ok(ExitCode::SUCCESS)
         }
         Selection::Wallpaper { path, output } => {
-            wallpaper::apply(&config.wallpaper, &path, output.as_deref())
+            wallpaper::apply(&ctx.config.wallpaper, &path, output.as_deref())
                 .map_err(|err| format!("wallpaper action failed: {err}"))?;
+            record_history(ctx.history, ctx.app, ctx.accepted_mode, ctx.cli, ctx.config);
             Ok(ExitCode::SUCCESS)
         }
-        Selection::Window(_) => Ok(ExitCode::SUCCESS),
+        Selection::Window(_) => {
+            record_history(ctx.history, ctx.app, ctx.accepted_mode, ctx.cli, ctx.config);
+            Ok(ExitCode::SUCCESS)
+        }
         Selection::Dmenu(items) => {
-            write_dmenu_output(&items, cli.index, cli.accept_nth)?;
+            write_dmenu_output(&items, ctx.cli.index, ctx.cli.accept_nth)?;
+            record_history(ctx.history, ctx.app, ctx.accepted_mode, ctx.cli, ctx.config);
             Ok(ExitCode::from((exit_code & 0xff) as u8))
+        }
+    }
+}
+
+/// Record the accepted payload lines in the history file. Skips password runs,
+/// disabled history, and modes with no history tag; a save failure is a warning.
+fn record_history(
+    history: &mut History,
+    app: &App,
+    accepted_mode: ModeId,
+    cli: &Cli,
+    config: &Config,
+) {
+    if cli.password || !config.history.enabled {
+        return;
+    }
+    let Some(tag) = HistoryMode::for_mode(accepted_mode) else {
+        return;
+    };
+    let Some((_, lines)) = foto::clipboard::payload_lines(app, None) else {
+        return;
+    };
+    let mut changed = false;
+    for line in lines {
+        if !line.is_empty() {
+            changed |= history.record(&line, tag);
+        }
+    }
+    if changed {
+        if let Err(err) = history.save() {
+            eprintln!("foto: warning: cannot save history: {err}");
         }
     }
 }
@@ -311,6 +378,11 @@ fn handle_session_selection(
 fn run_session(cli: &Cli, config: Config, initial_mode: ModeId) -> Result<ExitCode, String> {
     let seed = current_seed();
     let mut frecency = Frecency::load(xdg::frecency_path());
+    let mut history = if config.history.enabled {
+        History::load(xdg::history_path(), config.history.max_entries)
+    } else {
+        History::empty()
+    };
     let switchable = !cli.dmenu
         && !cli.image_preview
         && !matches!(
@@ -322,6 +394,9 @@ fn run_session(cli: &Cli, config: Config, initial_mode: ModeId) -> Result<ExitCo
         let mut list = config.mode_order.clone();
         // Dmenu is a one-shot stdin pipe and stays outside the Tab cycle.
         list.retain(|mode| *mode != ModeId::Dmenu);
+        if !config.history.enabled {
+            list.retain(|mode| *mode != ModeId::History);
+        }
         if !list.contains(&initial_mode) {
             list.insert(0, initial_mode);
         }
@@ -337,7 +412,8 @@ fn run_session(cli: &Cli, config: Config, initial_mode: ModeId) -> Result<ExitCo
         .position(|mode| *mode == initial_mode)
         .unwrap_or(0);
     let mut current_mode = initial_mode;
-    let mut current = build_mode_instance(current_mode, cli, &config, seed, &frecency, None)?;
+    let mut current =
+        build_mode_instance(current_mode, cli, &config, seed, &frecency, &history, None)?;
     let mut cached: HashMap<ModeId, ModeInstance> = HashMap::new();
 
     loop {
@@ -378,7 +454,14 @@ fn run_session(cli: &Cli, config: Config, initial_mode: ModeId) -> Result<ExitCo
                 selection,
                 exit_code,
             } => {
-                return handle_session_selection(selection, exit_code, cli, &config, &mut frecency);
+                let mut ctx = AcceptContext {
+                    cli,
+                    config: &config,
+                    history: &mut history,
+                    app: &current.app,
+                    accepted_mode: current_mode,
+                };
+                return handle_session_selection(selection, exit_code, &mut frecency, &mut ctx);
             }
             WindowOutcome::Cancelled => {
                 return Ok(if current_mode == ModeId::Dmenu {
@@ -417,9 +500,15 @@ fn run_session(cli: &Cli, config: Config, initial_mode: ModeId) -> Result<ExitCo
                             instance.app.set_current_dir(instance.current_dir.clone());
                             instance
                         }
-                        None => {
-                            build_mode_instance(target, cli, &config, seed, &frecency, Some(path))?
-                        }
+                        None => build_mode_instance(
+                            target,
+                            cli,
+                            &config,
+                            seed,
+                            &frecency,
+                            &history,
+                            Some(path),
+                        )?,
                     };
                     // Navigating starts a fresh view; drop the old filter.
                     current.app.clear_input();
@@ -459,7 +548,15 @@ fn run_session(cli: &Cli, config: Config, initial_mode: ModeId) -> Result<ExitCo
                 current_mode = modes[index];
                 current = match cached.remove(&current_mode) {
                     Some(instance) => instance,
-                    None => build_mode_instance(current_mode, cli, &config, seed, &frecency, None)?,
+                    None => build_mode_instance(
+                        current_mode,
+                        cli,
+                        &config,
+                        seed,
+                        &frecency,
+                        &history,
+                        None,
+                    )?,
                 };
             }
             WindowOutcome::SwitchModeIndex(target) => {
@@ -472,9 +569,15 @@ fn run_session(cli: &Cli, config: Config, initial_mode: ModeId) -> Result<ExitCo
                     current_mode = modes[index];
                     current = match cached.remove(&current_mode) {
                         Some(instance) => instance,
-                        None => {
-                            build_mode_instance(current_mode, cli, &config, seed, &frecency, None)?
-                        }
+                        None => build_mode_instance(
+                            current_mode,
+                            cli,
+                            &config,
+                            seed,
+                            &frecency,
+                            &history,
+                            None,
+                        )?,
                     };
                 }
             }
@@ -499,7 +602,7 @@ fn run_dmenu(cli: &Cli, config: Config) -> Result<ExitCode, String> {
 
     let media = media_setup(&config);
     let image_layout = media_layout(&config);
-    let (outcome, _app) = wayland::run_window(
+    let (outcome, app) = wayland::run_window(
         app,
         layout,
         config.colors,
@@ -513,7 +616,15 @@ fn run_dmenu(cli: &Cli, config: Config) -> Result<ExitCode, String> {
             exit_code,
         } => {
             match selection {
-                Selection::Dmenu(items) => write_dmenu_output(&items, cli.index, cli.accept_nth)?,
+                Selection::Dmenu(items) => {
+                    let mut history = if config.history.enabled {
+                        History::load(xdg::history_path(), config.history.max_entries)
+                    } else {
+                        History::empty()
+                    };
+                    record_history(&mut history, &app, ModeId::Dmenu, cli, &config);
+                    write_dmenu_output(&items, cli.index, cli.accept_nth)?;
+                }
                 Selection::Launch { .. } | Selection::Wallpaper { .. } | Selection::Window(_) => {
                     return Err("internal error: launcher selection in dmenu mode".to_string());
                 }
@@ -672,21 +783,7 @@ fn write_dmenu_output(
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
     for item in items {
-        let value = if let Some(nth) = accept_nth {
-            item.text
-                .split_whitespace()
-                .nth(nth.saturating_sub(1))
-                .unwrap_or("")
-                .to_string()
-        } else if index_output {
-            match item.index {
-                Some(index) => index.to_string(),
-                // Custom input has no row index; fall back to the text.
-                None => item.text.clone(),
-            }
-        } else {
-            item.text.clone()
-        };
+        let value = foto::clipboard::dmenu_value(item, index_output, accept_nth);
         writeln!(out, "{value}").map_err(|err| format!("cannot write selection: {err}"))?;
     }
     out.flush()
@@ -724,8 +821,23 @@ mod tests {
             "ssh",
             "combi",
             "script",
+            "history",
         ] {
             assert!(err.contains(mode), "error is missing mode '{mode}': {err}");
         }
+    }
+
+    #[test]
+    fn resolve_mode_accepts_history_and_reports_when_disabled() {
+        assert_eq!(
+            resolve_mode(Some("history"), ModeId::Drun),
+            Ok(ModeId::History)
+        );
+        let enabled = Config::defaults();
+        assert!(ensure_history_enabled(ModeId::History, &enabled).is_ok());
+        let disabled = Config::from_file_str("[history]\nenabled = false\n").unwrap();
+        let err = ensure_history_enabled(ModeId::History, &disabled).unwrap_err();
+        assert_eq!(err, "history mode is disabled ([history] enabled = false)");
+        assert!(ensure_history_enabled(ModeId::Drun, &disabled).is_ok());
     }
 }

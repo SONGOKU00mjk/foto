@@ -13,6 +13,7 @@ pub enum ModeId {
     Ssh,
     Combi,
     Script,
+    History,
 }
 
 impl ModeId {
@@ -27,6 +28,7 @@ impl ModeId {
             ModeId::Ssh => "ssh",
             ModeId::Combi => "combi",
             ModeId::Script => "script",
+            ModeId::History => "history",
         }
     }
 
@@ -43,6 +45,7 @@ impl ModeId {
             "ssh" => Some(ModeId::Ssh),
             "combi" => Some(ModeId::Combi),
             "script" | "modi" => Some(ModeId::Script),
+            "history" => Some(ModeId::History),
             _ => None,
         }
     }
@@ -63,6 +66,7 @@ impl ModeId {
             ModeId::Ssh => "SSH",
             ModeId::Combi => "Search",
             ModeId::Script => "Script",
+            ModeId::History => "History",
         }
     }
 }
@@ -90,6 +94,7 @@ mod tests {
             ModeId::Ssh,
             ModeId::Combi,
             ModeId::Script,
+            ModeId::History,
         ] {
             assert!(!mode.is_browser(), "{mode:?}");
         }
