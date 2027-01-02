@@ -1359,7 +1359,7 @@ mod tests {
         use crate::config::{Colors, Layout};
         use crate::entry::{Action, Entry, MediaInfo, ModeId};
         use crate::ui::{compute_geometry, ImageLayout, MediaView, Renderer};
-        let font = crate::text::load_font_set("monospace", &[]).ok()?;
+        let font = crate::text::load_font_set("JetBrainsMono Nerd Font", &[]).ok()?;
         let layout = Layout {
             preset,
             ..Layout::default()

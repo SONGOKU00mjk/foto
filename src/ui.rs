@@ -1188,7 +1188,7 @@ mod tests {
     }
 
     fn cached_renderer(colors: &Colors, layout: &Layout) -> Option<Renderer> {
-        let font = crate::text::load_font_set("monospace", &[]).ok()?;
+        let font = crate::text::load_font_set("JetBrainsMono Nerd Font", &[]).ok()?;
         let geo = compute_geometry(layout, 960.0, 1080.0);
         Renderer::new(font, layout, colors, &geo, 1.0, ImageLayout::default()).ok()
     }
@@ -1320,7 +1320,7 @@ mod tests {
         image_cols: usize,
         rows: usize,
     ) -> Option<Fixture> {
-        let font = crate::text::load_font_set("monospace", &[]).ok()?;
+        let font = crate::text::load_font_set("JetBrainsMono Nerd Font", &[]).ok()?;
         let mut layout = Layout {
             preset,
             ..Layout::default()
@@ -1408,7 +1408,7 @@ mod tests {
                 1.0,
                 4,
                 20,
-                16935969602257871400,
+                12415592660754329867,
             ),
             (
                 "list_scroll",
@@ -1424,7 +1424,7 @@ mod tests {
                 1.0,
                 4,
                 20,
-                17737047859186450049,
+                11111631464655331933,
             ),
             (
                 "list_prompt_tabs",
@@ -1440,7 +1440,7 @@ mod tests {
                 1.0,
                 4,
                 20,
-                14756108413697120268,
+                9088655737556040915,
             ),
             (
                 "list_long_tabs",
@@ -1456,7 +1456,7 @@ mod tests {
                 1.0,
                 4,
                 20,
-                10981062207894564223,
+                18073825023385368304,
             ),
             (
                 "grid",
@@ -1472,7 +1472,7 @@ mod tests {
                 1.0,
                 3,
                 20,
-                163622189225206166,
+                14782771576640385198,
             ),
             (
                 "grid_split",
@@ -1488,7 +1488,7 @@ mod tests {
                 1.0,
                 3,
                 20,
-                13098473027196596872,
+                11770856804921726867,
             ),
             (
                 "list_split",
@@ -1504,7 +1504,7 @@ mod tests {
                 1.0,
                 3,
                 20,
-                5969186129650751384,
+                8395511586196713980,
             ),
             (
                 "inspect_hud",
@@ -1520,7 +1520,7 @@ mod tests {
                 1.0,
                 3,
                 20,
-                14615599904053650674,
+                6336126372341894476,
             ),
             (
                 "inspect_nohud",
@@ -1536,7 +1536,7 @@ mod tests {
                 1.0,
                 3,
                 20,
-                18355112927841983659,
+                2526963805364330536,
             ),
             (
                 "list_scale2",
@@ -1552,7 +1552,7 @@ mod tests {
                 2.0,
                 4,
                 20,
-                3591159423655814497,
+                10260208742738748647,
             ),
             (
                 "grid_scale2",
@@ -1568,7 +1568,7 @@ mod tests {
                 2.0,
                 3,
                 20,
-                13044494258842934907,
+                18438942011333590425,
             ),
             (
                 "browser_list_preset",
@@ -1584,7 +1584,7 @@ mod tests {
                 1.0,
                 4,
                 20,
-                14342443876268241857,
+                9219723110512783368,
             ),
             (
                 "dmenu_grid_preset",
@@ -1600,7 +1600,7 @@ mod tests {
                 1.0,
                 3,
                 20,
-                14342443876268241857,
+                9219723110512783368,
             ),
             (
                 "scrolled_grid",
@@ -1616,7 +1616,7 @@ mod tests {
                 1.0,
                 3,
                 40,
-                5152717179073964935,
+                15723956485727130114,
             ),
         ];
         for (
@@ -1773,7 +1773,7 @@ mod tests {
 
     #[test]
     fn renderer_placeholder_only_when_input_empty() {
-        let Some(font) = crate::text::load_font_set("monospace", &[]).ok() else {
+        let Some(font) = crate::text::load_font_set("JetBrainsMono Nerd Font", &[]).ok() else {
             return;
         };
         let layout = Layout::default();
@@ -1889,7 +1889,7 @@ mod tests {
 
     #[test]
     fn resolved_alignment_maps_config_and_direction() {
-        let Some(font) = crate::text::load_font_set("monospace", &[]).ok() else {
+        let Some(font) = crate::text::load_font_set("JetBrainsMono Nerd Font", &[]).ok() else {
             return;
         };
         for rtl in [false, true] {
@@ -1942,7 +1942,7 @@ mod tests {
 
     #[test]
     fn rtl_render_mirrors_grid_cells_and_hit_test_agrees() {
-        let Some(font) = crate::text::load_font_set("monospace", &[]).ok() else {
+        let Some(font) = crate::text::load_font_set("JetBrainsMono Nerd Font", &[]).ok() else {
             return;
         };
         let layout = Layout {
@@ -2041,7 +2041,7 @@ mod tests {
     fn render_list_with_favorites(
         favorites: &[&str],
     ) -> Option<(Vec<u8>, u32, hit::Rect, hit::Rect)> {
-        let font = crate::text::load_font_set("monospace", &[]).ok()?;
+        let font = crate::text::load_font_set("JetBrainsMono Nerd Font", &[]).ok()?;
         let layout = Layout::default();
         let geo = compute_geometry(&layout, 960.0, 1080.0);
         let mut renderer = Renderer::new(
@@ -2128,7 +2128,7 @@ mod tests {
     fn render_grid_with_favorites(
         favorites: &[&str],
     ) -> Option<(Vec<u8>, u32, hit::Rect, hit::Rect)> {
-        let font = crate::text::load_font_set("monospace", &[]).ok()?;
+        let font = crate::text::load_font_set("JetBrainsMono Nerd Font", &[]).ok()?;
         let layout = Layout {
             preset: Preset::Grid,
             ..Layout::default()
@@ -2257,7 +2257,7 @@ mod tests {
     fn render_list_options(
         options: ListRenderOptions<'_>,
     ) -> Option<(Vec<u8>, u32, hit::Rect, hit::Rect)> {
-        let font = crate::text::load_font_set("monospace", &[]).ok()?;
+        let font = crate::text::load_font_set("JetBrainsMono Nerd Font", &[]).ok()?;
         let layout = Layout::default();
         let geo = compute_geometry(&layout, 960.0, 1080.0);
         let mut renderer = Renderer::new(

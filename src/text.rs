@@ -1670,7 +1670,7 @@ mod tests {
 
     #[test]
     fn renders_text_into_a_pixmap_when_fonts_exist() {
-        let Ok(font) = load_font("monospace") else {
+        let Ok(font) = load_font("JetBrainsMono Nerd Font") else {
             return;
         };
         let mut renderer = TextRenderer::new(font, 20.0);
